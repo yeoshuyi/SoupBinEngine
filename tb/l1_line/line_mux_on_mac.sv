@@ -1,6 +1,6 @@
 // Test harness: line_mux (3 inputs) in front of the low-latency MAC/PCS, whose receiver gets the
 // transmitter's line back (the testbench closes the serial loop), so every frame the mux sends,
-// cuts or poisons is judged by what arrives.
+// cuts or poisons is judged by what arrives. Each frame's tag is checked as the MAC takes it.
 
 `default_nettype none
 
@@ -19,6 +19,7 @@ module line_mux_on_mac (
     output logic [2:0]        s_axis_tready,
     input  wire  [2:0]        s_axis_tlast,
     input  wire  [2:0]        s_axis_tuser,
+    input  wire  [2:0][7:0]   s_axis_ttag,
     input  wire               s0_tstart,
     output logic              s0_started,
     output logic [2:0][31:0]  stall_cycles,
@@ -33,21 +34,31 @@ module line_mux_on_mac (
     output logic              fcs_valid,
     output logic              fcs_bad,
     output logic              tx_started,
-    output logic              tx_aborted
+    output logic              tx_aborted,
+    // The mux's output as the MAC takes it, to check the tags.
+    output logic              mux_take,
+    output logic              mux_last,
+    output logic [7:0]        mux_tag
 );
 
     logic [63:0] tx_tdata;
     logic [7:0]  tx_tkeep;
     logic        tx_tvalid, tx_tready, tx_tlast, tx_tuser, tx_tstart;
 
-    line_mux #(.N(3)) mux_i (
+    logic [7:0] tx_ttag;
+    assign mux_take = tx_tvalid && tx_tready;
+    assign mux_last = tx_tlast;
+    assign mux_tag  = tx_ttag;
+
+    line_mux #(.N(3), .TAG_W(8)) mux_i (
         .clk(clk), .rst(rst), .preempt_en(preempt_en),
         .s_axis_tdata(s_axis_tdata), .s_axis_tkeep(s_axis_tkeep), .s_axis_tvalid(s_axis_tvalid),
         .s_axis_tready(s_axis_tready), .s_axis_tlast(s_axis_tlast), .s_axis_tuser(s_axis_tuser),
-        .s0_tstart(s0_tstart), .s0_started(s0_started),
+        .s_axis_ttag(s_axis_ttag), .s0_tstart(s0_tstart), .s0_started(s0_started),
         .m_axis_tdata(tx_tdata), .m_axis_tkeep(tx_tkeep), .m_axis_tvalid(tx_tvalid),
         .m_axis_tready(tx_tready), .m_axis_tlast(tx_tlast), .m_axis_tuser(tx_tuser),
-        .m_axis_tstart(tx_tstart), .m_started(tx_started), .m_aborted(tx_aborted),
+        .m_axis_ttag(tx_ttag), .m_axis_tstart(tx_tstart), .m_started(tx_started),
+        .m_aborted(tx_aborted),
         .stall_cycles(stall_cycles), .preemptions(preemptions)
     );
 

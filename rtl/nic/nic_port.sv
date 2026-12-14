@@ -217,9 +217,10 @@ module nic_port
         .s_axis_tdata({host_tx_tdata, hot_tx_tdata}), .s_axis_tkeep({host_tx_tkeep, hot_tx_tkeep}),
         .s_axis_tvalid({host_tx_tvalid, hot_tx_tvalid}), .s_axis_tready(mux_tready),
         .s_axis_tlast({host_tx_tlast, hot_tx_tlast}), .s_axis_tuser({host_tx_tuser, hot_tx_tuser}),
+        .s_axis_ttag('0),
         .s0_tstart(hot_tx_tstart), .s0_started(hot_tx_started),
         .m_axis_tdata(tx_tdata), .m_axis_tkeep(tx_tkeep), .m_axis_tvalid(tx_tvalid),
-        .m_axis_tready(tx_tready), .m_axis_tlast(tx_tlast), .m_axis_tuser(tx_tuser),
+        .m_axis_tready(tx_tready), .m_axis_tlast(tx_tlast), .m_axis_tuser(tx_tuser), .m_axis_ttag(),
         .m_axis_tstart(tx_tstart), .m_started(tx_started), .m_aborted(tx_aborted),
         .stall_cycles(), .preemptions(preemptions)
     );

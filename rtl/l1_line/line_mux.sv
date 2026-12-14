@@ -13,18 +13,20 @@
 //   With preempt_en, input 0 also cuts a frame the MAC is sending: the MAC ends it with an error
 //   block (line_preempt), the rest of that frame is taken from its source and dropped, and input
 //   0's frame follows after the MAC's minimum gap.
-// - tuser (poison) passes through with each frame's last beat.
+// - tuser (poison) passes through with each frame's last beat; ttag (TAG_W bits, held for the
+//   whole frame by its source) passes through with every beat, the cut frame's last one included.
 // - stall_cycles[i] counts cycles input i had a frame waiting without being taken; preemptions
 //   counts cut frames.
-// Parameters : N (inputs, input 0 has priority and pre-empts)
+// Parameters : N (inputs, input 0 has priority and pre-empts), TAG_W (frame tag bits)
 // Latency    : 1 cycle (the register stage); a cut adds about 4 cycles before input 0's frame
 // Back-press.: per input tready, from the MAC's tready through the register stage
-// Resources  : about 160 + 32 x N flip-flops, an (N + 1)-way 74-bit mux
+// Resources  : about 160 + 32 x N + 2 x TAG_W flip-flops, an (N + 1)-way (74 + TAG_W)-bit mux
 
 `default_nettype none
 
 module line_mux #(
-    parameter int unsigned N = 3
+    parameter int unsigned N     = 3,
+    parameter int unsigned TAG_W = 1
 ) (
     input  wire                 clk,
     input  wire                 rst,
@@ -36,6 +38,7 @@ module line_mux #(
     output logic [N-1:0]        s_axis_tready,
     input  wire  [N-1:0]        s_axis_tlast,
     input  wire  [N-1:0]        s_axis_tuser,
+    input  wire  [N-1:0][TAG_W-1:0] s_axis_ttag,
     input  wire                 s0_tstart,
     output logic                s0_started,
 
@@ -45,6 +48,7 @@ module line_mux #(
     input  wire                 m_axis_tready,
     output logic                m_axis_tlast,
     output logic                m_axis_tuser,
+    output logic [TAG_W-1:0]    m_axis_ttag,
     output logic                m_axis_tstart,
     input  wire                 m_started,     // the MAC took a frame start
     input  wire                 m_aborted,     // the MAC sent an error block
@@ -64,13 +68,15 @@ module line_mux #(
     logic          reg_valid, reg_last, reg_user;
     logic [63:0]   reg_data;
     logic [7:0]    reg_keep;
+    logic [TAG_W-1:0] reg_tag;
     logic [SW-1:0] reg_src;
 
     // ------------------------------------------------------------------ arbitration and cutting
     logic [N-1:0]  grant, drain;
     logic          busy, begun, cutting, send_last, cut_done, cut_start, park;
     logic          sink_idle, parked;
-    logic [73:0]   park_beat;
+    localparam int unsigned BW = 74 + TAG_W;  // a beat: data, keep, last, user, tag
+    logic [BW-1:0] park_beat;
     logic [SW-1:0] park_src;
 
     wire [N-1:0]   req0      = N'(s_axis_tvalid[0] || s0_tstart);
@@ -80,11 +86,12 @@ module line_mux #(
     wire [N-1:0]   req       = cutting ? '0 : parked ? req_all & (req0 | req_park) : req_all;
     wire [SW-1:0]  g         = index(grant);
     wire           unpark    = parked && park_src == g;  // the granted frame resumes: parked beat first
-    wire [73:0]    next_beat = unpark ? park_beat
-                             : {s_axis_tdata[g], s_axis_tkeep[g], s_axis_tlast[g], s_axis_tuser[g]};
+    wire [BW-1:0]  next_beat = unpark ? park_beat
+                             : {s_axis_tdata[g], s_axis_tkeep[g], s_axis_tlast[g], s_axis_tuser[g],
+                                s_axis_ttag[g]};
     wire           can_load  = (!reg_valid || m_axis_tready) && !cutting && grant != '0;
     wire           load      = can_load && (unpark || s_axis_tvalid[g]);
-    wire           last_load = load && next_beat[1];
+    wire           last_load = load && next_beat[TAG_W + 1];
 
     line_mux_arb #(.N(N)) arb_i (
         .clk(clk), .rst(rst), .req(req), .last_taken(last_load),
@@ -113,7 +120,7 @@ module line_mux #(
     always_ff @(posedge clk) begin
         if (load) begin
             reg_valid <= 1'b1;
-            {reg_data, reg_keep, reg_last, reg_user} <= next_beat;
+            {reg_data, reg_keep, reg_last, reg_user, reg_tag} <= next_beat;
             reg_src   <= g;
             if (unpark) parked <= 1'b0;
         end else if (m_axis_tready) begin
@@ -122,7 +129,7 @@ module line_mux #(
         if (park) begin
             // The MAC hasn't started this frame: keep its first beat for when it resumes.
             parked    <= 1'b1;
-            park_beat <= {reg_data, reg_keep, reg_last, reg_user};
+            park_beat <= {reg_data, reg_keep, reg_last, reg_user, reg_tag};
             park_src  <= reg_src;
             reg_valid <= 1'b0;
             begun     <= 1'b0;
@@ -150,6 +157,7 @@ module line_mux #(
     assign m_axis_tkeep  = send_last ? 8'hFF : reg_keep;
     assign m_axis_tlast  = send_last || reg_last;
     assign m_axis_tuser  = send_last || reg_user;
+    assign m_axis_ttag   = reg_tag;
     assign m_axis_tstart = s0_tstart && grant[0] && !cutting;
     assign s0_started    = m_started && (reg_valid ? reg_src == '0 : grant[0]);
 

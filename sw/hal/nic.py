@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from sw.hal.csr import WORD_BYTES, CsrBlock, CsrBus
+from sw.hal.flows import Flows, FlowTag
 from sw.hal.match import Entry, Fields, Key
 from sw.hal.regmaps.nic import BLOCK
 
@@ -232,6 +233,10 @@ class Nic:
         """Transceiver loopback: 0 normal, 2 near-end PMA, 4 far-end PMA."""
         self.regs.update("ctrl", **{f"sfp{port}_loopback": mode})
 
+    def flows(self) -> Flows:
+        """Port 0's flow table (count 0 on a NIC built without flows)."""
+        return Flows(self.regs)
+
     def set_preempt(self, enabled: bool) -> None:
         self.regs.update("ctrl", preempt_en=int(enabled))
 
@@ -276,20 +281,39 @@ class Nic:
         """Transmit slots free now."""
         return SLOTS - ring_used(self._tx_head[port], self.regs.read("tx_tail", port))
 
-    def send(self, port: int, frames: Sequence[bytes], poison: bool = False) -> int:
+    def send(
+        self,
+        port: int,
+        frames: Sequence[bytes],
+        poison: bool = False,
+        tags: Sequence[FlowTag | None] | None = None,
+    ) -> int:
         """Queue frames on the port, as many as there are free slots, and hand them over with one
-        index write. Returns how many were queued; the rest are for the caller to retry."""
+        index write. Returns how many were queued; the rest are for the caller to retry.
+
+        On an order port, a frame with a FlowTag is stamped if the card owns its flow (see
+        sw.hal.flows): its IP ID, SEQ, ACK and counter (with ctr) zero, and its checksums computed
+        that way."""
+        if tags is not None and len(tags) != len(frames):
+            raise ValueError("one tag (or None) per frame")
         for frame in frames:
             if not 0 < len(frame) <= SLOT_BYTES:
                 raise ValueError(f"a frame of {len(frame)} bytes does not fit a slot")
         count = min(len(frames), self.tx_free(port))
         head = self._tx_head[port]
-        for frame in frames[:count]:
+        for i, frame in enumerate(frames[:count]):
             slot = head % SLOTS
+            tag = tags[i] if tags is not None else None
             self.bus.write_words(
                 window(port, Ring.TX_DATA) + slot * SLOT_BYTES, bytes_to_words(frame)
             )
-            header = FrameHeader(len(frame), poison=poison).pack()
+            header = FrameHeader(
+                len(frame),
+                poison=poison,
+                stamp=tag is not None,
+                flow=tag.flow if tag is not None else 0,
+                ctr=tag is not None and tag.ctr,
+            ).pack()
             self.bus.write_words(
                 window(port, Ring.TX_HEADER) + slot * HEADER_BYTES,
                 int_to_words(header, HEADER_BYTES // WORD_BYTES),

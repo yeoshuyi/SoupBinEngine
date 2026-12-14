@@ -8,6 +8,8 @@ error responses (docs/nic.md). The line side is Python:
 - A frame the host sends goes to `wire[port]`; or back into the same port when that port's
   transceiver is in near-end PMA loopback; or into the other port when `cable` joins them.
   `hold_tx[port]` keeps frames in the transmit ring, as a busy line would, so the ring can fill.
+- With `flows`, port 0 is an order port (sw.hal.mock_flows): its frames pass the stamper, and
+  `send_hot(flow, frame, ctr, poison)` is a frame from the hot path.
 
 It is exact about what the host can observe: indices, drops, counters, headers, bus errors. It is
 not about timing: a frame the host hands over is sent at once, and the start-of-frame stamp is a
@@ -20,6 +22,7 @@ from dataclasses import dataclass
 
 from sw.hal.csr import WORD_BYTES, Access, BusError, CsrBlock, Register, WordBus
 from sw.hal.match import route
+from sw.hal.mock_flows import MockFlowTable
 from sw.hal.nic import (
     HEADER_BYTES,
     HOST_SINK,
@@ -50,7 +53,7 @@ class SentFrame:
 
 
 class MockNic(WordBus):
-    def __init__(self) -> None:
+    def __init__(self, flows: int = 0) -> None:
         self._regs: dict[int, tuple[Register, int]] = {
             r.address(i): (r, i) for r in BLOCK.registers for i in range(r.count)
         }
@@ -69,6 +72,8 @@ class MockNic(WordBus):
         self.hot: list[list[bytes]] = [[] for _ in range(PORTS)]
         self.cycles = 0  # the card's time base, 161.13 MHz cycles
         self._block = CsrBlock(self, BLOCK)
+        self.flow_table = MockFlowTable(flows)
+        self._flow_answer = (False, 0)
 
     # Line side
 
@@ -96,6 +101,20 @@ class MockNic(WordBus):
             self._rx_header[port][slot * _HEADER_LANES : (slot + 1) * _HEADER_LANES] = lanes
             self._rx_head[port] = (self._rx_head[port] + 1) % INDEX_WRAP
 
+    def send_hot(self, flow: int, frame: bytes, ctr: bool = True, poison: bool = False) -> None:
+        """A frame from port 0's hot path, pre-stamped for its flow, which it advances."""
+        self.flow_table.hot(flow, frame, ctr, poison)
+        self._line_out(0, SentFrame(frame, poison))
+
+    def _line_out(self, port: int, sent: SentFrame) -> None:
+        loopback = BLOCK.register("ctrl").field(f"sfp{port}_loopback")
+        if loopback.get(self._reg("ctrl")) == NEAR_END_PMA:
+            self.arrive(port, sent.data, bad=sent.poison)
+        elif port in self.cable:
+            self.arrive(self.cable[port], sent.data, bad=sent.poison)
+        else:
+            self.wire[port].append(sent)
+
     def release_tx(self, port: int) -> None:
         """Send what the host has queued on a held port, and stop holding it."""
         self.hold_tx[port] = False
@@ -116,16 +135,13 @@ class MockNic(WordBus):
                 self._count("tx_bad", port)
                 continue
             start = slot * SLOT_BYTES
-            sent = SentFrame(
-                bytes(self._tx_data[port][start : start + header.length]), header.poison
-            )
-            loopback = BLOCK.register("ctrl").field(f"sfp{port}_loopback")
-            if loopback.get(self._reg("ctrl")) == NEAR_END_PMA:
-                self.arrive(port, sent.data, bad=sent.poison)
-            elif port in self.cable:
-                self.arrive(self.cable[port], sent.data, bad=sent.poison)
-            else:
-                self.wire[port].append(sent)
+            data = bytes(self._tx_data[port][start : start + header.length])
+            poison = header.poison
+            if port == 0:
+                data, poison = self.flow_table.send(
+                    data, header.stamp, header.ctr, header.flow, poison
+                )
+            self._line_out(port, SentFrame(data, poison))
 
     # Registers
 
@@ -149,6 +165,12 @@ class MockNic(WordBus):
             return self._rx_head[index]
         if reg.name == "tx_tail":
             return self._tx_tail[index]
+        if reg.name == "flow_status":
+            return int(self._flow_answer[0]) << 1 | len(self.flow_table.flows) << 8
+        if reg.name == "flow_rd_lo":
+            return self._flow_answer[1] & 0xFFFFFFFF
+        if reg.name == "flow_rd_hi":
+            return self._flow_answer[1] >> 32
         if all(f.access is Access.RO for f in reg.fields):
             return self._counts.get((reg.name, index), 0)
         return self._stored[offset]
@@ -167,6 +189,14 @@ class MockNic(WordBus):
             self._stored[offset] = word
         if reg.name == "tx_head":
             self._transmit(index)
+        if reg.name == "flow_go" and value & 1 and self.flow_table.flows:
+            cmd = self._reg("flow_cmd")
+            self._flow_answer = self.flow_table.command(
+                cmd & 3,
+                cmd >> 4 & 15,
+                cmd >> 8 & 15,
+                self._reg("flow_value_lo") | self._reg("flow_value_hi") << 32,
+            )
 
     # Bus
 

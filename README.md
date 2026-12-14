@@ -162,6 +162,7 @@ rtl/
   l1_line/       line side: frame timestamps, receive classifier, transmit mux and pre-emption
   l1_host/       host frame rings, receive and transmit
   l2_pkt/        packet helpers for the hot path: parsers, framer, taps, checksums, stamping, templates
+  l2_flow/       TCP flow hand-off: the flow table
   l3_infra/      AXI4-Lite front ends, FIFOs, rings, event log, latency probes, timestamps
   nic/           the two-port NIC: one cage's datapath, and both cages behind the host map
   common/        shared packages
@@ -194,6 +195,7 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 | [latency_budget.md](docs/latency_budget.md) | Tick-to-trade budget, where the cycles go, the speculation deadline, one-flop synchroniser MTBF |
 | [nic.md](docs/nic.md) | The two-port NIC: datapath, host channels (JTAG, PCIe), address map, frame rings, resets, match table |
 | [host.md](docs/host.md) | Host software: the bus backends, the NIC driver, the mock card, the TAP bridge |
+| [flow.md](docs/flow.md) | The TCP flow hand-off: the flow table, ownership, how frames advance a flow |
 | [packet.md](docs/packet.md) | Packet helpers for the hot path: parser, framer, taps, checksums, ASCII counter, stamper, template emitter |
 | [registers.md](docs/registers.md) | Register map format, the generator and access from Python |
 | [protocols.md](docs/protocols.md) | Protocol layouts, generated offsets and field tables, codecs, the synthetic feed |

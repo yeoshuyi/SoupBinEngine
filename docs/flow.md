@@ -119,7 +119,12 @@ Built with `FLOWS` above 0 (`make nic-bit FLOWS=16`), port 0 of the NIC is an or
   `cdc_cmd` carries each command across the clocks with a request toggle, and carries its answer
   back with an acknowledge toggle. Each bus is sampled only after its toggle has crossed.
 - **Resets.** The table resets with the rings, not with the line side. A transceiver reset keeps
-  the flows, as it keeps the rings.
+  the flows, as it keeps the rings. It also abandons the frame in progress, which then advances
+  no flow, and clears the table's mark of it, so a hand-over waiting for that frame goes ahead.
+  A ring reset alone clears every flow. If it lands during a frame, that frame's end may still
+  step the cleared entry; `set_up` rewrites every field anyway.
+- **Flow numbers.** Every flow number must be below `FLOWS`. The driver checks the host's tags.
+  A hot frame isn't checked against its flow's 4-tuple, so the hot path must keep to it.
 
 ### The host side
 

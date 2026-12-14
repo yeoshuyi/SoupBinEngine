@@ -14,8 +14,10 @@
 //              after dst_done
 // Back-press.: src_busy
 // Resources  : about W + RW + 40 flip-flops
-// Constraints: src_cmd -> dst_cmd and the result -> src_result: set_max_delay -datapath_only of
-//              one period of the faster clock; the toggles: the synchronisers' own placement
+// Constraints: none beyond the clocks being asynchronous. A bus is sampled two to three cycles of
+//              the sampling clock after its toggle starts to cross, so its routing delay (a few
+//              ns at most, unconstrained under asynchronous clock groups) must stay below two of
+//              those cycles; the toggles need only the synchronisers' own placement
 
 `default_nettype none
 

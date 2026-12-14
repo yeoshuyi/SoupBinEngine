@@ -46,9 +46,9 @@ module host_pkt_tx
     input  wire              m_axis_tready,
     output logic             m_axis_tlast,
     output logic             m_axis_tuser,
-output logic             m_stamp,
-output logic             m_ctr,
-output logic [3:0]       m_flow
+    output logic             m_stamp,
+    output logic             m_ctr,
+    output logic [3:0]       m_flow
 );
 
     logic [IW:0]   head, tail;

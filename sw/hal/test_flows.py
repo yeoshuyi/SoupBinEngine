@@ -170,3 +170,8 @@ def test_frame_header_carries_the_tag() -> None:
     header = FrameHeader(100, stamp=True, flow=tag.flow, ctr=tag.ctr)
     assert header.pack() >> 20 & 0x3F == 0b11_1001
     assert FrameHeader.unpack(header.pack()) == header
+
+
+def test_a_flow_number_beyond_the_header_is_refused() -> None:
+    with pytest.raises(ValueError):
+        FrameHeader(60, stamp=True, flow=16).pack()

@@ -76,6 +76,8 @@ class FrameHeader:
     stamp: bool = False  # to send: stamp it for its flow, if the card owns the flow
 
     def pack(self) -> int:
+        if not 0 <= self.flow < 16:
+            raise ValueError(f"flow {self.flow}: the header has 4 bits for it")
         return (
             self.length
             | int(self.bad) << 16
@@ -294,8 +296,13 @@ class Nic:
         On an order port, a frame with a FlowTag is stamped if the card owns its flow (see
         sw.hal.flows): its IP ID, SEQ, ACK and counter (with ctr) zero, and its checksums computed
         that way."""
-        if tags is not None and len(tags) != len(frames):
-            raise ValueError("one tag (or None) per frame")
+        if tags is not None:
+            if len(tags) != len(frames):
+                raise ValueError("one tag (or None) per frame")
+            count_flows = self.regs.read_field("flow_status", "flows")
+            for tag in tags:
+                if tag is not None and not 0 <= tag.flow < count_flows:
+                    raise ValueError(f"flow {tag.flow}: the card has {count_flows}")
         for frame in frames:
             if not 0 < len(frame) <= SLOT_BYTES:
                 raise ValueError(f"a frame of {len(frame)} bytes does not fit a slot")

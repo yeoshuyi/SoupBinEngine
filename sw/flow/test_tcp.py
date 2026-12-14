@@ -187,6 +187,8 @@ def test_the_host_cannot_send_on_a_connection_the_card_owns() -> None:
         client.send(b"x")
     with pytest.raises(TcpError, match="too short"):
         client.send_order(b"tiny")
+    with pytest.raises(TcpError, match="card owns"):
+        client.flush()
     client.take_back()
     with pytest.raises(TcpError, match="doesn't own"):
         client.send_order(order())
@@ -203,3 +205,28 @@ def test_counter_encoding() -> None:
     assert TOKEN.encode(1234) == 0x1234 and TOKEN.decode(0x1234) == 1234
     hexc = Counter(CtrFormat.HEX, 8, 0)
     assert hexc.encode(0xBEEF) == 0xBEEF == hexc.decode(0xBEEF)
+
+
+def test_a_late_older_ack_does_not_move_back() -> None:
+    b, client = bench()
+    client.connect()
+    client.give_to_fpga(b.nic.flows(), 0, TOKEN, 1)
+    client.send_order(order())
+    client.send_order(order())
+    b.now()  # the peer takes both
+    first, second = [s for s in b.peer.segments if s.payload][-2:]
+    newest = (second.seq + len(second.payload)) % (1 << 32)
+    client._acked(newest)
+    client._acked((first.seq + len(first.payload)) % (1 << 32))  # reordered, older
+    assert client.snd_una == newest
+    client.take_back()
+    client.flush()  # nothing outstanding: returns at once
+
+
+def test_a_token_that_does_not_fit_is_refused() -> None:
+    with pytest.raises(ValueError):
+        TOKEN.encode(10**14)
+    with pytest.raises(ValueError):
+        Counter(CtrFormat.BIN, 2, 0).encode(1 << 16)
+    with pytest.raises(ValueError):
+        TOKEN.encode(-1)

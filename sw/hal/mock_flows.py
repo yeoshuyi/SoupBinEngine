@@ -128,11 +128,12 @@ class MockFlowTable:
         if op == Op.READ:
             if field == Field.ENABLE:
                 return False, int(f.enable) | int(f.fpga) << 1 | int(f.wrapped) << 3
-            return False, {
+            values: dict[int, int] = {
                 Field.LOCAL_IP: f.local_ip, Field.REMOTE_IP: f.remote_ip, Field.PORTS: f.ports,
                 Field.SEQ: f.seq, Field.ACK: f.ack, Field.IP_ID: f.ip_id, Field.CTR: f.ctr,
                 Field.CTR_CFG: f.cfg,
-            }.get(Field(field), 0)  # fmt: skip
+            }  # fmt: skip
+            return False, values.get(field, 0)  # fields 9..15 read 0, as on the card
         return False, 0
 
     def owned(self, flow: int) -> MockFlow | None:
@@ -156,19 +157,25 @@ class MockFlowTable:
             (SEQ_AT, f.seq.to_bytes(4, "big")),
             (ACK_AT, f.ack.to_bytes(4, "big")),
         )
+        # As the RTL does: bytes are written and checked only where the frame has them, but the
+        # checksum change counts every stamped byte.
         for at, data in (*values, *(((PAYLOAD_AT + f.offset, f.ctr_bytes()),) if ctr else ())):
             for i, b in enumerate(data):
+                stamped[at + i] = b
                 if at + i < len(out):
                     out[at + i] = b
-                    stamped[at + i] = b
-        bad = len(frame) < PAYLOAD_AT or frame[14] != 0x45 or frame[46] >> 4 != 5
-        bad = bad or frame[KEY_AT : KEY_AT + 12] != f.key()
+
+        def differs(at: int, want: bytes) -> bool:
+            return any(at + i < len(frame) and frame[at + i] != b for i, b in enumerate(want))
+
+        bad = (len(frame) > 14 and frame[14] != 0x45) or (len(frame) > 46 and frame[46] >> 4 != 5)
+        bad = bad or differs(KEY_AT, f.key())
         type_en, type_off, type_val = f.cfg >> 24 & 1, f.cfg >> 8 & 0xFFFF, f.cfg & 0xFF
         if ctr and type_en:
-            at = PAYLOAD_AT + type_off
-            bad = bad or at >= len(frame) or frame[at] != type_val
-        if len(out) >= PAYLOAD_AT:
+            bad = bad or differs(PAYLOAD_AT + type_off, bytes([type_val]))
+        if len(out) >= IP_CSUM_AT + 2:
             _fix(out, IP_CSUM_AT, IP_START, {o: b for o, b in stamped.items() if o < TCP_START})
+        if len(out) >= TCP_CSUM_AT + 2:
             _fix(out, TCP_CSUM_AT, TCP_START, stamped)
         poisoned = poison or bad
         if not poisoned:
@@ -185,7 +192,7 @@ class MockFlowTable:
     @staticmethod
     def _advance(frame: bytes) -> int:
         total_len = int.from_bytes(frame[16:18], "big")
-        flags = frame[47]
+        flags = frame[47] if len(frame) > 47 else 0
         return total_len - 40 + (flags >> 1 & 1) + (flags & 1)
 
     def commit(self, f: MockFlow, frame: bytes, ctr: bool) -> None:

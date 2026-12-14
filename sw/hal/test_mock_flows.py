@@ -9,7 +9,7 @@ import pytest
 from scapy.layers.inet import IP, TCP
 from scapy.layers.l2 import Ether
 
-from sw.hal.flows import CtrFormat, Field, Flow, FlowTag, ctr_cfg
+from sw.hal.flows import CtrFormat, Field, Flow, FlowError, FlowTag, ctr_cfg
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import Nic
 
@@ -101,3 +101,41 @@ def test_hot_frames_advance_their_flow_unless_poisoned() -> None:
 
 def test_a_mock_without_flows_has_none() -> None:
     assert Nic(MockNic()).flows().count == 0
+
+
+@pytest.mark.parametrize(
+    ("fmt", "width", "offset", "value", "text", "after"),
+    [
+        (CtrFormat.DEC, 5, 3, 0x99999, b"99999", 0),  # odd offset, wraps
+        (CtrFormat.HEX, 6, 7, 0x00BEEF, b"00BEEF", 0x00BEF0),
+        (CtrFormat.BIN, 4, 5, 0x01020304, bytes([1, 2, 3, 4]), 0x01020305),
+        (CtrFormat.BIN, 3, 0, 0xFFFFFF, b"\xff\xff\xff", 0),  # wraps
+    ],
+)
+def test_counter_formats_and_alignments(
+    fmt: CtrFormat, width: int, offset: int, value: int, text: bytes, after: int
+) -> None:
+    mock = MockNic(flows=1)
+    mock.cable = {0: 1, 1: 0}
+    nic = Nic(mock)
+    flows = nic.flows()
+    flows.set_up(0, Flow(*FLOW.__dict__.values()))
+    flows.write(0, Field.CTR_CFG, ctr_cfg(fmt, width, offset))
+    flows.write(0, Field.CTR, value)
+    flows.give(0)
+    payload = b"z" * 40
+    zeroed = payload[:offset] + bytes(width) + payload[offset + width :]
+    nic.send(0, [frame(0, 0, 0, zeroed)], tags=[FlowTag(0, True)])
+    stamped = payload[:offset] + text + payload[offset + width :]
+    assert [(f.data, f.bad) for f in nic.receive(1)] == [
+        (frame(FLOW.seq, FLOW.ack, FLOW.ip_id, stamped), False)
+    ]
+    assert flows.read(0, Field.CTR) == after
+    assert flows.state(0).wrapped == (after == 0)
+
+
+def test_only_the_ack_may_be_written_while_the_card_owns_a_flow() -> None:
+    _, nic = card()
+    nic.flows().write(0, Field.ACK, 1)
+    with pytest.raises(FlowError):
+        nic.flows().write(0, Field.SEQ, 1)

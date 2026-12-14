@@ -81,6 +81,9 @@ class Counter:
 
     def encode(self, value: int) -> int:
         """`value` as the flow's counter field holds it."""
+        base = {CtrFormat.DEC: 10, CtrFormat.HEX: 16}.get(self.fmt, 256)
+        if not 0 <= value < min(base**self.width, 1 << 64):
+            raise ValueError(f"token {value} does not fit {self.width} {self.fmt.name} places")
         return int(str(value), 16) if self.fmt == CtrFormat.DEC else value
 
     def decode(self, field_value: int) -> int:
@@ -155,6 +158,8 @@ class TcpClient:
 
     def flush(self, timeout: float = 5.0) -> None:
         """Wait until everything sent is acknowledged."""
+        if self.owned:
+            raise TcpError("the card owns this connection: it knows what was sent")
         self._wait(lambda: self.snd_una == self.snd_nxt, timeout, "data not acknowledged")
 
     def close(self, timeout: float = 5.0) -> None:
@@ -288,8 +293,10 @@ class TcpClient:
 
     def _acked(self, ack: int) -> None:
         if self.owned:
-            # The card sent past snd_nxt; whatever the peer acknowledges is the card's.
-            self.snd_una = ack
+            # The card sent past snd_nxt; whatever the peer acknowledges is the card's. Only
+            # forward: an older ACK arriving late says nothing new.
+            if seq_lt(self.snd_una, ack):
+                self.snd_una = ack
             return
         if seq_lt(self.snd_una, ack) and not seq_lt(self.snd_nxt, ack):
             self.snd_una = ack

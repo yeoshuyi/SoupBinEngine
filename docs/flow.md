@@ -78,7 +78,12 @@ by a pre-emption (the MAC's abort). SEQ advances by the payload, plus one for SY
 **Timing.** The data path is combinational, so the stamper adds no cycle, including for hot frames
 behind the mux. Since the bus feeds the MAC's transmit path directly, each beat's stamp bytes are
 worked out one beat ahead and registered, and the beat itself only selects them. Before that, a
-full build met timing by 34 ps on that path. The TCP checksum's change is worked out over the two cycles after a frame's first
+full build met timing by 34 ps on that path.
+
+The tightest path left is the checksum fix: the checksum word on the bus, plus the change, into
+the MAC's framing and scrambler. The NIC with 16 flows meets timing by 86 ps; without flows it has
+0.74 ns. A register stage would fix it but cost hot frames a cycle, so if the transmit path grows,
+the place to look first is the MAC's own input logic. The TCP checksum's change is worked out over the two cycles after a frame's first
 beat; the TCP checksum doesn't pass until beat 6.
 
 **Tests.** The test drives a stamper and a real flow table through 400 frames:

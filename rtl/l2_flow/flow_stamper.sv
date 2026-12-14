@@ -89,6 +89,7 @@ module flow_stamper
     logic [15:0]   total_len;
     logic [1:0]    syn_fin;
     logic [15:0]   ip_delta, tcp_delta;
+    logic [8:0]    stamp_q [8];  // the current beat's stamp bytes: write flag, value
     logic [20:0]   ctr_sum;
     logic          summed2;
 
@@ -158,6 +159,19 @@ module flow_stamper
                 summed   <= 1'b0;
             end
             if (bad_now) bad <= 1'b1;
+            // The next beat's stamp bytes, worked out now so the beat itself only selects them
+            // (the bus feeds the MAC's transmit path directly). At the first beat the flow's
+            // values come straight from the table.
+            for (int unsigned j = 0; j < 8; j++) begin
+                logic [15:0] nb;
+                nb = first ? 16'(8 + j) : base + 16'(8 + j);
+                if (first)
+                    stamp_q[j] <= stamp_byte(nb, st.ip_id, st.seq, st.ack, st_ctr,
+                                             s_ctr ? st.cfg.width : 5'd0,
+                                             16'(PAYLOAD) + st.cfg.offset);
+                else
+                    stamp_q[j] <= stamp_byte(nb, ip_id, seq, ack, ctr_v, ctr_w, ctr_off);
+            end
             // Fields the frame's end needs: the IPv4 total length (bytes 16-17), SYN and FIN (47).
             for (int unsigned j = 0; j < 8; j++) begin
                 logic [15:0] o;
@@ -194,21 +208,24 @@ module flow_stamper
     logic [15:0] base;
     assign base = 16'({beat, 3'b000});
 
-    // The value to write at frame byte o, if any.
-    function automatic logic [8:0] stamp_byte(input logic [15:0] o);
+    // The value to write at frame byte o, if any, from a flow's values.
+    function automatic logic [8:0] stamp_byte(
+        input logic [15:0] o, input logic [15:0] id, input logic [31:0] sq, input logic [31:0] ak,
+        input logic [127:0] cv, input logic [4:0] cw, input logic [15:0] co
+    );
         logic [15:0] k;
-        if (o == 16'd18) return {1'b1, ip_id[15:8]};
-        if (o == 16'd19) return {1'b1, ip_id[7:0]};
+        if (o == 16'd18) return {1'b1, id[15:8]};
+        if (o == 16'd19) return {1'b1, id[7:0]};
         if (o >= 16'd38 && o < 16'd42) begin
             k = o - 16'd38;
-            return {1'b1, seq[8*(32'd3 - 32'(k[1:0])) +: 8]};
+            return {1'b1, sq[8*(32'd3 - 32'(k[1:0])) +: 8]};
         end
         if (o >= 16'd42 && o < 16'd46) begin
             k = o - 16'd42;
-            return {1'b1, ack[8*(32'd3 - 32'(k[1:0])) +: 8]};
+            return {1'b1, ak[8*(32'd3 - 32'(k[1:0])) +: 8]};
         end
-        k = o - ctr_off;
-        if (o >= ctr_off && k < 16'(ctr_w)) return {1'b1, ctr_v[8*(32'(ctr_w)-1-32'(k[3:0])) +: 8]};
+        k = o - co;
+        if (o >= co && k < 16'(cw)) return {1'b1, cv[8*(32'(cw)-1-32'(k[3:0])) +: 8]};
         return 9'd0;
     endfunction
 
@@ -243,7 +260,7 @@ module flow_stamper
         for (int unsigned j = 0; j < 8; j++) begin
             o  = base + 16'(j);
             b  = s_axis_tdata[8*j +: 8];
-            sb = stamp_byte(o);
+            sb = stamp_q[j];
             if (!first && stamp && s_axis_tkeep[j]) begin
                 if (sb[8]) m_axis_tdata[8*j +: 8] = sb[7:0];
                 // Checks: no options, the flow's 4-tuple, the message type.

@@ -5,7 +5,7 @@ fields against limits the host sets. The host keeps the full book, so strategy l
 what to arm and with which limits.
 
 ```text
-exchange feed ──► card ──► hot path: Order Book ID match + limits ──► order out (SFP1)
+exchange feed ──► card ──► hot path: Order Book ID match + limits ──► order out (SFP0)
                    │
                    └─ copy of every market-data frame ──► host: sw/book ──► strategy
                                                                 └── rules back to the card

@@ -141,8 +141,8 @@ Single words go over BAR 0. A run of words goes by DMA when all three hold:
 - **It lies inside a ring window** (`DMA_REGIONS`). A DMA read fetches whole 32-byte beats, and the
   register block has unmapped holes, so registers stay on the BAR.
 - **It lies below 512 KiB.** The BSP library reaches only that much card memory, the size of its
-  example's. On the NIC's map that covers port 0's rings, the feed port. Port 1's rings, the order
-  port's slow path, go over the BAR.
+  example's. On the NIC's map that covers port 0's rings, where the feed and the order sessions
+  arrive (docs/ports.md). Port 1's rings, the spare port, go over the BAR.
 - **It is at least 16 words long.** A DMA transfer costs a few microseconds to set up, a BAR read
   about one.
 

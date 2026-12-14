@@ -70,6 +70,9 @@ class FrameHeader:
     poison: bool = False  # to send: send with a bad FCS
     port: int = 0  # received: the cage it came from
     ts_sof: int = 0  # received: when its start block arrived, in 161.13 MHz cycles
+    flow: int = 0  # to send, with stamp: the flow it belongs to
+    ctr: bool = False  # to send, with stamp: it carries the flow's counter
+    stamp: bool = False  # to send: stamp it for its flow, if the card owns the flow
 
     def pack(self) -> int:
         return (
@@ -77,6 +80,9 @@ class FrameHeader:
             | int(self.bad) << 16
             | int(self.poison) << 17
             | self.port << 18
+            | self.flow << 20
+            | int(self.ctr) << 24
+            | int(self.stamp) << 25
             | self.ts_sof << 64
         )
 
@@ -87,6 +93,9 @@ class FrameHeader:
             bad=bool(value >> 16 & 1),
             poison=bool(value >> 17 & 1),
             port=value >> 18 & 0x3,
+            flow=value >> 20 & 0xF,
+            ctr=bool(value >> 24 & 1),
+            stamp=bool(value >> 25 & 1),
             ts_sof=value >> 64 & ((1 << 64) - 1),
         )
 

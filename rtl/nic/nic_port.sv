@@ -207,7 +207,8 @@ module nic_port
         .clk(clk), .rst(ring_rst), .frame_rst(rst),
         .m_axis_tdata(host_tx_tdata), .m_axis_tkeep(host_tx_tkeep),
         .m_axis_tvalid(host_tx_tvalid), .m_axis_tready(host_tx_tready),
-        .m_axis_tlast(host_tx_tlast), .m_axis_tuser(host_tx_tuser)
+        .m_axis_tlast(host_tx_tlast), .m_axis_tuser(host_tx_tuser),
+        .m_stamp(), .m_ctr(), .m_flow()
     );
 
     logic [1:0] mux_tready;

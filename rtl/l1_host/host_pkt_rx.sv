@@ -59,8 +59,8 @@ module host_pkt_rx
     wire [15:0] total = (in_frame ? bytes : '0) + 16'($countones(s_axis_tkeep));
     wire [63:0] frame_ts = in_frame ? ts : ts_sof;
     pkt_hdr_t hdr;
-    assign hdr = '{ts_sof: frame_ts, reserved: '0, port: port, poison: 1'b0, bad: s_axis_tuser,
-                   length: total};
+    assign hdr = '{ts_sof: frame_ts, reserved: '0, stamp: 1'b0, ctr: 1'b0, flow: '0, port: port,
+                   poison: 1'b0, bad: s_axis_tuser, length: total};
 
     always_ff @(posedge clk) begin
         if (s_axis_tvalid) begin

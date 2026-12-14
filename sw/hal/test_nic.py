@@ -41,7 +41,16 @@ def frame(n: int, length: int = 64) -> bytes:
 
 
 def test_header_round_trip() -> None:
-    h = FrameHeader(length=1514, bad=True, poison=True, port=1, ts_sof=(1 << 64) - 3)
+    h = FrameHeader(
+        length=1514,
+        bad=True,
+        poison=True,
+        port=1,
+        ts_sof=(1 << 64) - 3,
+        flow=9,
+        ctr=True,
+        stamp=True,
+    )
     assert FrameHeader.unpack(h.pack()) == h
     assert FrameHeader(60, port=1).pack() == 60 | 1 << 18
 

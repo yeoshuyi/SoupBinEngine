@@ -4,7 +4,8 @@
 // host_wr_addr = s * SLOT_WORDS + k) and its header (host_pkt_pkg::pkt_hdr_t: length in bytes,
 // poison), then advances host_head past it; host_tail shows the frames sent, whose slots are free
 // again. On the line side ring_reader streams each frame with no gap inside it, tuser (poison) on
-// the last beat, into a transmit mux input. A frame of length 0, or longer than a slot, is skipped
+// the last beat and the header's stamp, ctr and flow on every beat (the frame's tag for the order
+// port's stamper), into a transmit mux input. A frame of length 0, or longer than a slot, is skipped
 // and counted. Resets: rst and host_rst clear the ring on both sides and must come together
 // (ring_reset_bridge); frame_rst, a reset of the line side alone, abandons a frame in progress,
 // which is sent again from its start, and keeps the ring.
@@ -44,7 +45,10 @@ module host_pkt_tx
     output logic             m_axis_tvalid,
     input  wire              m_axis_tready,
     output logic             m_axis_tlast,
-    output logic             m_axis_tuser
+    output logic             m_axis_tuser,
+output logic             m_stamp,
+output logic             m_ctr,
+output logic [3:0]       m_flow
 );
 
     logic [IW:0]   head, tail;
@@ -76,8 +80,11 @@ module host_pkt_tx
     );
 
     assign m_axis_tuser = m_axis_tlast && frame_hdr.poison;
+    assign m_stamp      = frame_hdr.stamp;
+    assign m_ctr        = frame_hdr.ctr;
+    assign m_flow       = frame_hdr.flow;
 
-    // Only the poison flag matters once a frame is being sent; ring_reader used the length.
+    // Only the poison flag and the tag matter once a frame is being sent; ring_reader used the length.
     wire unused_ok = &{1'b0, frame_hdr.ts_sof, frame_hdr.reserved, frame_hdr.port, frame_hdr.bad,
                        frame_hdr.length, 1'b0};
 

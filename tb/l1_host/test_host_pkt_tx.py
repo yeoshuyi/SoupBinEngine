@@ -27,7 +27,9 @@ async def host_frames_go_out_gapless(dut: Any) -> None:
     await ClockCycles(dut.host_clk, 3)
     dut.rst.value = dut.host_rst.value = 0
     frames: list[tuple[bytes, bool]] = []
+    tags: list[int] = []  # each frame's {stamp, ctr, flow}, from header bits 25..20
     for _ in range(80):
+        tags.append(rng.getrandbits(6))
         length = rng.choice(
             [0, 60, 64, 65, rng.randrange(1, SLOT_WORDS * 8 + 1), SLOT_WORDS * 8 + 1]
         )
@@ -51,7 +53,7 @@ async def host_frames_go_out_gapless(dut: Any) -> None:
                 dut.host_wr_en.value = 0
                 dut.host_hdr_wr_en.value = 1
                 dut.host_hdr_wr_addr.value = slot
-                dut.host_hdr_wr_data.value = len(data) | (int(poison) << 17)
+                dut.host_hdr_wr_data.value = len(data) | int(poison) << 17 | tags[written] << 20
                 await FallingEdge(dut.host_clk)
                 dut.host_hdr_wr_en.value = 0
                 head = (head + 1) % (2 * SLOTS)
@@ -62,7 +64,9 @@ async def host_frames_go_out_gapless(dut: Any) -> None:
 
     cocotb.start_soon(host())
     good = [f for f in frames if 0 < len(f[0]) <= SLOT_WORDS * 8]
+    good_tags = [t for f, t in zip(frames, tags, strict=True) if 0 < len(f[0]) <= SLOT_WORDS * 8]
     got: list[tuple[bytes, bool]] = []
+    got_tags: list[int] = []
     current = b""
     in_frame = False
     for _ in range(40000):
@@ -74,6 +78,10 @@ async def host_frames_go_out_gapless(dut: Any) -> None:
         if valid and int(dut.m_axis_tready.value):
             keep = int(dut.m_axis_tkeep.value)
             raw = int(dut.m_axis_tdata.value).to_bytes(8, "little")
+            tag = int(dut.m_stamp.value) << 5 | int(dut.m_ctr.value) << 4 | int(dut.m_flow.value)
+            if not current:
+                got_tags.append(tag)
+            assert tag == got_tags[-1], "the tag holds for the whole frame"
             current += bytes(b for i, b in enumerate(raw) if keep >> i & 1)
             in_frame = not int(dut.m_axis_tlast.value)
             if not in_frame:
@@ -85,6 +93,7 @@ async def host_frames_go_out_gapless(dut: Any) -> None:
             break
     await ClockCycles(dut.host_clk, 20)
     assert got == good
+    assert got_tags == good_tags
     assert int(dut.host_bad_frames.value) == len(frames) - len(good)
     assert int(dut.host_tail.value) == len(frames) % (2 * SLOTS), "every slot freed"
 

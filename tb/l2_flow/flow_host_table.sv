@@ -49,7 +49,8 @@ module flow_host_table
         .own_pending(own_pending), .rd_flow(rd_flow), .rd(rd),
         .lk_key('0), .lk_hit(lk_hit), .lk_flow(lk_flow), .st_flow('0), .st(st), .st_ctr(st_ctr),
         .frm_begin(frm_begin), .frm_begin_flow(frm_flow), .frm_end(frm_end),
-        .frm_end_flow(frm_flow), .frm_commit(1'b0), .frm_seq_adv('0), .frm_ctr_used(1'b0)
+        .frm_end_flow(frm_flow), .frm_commit(1'b0), .frm_seq_adv('0), .frm_ctr_used(1'b0),
+        .frm_rst(1'b0)
     );
 
     wire unused_ok = &{1'b0, lk_hit, lk_flow, st, st_ctr, 1'b0};

@@ -9,7 +9,8 @@
 // With FLOWS > 0 the port is an order port: a flow table of FLOWS TCP flows, which the host sets up
 // and hands over through flow_* (flow_host), and a stamper between the mux and the MAC. Each
 // frame is tagged at its source: a host frame from its ring header (stamp, ctr, flow), a hot frame
-// with hot_tx_flow and hot_tx_ctr.
+// with hot_tx_flow and hot_tx_ctr. A flow number must be below FLOWS: a hot frame is not checked
+// against its flow's 4-tuple, so any other number would advance some other flow.
 // Every received frame is stamped with the time its start block arrived (line_ts on the MAC's
 // receive stream, marked by the MAC's sof), and the stamp travels with the frame through the FCS
 // strip (a small queue: the strip keeps frames one to one and in order) and the classifier to the
@@ -280,7 +281,8 @@ module nic_port
             .tbl_rd(rd)
         );
 
-        // The table keeps its flows through a reset of the line side alone, like the rings.
+        // The table keeps its flows through a reset of the line side alone, like the rings; that
+        // reset abandons the stamper's frame in progress, and the table's mark of it (frm_rst).
         flow_table #(.N(FLOWS)) table_i (
             .clk(clk), .rst(ring_rst),
             .host_wr(wr), .host_wr_flow(wr_flow), .host_wr_field(wr_field),
@@ -290,7 +292,7 @@ module nic_port
             .st_flow(st_flow), .st(st), .st_ctr(st_ctr),
             .frm_begin(frm_begin), .frm_begin_flow(begin_flow), .frm_end(frm_end),
             .frm_end_flow(end_flow), .frm_commit(commit), .frm_seq_adv(seq_adv),
-            .frm_ctr_used(ctr_used)
+            .frm_ctr_used(ctr_used), .frm_rst(rst)
         );
 
         flow_stamper #(.N(FLOWS)) stamper_i (

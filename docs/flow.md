@@ -172,3 +172,58 @@ On port 1, the frames of flows 0 and 1 that arrive whole must carry:
 
 The card's final state must follow from those frames. The cut frames of flow 0 must number at
 least three, and no more than the pre-emptions.
+
+## The host's TCP client
+
+`sw.flow.tcp.TcpClient` is a userspace TCP client on one NIC port. The host does the slow path:
+- ARP, answering for its own address too;
+- the handshake;
+- sending, with go-back-N retransmission;
+- teardown.
+
+**Handing over.** `give_to_fpga(flows, flow, counter, token)` hands a quiet connection to a card
+flow: everything sent must be acknowledged first, since the card keeps no copy of the host's data.
+It writes SEQ, ACK, IP ID, the 4-tuple and the counter layout, then gives the flow to the card.
+
+**While the card owns it.**
+- `send_order` sends a message for the card to stamp, with its token bytes zeroed.
+- The host keeps receiving. For each segment from the exchange it writes the new ACK into the
+  flow, then sends its pure ACK through the card's stamp, because only the card knows SEQ.
+- Whatever the exchange acknowledges, the host takes as acknowledged.
+
+**Taking back.** `take_back()` takes the flow back and returns the next Order Token. The client
+then carries on from the card's SEQ and IP ID. It can't resend what the card sent; the card's
+retransmit ring is for that.
+
+**Counters.** `Counter` gives the counter's layout and encodes its starting value: BCD digits for
+decimal, the value itself for hex and binary.
+
+### The NIC model
+
+`MockNic(flows=N)` models the order port so the client can be tested without the card. Port 0's
+frames pass a model of the stamper (`sw.hal.mock_flows`), which does:
+- the same stamping and checksum fix as the RTL;
+- the same checks and poisoning;
+- the same bookkeeping.
+
+`send_hot` stands in for the hot path. The model's tests compare its frames with the ones scapy
+builds from the values the card should write.
+
+### Tests
+
+`sw/flow/test_tcp.py` runs the client against a minimal peer on the model's other port, cabled
+back. The peer:
+- takes data only in order;
+- checks that every byte sent again matches what it already has;
+- can drop segments.
+
+The tests cover:
+- a connect, 20 KB through 20 % loss with SEQ wrapping, data from the peer, and a close;
+- a hand-over: orders stamped by the card with tokens in order, a heartbeat without one, and
+  data from the exchange that the card's ACK must follow;
+- a take-back, with the host carrying on;
+- the refusals: handing over with data in flight, sending on a flow the card owns, a short
+  order;
+- an ARP timeout.
+
+`sw/flow/test_packet.py` checks segments and ARP against scapy, and what parsing refuses.

@@ -53,7 +53,7 @@ module flow_stamper_table
         .st_flow(st_flow), .st(st), .st_ctr(st_ctr),
         .frm_begin(frm_begin), .frm_begin_flow(begin_flow), .frm_end(frm_end),
         .frm_end_flow(end_flow), .frm_commit(commit), .frm_seq_adv(seq_adv),
-        .frm_ctr_used(ctr_used)
+        .frm_ctr_used(ctr_used), .frm_rst(rst)
     );
 
     flow_stamper #(.N(4)) stamper_i (

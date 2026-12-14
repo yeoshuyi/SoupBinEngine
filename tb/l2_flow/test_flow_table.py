@@ -141,7 +141,15 @@ def ctr_near_wrap(rng: random.Random, f: Flow) -> int:
 async def flows_match_the_model_under_random_traffic(dut: Any) -> None:
     rng = random.Random(31)
     Clock(dut.clk, 6206, unit="ps").start()
-    for name in ("host_wr", "own_req", "frm_begin", "frm_end", "frm_commit", "frm_ctr_used"):
+    for name in (
+        "host_wr",
+        "own_req",
+        "frm_begin",
+        "frm_end",
+        "frm_commit",
+        "frm_ctr_used",
+        "frm_rst",
+    ):
         getattr(dut, name).value = 0
     for name in (
         "host_wr_flow", "host_wr_field", "host_wr_value", "own_flow", "own_fpga", "rd_flow",
@@ -155,6 +163,7 @@ async def flows_match_the_model_under_random_traffic(dut: Any) -> None:
     m = Model()
     frame: tuple[int, int] | None = None  # (flow, cycles left)
     seen = {"refused": 0, "flips_waited": 0, "wraps": 0, "commits": 0, "errors": 0, "hits": 0}
+    seen["frame_resets"] = 0
     for cycle in range(20000):
         # ---- this cycle's inputs
         fl = fld = val = of = target = bf = ff = 0
@@ -181,6 +190,11 @@ async def flows_match_the_model_under_random_traffic(dut: Any) -> None:
         begin = end = False
         commit = ctr_used = False
         adv = 0
+        # A reset of the datapath alone abandons the frame in progress: no end comes for it.
+        frm_rst = frame is not None and rng.random() < 0.03
+        if frm_rst:
+            frame = None
+            seen["frame_resets"] += 1
         if frame is not None:
             ff, left = frame
             if left == 0:
@@ -192,13 +206,14 @@ async def flows_match_the_model_under_random_traffic(dut: Any) -> None:
                 frame = None
             else:
                 frame = (ff, left - 1)
-        if frame is None and rng.random() < 0.3:
+        if frame is None and not frm_rst and rng.random() < 0.3:
             bf = rng.randrange(N)
             begin = True
             dut.frm_begin_flow.value = bf
             frame = (bf, rng.randrange(0, 6))
         dut.frm_begin.value, dut.frm_end.value = int(begin), int(end)
         dut.frm_commit.value, dut.frm_ctr_used.value = int(commit), int(ctr_used)
+        dut.frm_rst.value = int(frm_rst)
         rd, st = rng.randrange(N), rng.randrange(N)
         dut.rd_flow.value, dut.st_flow.value = rd, st
         if rng.random() < 0.5:
@@ -252,6 +267,9 @@ async def flows_match_the_model_under_random_traffic(dut: Any) -> None:
                 seen["errors"] += 1
         if begin:
             m.flows[bf].busy = True
+        if frm_rst:
+            for f in m.flows:
+                f.busy = False
         m.refused = False
         if wr:
             f = m.flows[fl]

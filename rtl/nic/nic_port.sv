@@ -4,7 +4,13 @@
 //   receive : MAC -> eth_rx_strip_fcs -> line_demux -> sink 0: host_pkt_rx (the host ring)
 //                                                   -> sink 1: hot_rx_* (market data, for the
 //                                                      hot path and the feed copy)
-//   transmit: hot_tx_* (input 0, early start) and host_pkt_tx (input 1) -> line_mux -> MAC
+//   transmit: hot_tx_* (input 0, early start) and host_pkt_tx (input 1) -> line_mux
+//             [-> flow_stamper, with FLOWS > 0] -> MAC
+// With FLOWS > 0 the port is an order port: a flow table of FLOWS TCP flows, which the host sets up
+// and hands over through flow_* (flow_host), and a stamper between the mux and the MAC. Each
+// frame is tagged at its source: a host frame from its ring header (stamp, ctr, flow), a hot frame
+// with hot_tx_flow and hot_tx_ctr. A flow number must be below FLOWS: a hot frame is not checked
+// against its flow's 4-tuple, so any other number would advance some other flow.
 // Every received frame is stamped with the time its start block arrived (line_ts on the MAC's
 // receive stream, marked by the MAC's sof), and the stamp travels with the frame through the FCS
 // strip (a small queue: the strip keeps frames one to one and in order) and the classifier to the
@@ -13,10 +19,11 @@
 // only with ring_rst and host_rst, which come together from ring_reset_bridge, so a reset of the
 // line side alone keeps the rings.
 // Parameters : PORT (port number in the ring headers), ENTRIES (match table), SLOTS and SLOT_WORDS
-//              (each host ring), SYNC_STAGES (receive clock crossing)
+//              (each host ring), SYNC_STAGES (receive clock crossing), FLOWS (0, or 1..16)
 // Latency    : not on the hot path except hot_tx (one register stage, see line_mux)
 // Back-press.: hot_tx_tready; none on receive
-// Resources  : the MAC/PCS, line_demux, line_mux, two host rings
+// Resources  : the MAC/PCS, line_demux, line_mux, two host rings; with FLOWS, flow_table,
+//              flow_host and flow_stamper
 
 `default_nettype none
 
@@ -29,6 +36,7 @@ module nic_port
     parameter int unsigned SLOTS       = 64,
     parameter int unsigned SLOT_WORDS  = 256,
     parameter int unsigned SYNC_STAGES = 2,
+    parameter int unsigned FLOWS       = 0,
     localparam int unsigned IW         = $clog2(SLOTS),
     localparam int unsigned AW         = IW + $clog2(SLOT_WORDS)
 ) (
@@ -60,6 +68,8 @@ module nic_port
     input  wire                        hot_tx_tuser,
     input  wire                        hot_tx_tstart,
     output logic                       hot_tx_started,
+    input  wire  [3:0]                 hot_tx_flow,
+    input  wire                        hot_tx_ctr,
 
     output logic                       block_lock,
     output logic                       cdc_overflow,
@@ -87,7 +97,16 @@ module nic_port
     input  pkt_hdr_t                   tx_hdr_wr_data,
     input  wire  [IW:0]                tx_head,
     output logic [IW:0]                tx_tail,
-    output logic [31:0]                tx_bad_frames
+    output logic [31:0]                tx_bad_frames,
+    input  wire                        flow_go,
+    input  wire  [1:0]                 flow_op,
+    input  wire  [3:0]                 flow_flow,
+    input  wire  [3:0]                 flow_field,
+    input  wire  [63:0]                flow_value,
+    output logic                       flow_busy,
+    output logic                       flow_refused,
+    output logic [63:0]                flow_rd_value,
+    output logic [31:0]                flow_lost
 );
 
     // ------------------------------------------------------------------ MAC/PCS
@@ -197,6 +216,8 @@ module nic_port
     logic [63:0] host_tx_tdata;
     logic [7:0]  host_tx_tkeep;
     logic        host_tx_tvalid, host_tx_tready, host_tx_tlast, host_tx_tuser;
+    logic        host_tx_stamp, host_tx_ctr;
+    logic [3:0]  host_tx_flow;
 
     host_pkt_tx #(.SLOTS(SLOTS), .SLOT_WORDS(SLOT_WORDS)) host_tx_i (
         .host_clk(host_clk), .host_rst(host_rst),
@@ -207,25 +228,104 @@ module nic_port
         .clk(clk), .rst(ring_rst), .frame_rst(rst),
         .m_axis_tdata(host_tx_tdata), .m_axis_tkeep(host_tx_tkeep),
         .m_axis_tvalid(host_tx_tvalid), .m_axis_tready(host_tx_tready),
-        .m_axis_tlast(host_tx_tlast), .m_axis_tuser(host_tx_tuser)
+        .m_axis_tlast(host_tx_tlast), .m_axis_tuser(host_tx_tuser),
+        .m_stamp(host_tx_stamp), .m_ctr(host_tx_ctr), .m_flow(host_tx_flow)
     );
 
     logic [1:0] mux_tready;
+    // A frame's tag: hot, stamp, ctr, flow.
+    logic [63:0] mux_tdata;
+    logic [7:0]  mux_tkeep;
+    logic        mux_tvalid, mux_tready_out, mux_tlast, mux_tuser, mux_tstart;
+    logic [6:0]  mux_tag;
 
-    line_mux #(.N(2)) mux_i (
+    line_mux #(.N(2), .TAG_W(7)) mux_i (
         .clk(clk), .rst(rst), .preempt_en(preempt_en),
         .s_axis_tdata({host_tx_tdata, hot_tx_tdata}), .s_axis_tkeep({host_tx_tkeep, hot_tx_tkeep}),
         .s_axis_tvalid({host_tx_tvalid, hot_tx_tvalid}), .s_axis_tready(mux_tready),
         .s_axis_tlast({host_tx_tlast, hot_tx_tlast}), .s_axis_tuser({host_tx_tuser, hot_tx_tuser}),
+        .s_axis_ttag({{1'b0, host_tx_stamp, host_tx_ctr, host_tx_flow},
+                      {1'b1, 1'b0, hot_tx_ctr, hot_tx_flow}}),
         .s0_tstart(hot_tx_tstart), .s0_started(hot_tx_started),
-        .m_axis_tdata(tx_tdata), .m_axis_tkeep(tx_tkeep), .m_axis_tvalid(tx_tvalid),
-        .m_axis_tready(tx_tready), .m_axis_tlast(tx_tlast), .m_axis_tuser(tx_tuser),
-        .m_axis_tstart(tx_tstart), .m_started(tx_started), .m_aborted(tx_aborted),
+        .m_axis_tdata(mux_tdata), .m_axis_tkeep(mux_tkeep), .m_axis_tvalid(mux_tvalid),
+        .m_axis_tready(mux_tready_out), .m_axis_tlast(mux_tlast), .m_axis_tuser(mux_tuser),
+        .m_axis_ttag(mux_tag), .m_axis_tstart(mux_tstart), .m_started(tx_started),
+        .m_aborted(tx_aborted),
         .stall_cycles(), .preemptions(preemptions)
     );
 
     assign hot_tx_tready  = mux_tready[0];
     assign host_tx_tready = mux_tready[1];
+
+    // ------------------------------------------------------------------ order flows
+    if (FLOWS > 0) begin : g_flows
+        localparam int unsigned FW = FLOWS > 1 ? $clog2(FLOWS) : 1;
+        logic              wr, refused, own_req, own_fpga, lk_hit;
+        logic [FW-1:0]     wr_flow, own_flow, rd_flow, lk_flow, st_flow, begin_flow, end_flow;
+        flow_pkg::field_t  wr_field;
+        logic [63:0]       wr_value;
+        logic [FLOWS-1:0]  own_pending;
+        flow_pkg::flow_t   rd, st;
+        logic [127:0]      st_ctr;
+        logic              frm_begin, frm_end, commit, ctr_used;
+        logic [15:0]       seq_adv;
+
+        flow_host #(.N(FLOWS)) host_i (
+            .host_clk(host_clk), .host_rst(host_rst), .host_go(flow_go), .host_op(flow_op),
+            .host_flow(flow_flow), .host_field(flow_field), .host_value(flow_value),
+            .host_busy(flow_busy), .host_refused(flow_refused), .host_rd_value(flow_rd_value),
+            .host_lost(flow_lost), .clk(clk), .rst(ring_rst),
+            .tbl_wr(wr), .tbl_wr_flow(wr_flow), .tbl_wr_field(wr_field), .tbl_wr_value(wr_value),
+            .tbl_refused(refused), .tbl_own_req(own_req), .tbl_own_flow(own_flow),
+            .tbl_own_fpga(own_fpga), .tbl_own_pending(own_pending), .tbl_rd_flow(rd_flow),
+            .tbl_rd(rd)
+        );
+
+        // The table keeps its flows through a reset of the line side alone, like the rings; that
+        // reset abandons the stamper's frame in progress, and the table's mark of it (frm_rst).
+        flow_table #(.N(FLOWS)) table_i (
+            .clk(clk), .rst(ring_rst),
+            .host_wr(wr), .host_wr_flow(wr_flow), .host_wr_field(wr_field),
+            .host_wr_value(wr_value), .host_refused(refused), .own_req(own_req),
+            .own_flow(own_flow), .own_fpga(own_fpga), .own_pending(own_pending),
+            .rd_flow(rd_flow), .rd(rd), .lk_key('0), .lk_hit(lk_hit), .lk_flow(lk_flow),
+            .st_flow(st_flow), .st(st), .st_ctr(st_ctr),
+            .frm_begin(frm_begin), .frm_begin_flow(begin_flow), .frm_end(frm_end),
+            .frm_end_flow(end_flow), .frm_commit(commit), .frm_seq_adv(seq_adv),
+            .frm_ctr_used(ctr_used), .frm_rst(rst)
+        );
+
+        flow_stamper #(.N(FLOWS)) stamper_i (
+            .clk(clk), .rst(rst),
+            .s_axis_tdata(mux_tdata), .s_axis_tkeep(mux_tkeep), .s_axis_tvalid(mux_tvalid),
+            .s_axis_tready(mux_tready_out), .s_axis_tlast(mux_tlast), .s_axis_tuser(mux_tuser),
+            .s_axis_tstart(mux_tstart), .s_hot(mux_tag[6]), .s_stamp(mux_tag[5]),
+            .s_ctr(mux_tag[4]), .s_flow(FW'(mux_tag[3:0])),
+            .m_axis_tdata(tx_tdata), .m_axis_tkeep(tx_tkeep), .m_axis_tvalid(tx_tvalid),
+            .m_axis_tready(tx_tready), .m_axis_tlast(tx_tlast), .m_axis_tuser(tx_tuser),
+            .m_axis_tstart(tx_tstart), .m_aborted(tx_aborted),
+            .st_flow(st_flow), .st(st), .st_ctr(st_ctr),
+            .frm_begin(frm_begin), .frm_begin_flow(begin_flow), .frm_end(frm_end),
+            .frm_end_flow(end_flow), .frm_commit(commit), .frm_seq_adv(seq_adv),
+            .frm_ctr_used(ctr_used)
+        );
+
+        wire unused_flows = &{1'b0, lk_hit, lk_flow, mux_tag[3:0], 1'b0};
+    end else begin : g_no_flows
+        assign tx_tdata       = mux_tdata;
+        assign tx_tkeep       = mux_tkeep;
+        assign tx_tvalid      = mux_tvalid;
+        assign mux_tready_out = tx_tready;
+        assign tx_tlast       = mux_tlast;
+        assign tx_tuser       = mux_tuser;
+        assign tx_tstart      = mux_tstart;
+        assign flow_busy      = 1'b0;
+        assign flow_refused   = 1'b0;
+        assign flow_rd_value  = '0;
+        assign flow_lost      = '0;
+        wire unused_flows = &{1'b0, mux_tag, flow_go, flow_op, flow_flow, flow_field, flow_value,
+                              host_tx_stamp, 1'b0};
+    end
 
     wire unused_ok = &{1'b0, ts_full, ts_empty, 1'b0};
 

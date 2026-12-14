@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from sw.hal.csr import WORD_BYTES, CsrBlock, CsrBus
+from sw.hal.flows import Flows, FlowTag
 from sw.hal.match import Entry, Fields, Key
 from sw.hal.regmaps.nic import BLOCK
 
@@ -70,13 +71,21 @@ class FrameHeader:
     poison: bool = False  # to send: send with a bad FCS
     port: int = 0  # received: the cage it came from
     ts_sof: int = 0  # received: when its start block arrived, in 161.13 MHz cycles
+    flow: int = 0  # to send, with stamp: the flow it belongs to
+    ctr: bool = False  # to send, with stamp: it carries the flow's counter
+    stamp: bool = False  # to send: stamp it for its flow, if the card owns the flow
 
     def pack(self) -> int:
+        if not 0 <= self.flow < 16:
+            raise ValueError(f"flow {self.flow}: the header has 4 bits for it")
         return (
             self.length
             | int(self.bad) << 16
             | int(self.poison) << 17
             | self.port << 18
+            | self.flow << 20
+            | int(self.ctr) << 24
+            | int(self.stamp) << 25
             | self.ts_sof << 64
         )
 
@@ -87,6 +96,9 @@ class FrameHeader:
             bad=bool(value >> 16 & 1),
             poison=bool(value >> 17 & 1),
             port=value >> 18 & 0x3,
+            flow=value >> 20 & 0xF,
+            ctr=bool(value >> 24 & 1),
+            stamp=bool(value >> 25 & 1),
             ts_sof=value >> 64 & ((1 << 64) - 1),
         )
 
@@ -223,6 +235,10 @@ class Nic:
         """Transceiver loopback: 0 normal, 2 near-end PMA, 4 far-end PMA."""
         self.regs.update("ctrl", **{f"sfp{port}_loopback": mode})
 
+    def flows(self) -> Flows:
+        """Port 0's flow table (count 0 on a NIC built without flows)."""
+        return Flows(self.regs)
+
     def set_preempt(self, enabled: bool) -> None:
         self.regs.update("ctrl", preempt_en=int(enabled))
 
@@ -267,20 +283,44 @@ class Nic:
         """Transmit slots free now."""
         return SLOTS - ring_used(self._tx_head[port], self.regs.read("tx_tail", port))
 
-    def send(self, port: int, frames: Sequence[bytes], poison: bool = False) -> int:
+    def send(
+        self,
+        port: int,
+        frames: Sequence[bytes],
+        poison: bool = False,
+        tags: Sequence[FlowTag | None] | None = None,
+    ) -> int:
         """Queue frames on the port, as many as there are free slots, and hand them over with one
-        index write. Returns how many were queued; the rest are for the caller to retry."""
+        index write. Returns how many were queued; the rest are for the caller to retry.
+
+        On an order port, a frame with a FlowTag is stamped if the card owns its flow (see
+        sw.hal.flows): its IP ID, SEQ, ACK and counter (with ctr) zero, and its checksums computed
+        that way."""
+        if tags is not None:
+            if len(tags) != len(frames):
+                raise ValueError("one tag (or None) per frame")
+            count_flows = self.regs.read_field("flow_status", "flows")
+            for tag in tags:
+                if tag is not None and not 0 <= tag.flow < count_flows:
+                    raise ValueError(f"flow {tag.flow}: the card has {count_flows}")
         for frame in frames:
             if not 0 < len(frame) <= SLOT_BYTES:
                 raise ValueError(f"a frame of {len(frame)} bytes does not fit a slot")
         count = min(len(frames), self.tx_free(port))
         head = self._tx_head[port]
-        for frame in frames[:count]:
+        for i, frame in enumerate(frames[:count]):
             slot = head % SLOTS
+            tag = tags[i] if tags is not None else None
             self.bus.write_words(
                 window(port, Ring.TX_DATA) + slot * SLOT_BYTES, bytes_to_words(frame)
             )
-            header = FrameHeader(len(frame), poison=poison).pack()
+            header = FrameHeader(
+                len(frame),
+                poison=poison,
+                stamp=tag is not None,
+                flow=tag.flow if tag is not None else 0,
+                ctr=tag is not None and tag.ctr,
+            ).pack()
             self.bus.write_words(
                 window(port, Ring.TX_HEADER) + slot * HEADER_BYTES,
                 int_to_words(header, HEADER_BYTES // WORD_BYTES),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from sw.hal.csr import BusError, WordBus
+from sw.hal.flows import FlowTag
 from sw.hal.match import Entry, Fields, Key
 from sw.hal.mock_nic import MockNic, SentFrame
 from sw.hal.nic import (
@@ -41,7 +42,16 @@ def frame(n: int, length: int = 64) -> bytes:
 
 
 def test_header_round_trip() -> None:
-    h = FrameHeader(length=1514, bad=True, poison=True, port=1, ts_sof=(1 << 64) - 3)
+    h = FrameHeader(
+        length=1514,
+        bad=True,
+        poison=True,
+        port=1,
+        ts_sof=(1 << 64) - 3,
+        flow=9,
+        ctr=True,
+        stamp=True,
+    )
     assert FrameHeader.unpack(h.pack()) == h
     assert FrameHeader(60, port=1).pack() == 60 | 1 << 18
 
@@ -239,3 +249,12 @@ def test_a_held_port_fills_its_transmit_ring() -> None:
     card.release_tx(0)
     assert [f.data for f in card.wire[0]] == [frame(i) for i in range(SLOTS)]
     assert nic.tx_free(0) == SLOTS
+
+
+def test_a_tag_for_a_flow_the_card_lacks_is_refused() -> None:
+    nic = Nic(MockNic())  # built without flows: a table of 0
+    with pytest.raises(ValueError, match="the card has 0"):
+        nic.send(0, [frame(1)], tags=[FlowTag(0)])
+    with pytest.raises(ValueError, match="one tag"):
+        nic.send(0, [frame(1)], tags=[])
+    assert nic.send(0, [frame(1)], tags=[None]) == 1

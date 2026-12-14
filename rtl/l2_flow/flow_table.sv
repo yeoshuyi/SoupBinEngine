@@ -17,6 +17,8 @@
 //   poisoned or pre-empted frame leaves no gap). A counter that steps past its last value wraps
 //   and sets wrapped.
 // One frame is in progress at a time; a frm_end and the next frm_begin may share a cycle.
+// Resets: rst clears the table; frm_rst (a reset of the datapath alone) abandons the frame in
+// progress, which ends no frame and changes no flow, so a flow's waiting hand-over can go ahead.
 // Parameters : N (flows, 1..16)
 // Latency    : state changes 1 cycle after a write, a flip or frm_end; lookups and reads 0
 // Back-press.: n/a
@@ -58,7 +60,8 @@ module flow_table
     input  wire  [FW-1:0]    frm_end_flow,
     input  wire              frm_commit,
     input  wire  [15:0]      frm_seq_adv,
-    input  wire              frm_ctr_used
+    input  wire              frm_ctr_used,
+    input  wire              frm_rst
 );
 
     if (N < 1 || N > 16) begin : g_bad
@@ -160,6 +163,7 @@ module flow_table
             end
         end
         if (frm_begin) busy[frm_begin_flow] <= 1'b1;
+        if (frm_rst) busy <= '0;
         if (host_wr) begin
             if (f[host_wr_flow].fpga && host_wr_field != F_ACK) begin
                 host_refused <= 1'b1;

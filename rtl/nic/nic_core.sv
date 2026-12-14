@@ -12,7 +12,10 @@
 // (axil_ring_port). The match table and preempt_en cross into clk through per-bit synchronisers:
 // change table entries while the traffic they match is quiet, or a frame may be routed by a
 // half-written entry. Status crosses the other way.
-// Parameters : SYNC_STAGES (receive clock crossing)
+// With FLOWS > 0, port 0 is an order port: its flow table (FLOWS flows) takes host commands
+// through the flow_* registers, and its transmit stamper stamps the frames of the flows the card
+// owns (see nic_port); hot frames name their flow with hot_tx_flow and hot_tx_ctr.
+// Parameters : SYNC_STAGES (receive clock crossing), FLOWS (port 0's flows: 0, or 1..16)
 // Latency    : see nic_port
 // Back-press.: hot_tx_tready per port
 // Resources  : two nic_port, nic_csr, nine AXI-Lite windows, about 4000 synchroniser flip-flops
@@ -23,7 +26,8 @@ module nic_core
     import line_pkg::*;
     import host_pkt_pkg::*;
 #(
-    parameter int unsigned SYNC_STAGES = 2
+    parameter int unsigned SYNC_STAGES = 2,
+    parameter int unsigned FLOWS       = 0
 ) (
     // ------------------------------------------------------------------ line side (clk)
     input  wire                 clk,
@@ -48,6 +52,8 @@ module nic_core
     input  wire  [1:0]          hot_tx_tuser,
     input  wire  [1:0]          hot_tx_tstart,
     output logic [1:0]          hot_tx_started,
+    input  wire  [1:0][3:0]     hot_tx_flow,
+    input  wire  [1:0]          hot_tx_ctr,
 
     // ------------------------------------------------------------------ host side (host_clk)
     input  wire                 host_clk,
@@ -122,6 +128,14 @@ module nic_core
     logic [7:0][1:0]  m_sinks;
     logic [7:0][31:0] m_mac_lo, k_mac_lo, m_ip, k_ip;
     logic [7:0][15:0] m_mac_hi, k_mac_hi, m_type, k_type, m_port, k_port;
+    // Port 0's flow commands (port 1 has no flows).
+    logic             flow_go;
+    logic [1:0]       flow_op;
+    logic [3:0]       flow_flow, flow_field;
+    logic [63:0]      flow_value;
+    logic [1:0]       flow_busy, flow_refused;
+    logic [1:0][63:0] flow_rd_value;
+    logic [1:0][31:0] flow_lost;
     logic [7:0][7:0]  m_proto, k_proto;
     logic             preempt_host;
     logic [1:0]       cdc_overflow_clk, demux_overflow_clk, cdc_overflow_host, demux_overflow_host;
@@ -160,7 +174,13 @@ module nic_core
         .match_mac_lo(m_mac_lo), .match_mac_hi_mac(m_mac_hi), .match_mac_hi_ethertype(m_type),
         .match_ip(m_ip), .match_l4_ip_proto(m_proto), .match_l4_dst_port(m_port),
         .mask_mac_lo(k_mac_lo), .mask_mac_hi_mac(k_mac_hi), .mask_mac_hi_ethertype(k_type),
-        .mask_ip(k_ip), .mask_l4_ip_proto(k_proto), .mask_l4_dst_port(k_port)
+        .mask_ip(k_ip), .mask_l4_ip_proto(k_proto), .mask_l4_dst_port(k_port),
+        .flow_cmd_op(flow_op), .flow_cmd_flow(flow_flow), .flow_cmd_field(flow_field),
+        .flow_value_lo(flow_value[31:0]), .flow_value_hi(flow_value[63:32]),
+        .flow_go_go(), .flow_go_wr(flow_go), .flow_status_busy(flow_busy[0]),
+        .flow_status_refused(flow_refused[0]), .flow_status_flows(5'(FLOWS)),
+        .flow_rd_lo(flow_rd_value[0][31:0]), .flow_rd_hi(flow_rd_value[0][63:32]),
+        .flow_lost(flow_lost[0])
     );
 
     // The match table, as the classifier wants it, crossed into clk with preempt_en.
@@ -203,7 +223,7 @@ module nic_core
 
         nic_port #(
             .PORT(2'(p)), .ENTRIES(ENTRIES), .SLOTS(SLOTS), .SLOT_WORDS(SLOT_WORDS),
-            .SYNC_STAGES(SYNC_STAGES)
+            .SYNC_STAGES(SYNC_STAGES), .FLOWS(p == 0 ? FLOWS : 0)
         ) port_i (
             .clk(clk), .rst(rst), .ring_rst(line_ring_rst), .rx_clk(rx_clk[p]), .rx_rst(rx_rst[p]),
             .serdes_rx_data(serdes_rx_data[p]), .serdes_tx_data(serdes_tx_data[p]), .now(now),
@@ -215,6 +235,7 @@ module nic_core
             .hot_tx_tvalid(hot_tx_tvalid[p]), .hot_tx_tready(hot_tx_tready[p]),
             .hot_tx_tlast(hot_tx_tlast[p]), .hot_tx_tuser(hot_tx_tuser[p]),
             .hot_tx_tstart(hot_tx_tstart[p]), .hot_tx_started(hot_tx_started[p]),
+            .hot_tx_flow(hot_tx_flow[p]), .hot_tx_ctr(hot_tx_ctr[p]),
             .block_lock(block_lock[p]), .cdc_overflow(cdc_overflow_clk[p]),
             .demux_overflow(demux_overflow_clk[p]), .preemptions(preemptions[p]),
             .host_clk(host_clk), .host_rst(host_ring_rst),
@@ -225,7 +246,11 @@ module nic_core
             .tx_wr_en(tx_wr_en), .tx_wr_addr(tx_wr_addr), .tx_wr_data(tx_wr_data),
             .tx_hdr_wr_en(tx_hdr_wr_en), .tx_hdr_wr_addr(tx_hdr_wr_addr),
             .tx_hdr_wr_data(tx_hdr_bits), .tx_head(tx_head[p]), .tx_tail(tx_tail[p]),
-            .tx_bad_frames(tx_bad[p])
+            .tx_bad_frames(tx_bad[p]),
+            .flow_go(p == 0 && flow_go), .flow_op(flow_op), .flow_flow(flow_flow),
+            .flow_field(flow_field), .flow_value(flow_value), .flow_busy(flow_busy[p]),
+            .flow_refused(flow_refused[p]), .flow_rd_value(flow_rd_value[p]),
+            .flow_lost(flow_lost[p])
         );
 
         // Each ring's RAM through its own window: the receive side is read, the transmit side
@@ -294,7 +319,8 @@ module nic_core
     end
 
     // The register block decodes 1 KB and repeats through the rest of its window.
-    wire unused_ok = &{1'b0, w_awaddr[WINDOW_W-1:10], w_araddr[WINDOW_W-1:10], 1'b0};
+    wire unused_ok = &{1'b0, w_awaddr[WINDOW_W-1:10], w_araddr[WINDOW_W-1:10], flow_busy[1],
+                       flow_refused[1], flow_rd_value[1], flow_lost[1], 1'b0};
 
 endmodule
 

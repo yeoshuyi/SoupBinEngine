@@ -30,7 +30,8 @@ help:
 	@echo "make eth-ll-bit    build the bring-up bitstream (SYNC_STAGES=1|2, GT_BYPASS=1|0)"
 	@echo "make hw-eth-ll     load it over JTAG and run the PMA loopback link test (~1 min)"
 	@echo "make hw-eth-ll-latency  measure loop latency on the board (RESETS=20, ~2 min)"
-	@echo "make nic-bit       build the two-port NIC bitstream (SYNC_STAGES, GT_BYPASS as above)"
+	@echo "make nic-bit       build the two-port NIC bitstream (SYNC_STAGES, GT_BYPASS as above;"
+	@echo "                   FLOWS=16 makes port 0 an order port with 16 TCP flows)"
 	@echo "make nic-pcie-bit  the NIC with PCIe (XDMA) as the host channel"
 	@echo "make nic-tap       load the NIC over JTAG and bridge its ports to TAP devices sbe0/1"
 	@echo "make as02dma       build the BSP's PCIe driver library (for the PCIe host backend)"
@@ -86,6 +87,7 @@ ooc:
 # Bring-up bitstream with the low-latency MAC/PCS, one build directory per variant.
 SYNC_STAGES ?= 1
 GT_BYPASS   ?= 1
+FLOWS       ?= 0
 ETH_LL_OUT  := build/hw/eth_ll_sync$(SYNC_STAGES)$(if $(filter 1,$(GT_BYPASS)),_byp)
 VIVADO_BATCH = . $(VIVADO_SETTINGS) >/dev/null && vivado -mode batch -nojournal -nolog -notrace
 eth-ll-bit:
@@ -95,18 +97,19 @@ eth-ll-bit:
 		grep -E '^(BSP|ETH-LL-BUILD|ERROR|CRITICAL)' vivado.out; exit $$status
 
 # The two-port NIC bitstream, one build directory per variant (same settings as eth-ll-bit).
-NIC_OUT := build/hw/nic_sync$(SYNC_STAGES)$(if $(filter 1,$(GT_BYPASS)),_byp)
-NIC_PCIE_OUT := build/hw/nic_pcie_sync$(SYNC_STAGES)$(if $(filter 1,$(GT_BYPASS)),_byp)
+NIC_VARIANT := sync$(SYNC_STAGES)$(if $(filter 1,$(GT_BYPASS)),_byp)$(if $(filter-out 0,$(FLOWS)),_flows$(FLOWS))
+NIC_OUT := build/hw/nic_$(NIC_VARIANT)
+NIC_PCIE_OUT := build/hw/nic_pcie_$(NIC_VARIANT)
 nic-bit:
 	@mkdir -p $(NIC_OUT)
 	@cd $(NIC_OUT) && $(VIVADO_BATCH) -source $(CURDIR)/scripts/build_nic.tcl \
-		-tclargs . $(SYNC_STAGES) $(GT_BYPASS) jtag > vivado.out 2>&1; status=$$?; \
+		-tclargs . $(SYNC_STAGES) $(GT_BYPASS) jtag $(FLOWS) > vivado.out 2>&1; status=$$?; \
 		grep -E '^(BSP|NIC-BUILD|ERROR|CRITICAL)' vivado.out; exit $$status
 
 nic-pcie-bit:
 	@mkdir -p $(NIC_PCIE_OUT)
 	@cd $(NIC_PCIE_OUT) && $(VIVADO_BATCH) -source $(CURDIR)/scripts/build_nic.tcl \
-		-tclargs . $(SYNC_STAGES) $(GT_BYPASS) pcie > vivado.out 2>&1; status=$$?; \
+		-tclargs . $(SYNC_STAGES) $(GT_BYPASS) pcie $(FLOWS) > vivado.out 2>&1; status=$$?; \
 		grep -E '^(BSP|NIC-PCIE-BUILD|ERROR|CRITICAL)' vivado.out; exit $$status
 
 as02dma:

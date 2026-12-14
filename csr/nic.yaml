@@ -196,3 +196,55 @@ registers:
     fields:
       - {name: ip_proto, bits: [7, 0], access: rw}
       - {name: dst_port, bits: [31, 16], access: rw}
+  - name: flow_cmd
+    offset: 0x300
+    description: >
+      A command to port 0's flow table (an order port built with flows; otherwise inert). Set
+      flow_cmd and flow_value, write flow_go, and wait for flow_status.busy to clear; then
+      flow_status.refused and flow_rd hold the answer. Op 0 writes field of flow to flow_value
+      (refused while the card owns the flow, except the ACK); op 1 hands flow to the card
+      (flow_value bit 0 = 1) or takes it back (0), once its frame in progress ends; op 2 reads
+      field. Fields: 0 local IP, 1 remote IP, 2 ports (local << 16 | remote), 3 SEQ, 4 ACK, 5 IP
+      ID, 6 counter, 7 counter layout, 8 enable (read: bit 1 card owns it, 2 hand-over pending,
+      3 counter wrapped).
+    fields:
+      - {name: op, bits: [1, 0], access: rw}
+      - {name: flow, bits: [7, 4], access: rw}
+      - {name: field, bits: [11, 8], access: rw}
+  - name: flow_value_lo
+    offset: 0x304
+    description: The value of a flow write, bits 31..0.
+    fields:
+      - {name: value, bits: [31, 0], access: rw}
+  - name: flow_value_hi
+    offset: 0x308
+    description: The value of a flow write, bits 63..32.
+    fields:
+      - {name: value, bits: [31, 0], access: rw}
+  - name: flow_go
+    offset: 0x30C
+    description: Write to send flow_cmd. Ignored (and counted in flow_lost) while busy.
+    fields:
+      - {name: go, bits: 0, access: wo}
+  - name: flow_status
+    offset: 0x310
+    description: The flow command's state.
+    fields:
+      - {name: busy, bits: 0, access: ro}
+      - {name: refused, bits: 1, access: ro, description: The last write was refused.}
+      - {name: flows, bits: [12, 8], access: ro, description: Flows in the table (0 without).}
+  - name: flow_rd_lo
+    offset: 0x314
+    description: The last read's value, bits 31..0.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: flow_rd_hi
+    offset: 0x318
+    description: The last read's value, bits 63..32.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: flow_lost
+    offset: 0x31C
+    description: Commands sent while busy, and so ignored.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}

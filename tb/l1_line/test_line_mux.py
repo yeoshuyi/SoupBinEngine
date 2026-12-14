@@ -28,6 +28,7 @@ class Sent:
     source: int
     data: bytes
     poison: bool
+    tag: int = 0  # the frame's tag, held on every beat: its source and its number there
     fire_cycle: int = -1  # hot frames: the cycle tstart was raised
     start_cycle: int = -1  # hot frames: the cycle the MAC took the start
 
@@ -40,6 +41,7 @@ class Bench:
     cut_sources: list[int] = field(default_factory=list)  # the input each cut hit, in order
     sent: list[Sent] = field(default_factory=list)
     received: list[tuple[bytes, bool]] = field(default_factory=list)  # (bytes, bad)
+    tags: list[int] = field(default_factory=list)  # each frame's tag as the MAC took it
     beats: list[list[tuple[int, int, int, int]]] = field(
         default_factory=lambda: [[] for _ in range(N)]
     )
@@ -67,6 +69,7 @@ async def _setup(dut: Any, preempt: bool) -> Bench:
     dut.s_axis_tkeep.value = 0
     dut.s_axis_tlast.value = 0
     dut.s_axis_tuser.value = 0
+    dut.s_axis_ttag.value = 0
     dut.s0_tstart.value = 0
     dut.serdes_rx_data.value = 0
     dut.rst.value = 1
@@ -82,6 +85,7 @@ async def _setup(dut: Any, preempt: bool) -> Bench:
     assert int(dut.block_lock.value)
     bench = Bench(dut)
     cocotb.start_soon(_collect(bench))
+    cocotb.start_soon(_collect_tags(bench))
     cocotb.start_soon(_count_events(bench))
     return bench
 
@@ -114,6 +118,20 @@ async def _collect(bench: Bench) -> None:
                 current = b""
 
 
+async def _collect_tags(bench: Bench) -> None:
+    """Every beat's tag as the MAC takes it: one per frame, a cut's last beat included."""
+    dut = bench.dut
+    frame: list[int] = []
+    while True:
+        await RisingEdge(dut.clk)
+        if int(dut.mux_take.value):
+            frame.append(int(dut.mux_tag.value))
+            if int(dut.mux_last.value):
+                assert len(set(frame)) == 1, f"a frame's tag changed: {frame}"
+                bench.tags.append(frame[0])
+                frame = []
+
+
 @dataclass
 class Source:
     queue: list[Sent]
@@ -141,7 +159,7 @@ async def _drive(
         await FallingEdge(dut.clk)
         bench.cycle += 1
         assert bench.cycle < limit, "the sources stopped being served (the mux is stuck)"
-        valid = data = keep = last = user = tstart = 0
+        valid = data = keep = last = user = tag = tstart = 0
         hosts_busy = any(src.queue or src.frame is not None for src in sources[1:])
         for s, src in enumerate(sources):
             if src.frame is None and src.queue:
@@ -160,6 +178,7 @@ async def _drive(
                 keep |= kp << (8 * s)
                 last |= lt << s
                 user |= us << s
+                tag |= src.frame.tag << (8 * s)
                 if s == 0 and hot and src.frame.start_cycle < 0:
                     tstart = 1
         dut.s_axis_tvalid.value = valid
@@ -167,6 +186,7 @@ async def _drive(
         dut.s_axis_tkeep.value = keep
         dut.s_axis_tlast.value = last
         dut.s_axis_tuser.value = user
+        dut.s_axis_ttag.value = tag
         dut.s0_tstart.value = tstart
         await RisingEdge(dut.clk)
         ready = int(dut.s_axis_tready.value)
@@ -209,6 +229,9 @@ def _frames(rng: random.Random, hot: int, host: int) -> list[Sent]:
                     rng.random() < 0.1,
                 )
             )
+    for s in range(N):
+        for k, f in enumerate(x for x in out if x.source == s):
+            f.tag = s << 6 | k % 64
     return out
 
 
@@ -248,6 +271,11 @@ def _check(bench: Bench, preempt: bool) -> tuple[int, list[int]]:
             )
     assert all(not q for q in expected.values()), "every frame arrived"
     assert not cuts, "every cut frame arrived"
+    # Each source's frames reach the MAC once each, in order, with their own tags.
+    for s in range(N):
+        assert [t for t in bench.tags if t >> 6 == s] == [
+            f.tag for f in bench.sent if f.source == s
+        ], f"source {s}: tags"
     delays = [f.start_cycle - f.fire_cycle for f in bench.sent if f.source == 0]
     return cut, delays
 

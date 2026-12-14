@@ -5,6 +5,7 @@ the card, the RTL in simulation, or a Python model of the card, depending only o
 given.
 
 ```text
+ sw/flow    TcpClient: ARP, handshake, retransmission; give_to_fpga / take_back (docs/flow.md)
  sw/pktio   FramePort (raw frames per port) ─── TapBridge (a port as a Linux interface)
  sw/hal     Nic: link, counters, match table, frame rings          (docs/nic.md)
             CsrBlock: registers by name, from the generated maps   (docs/registers.md)

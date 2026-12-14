@@ -96,10 +96,10 @@ def test_fragments_are_refused(flags_offset: int) -> None:
     frame = bytearray(udp.build(DATAGRAM))
     frame[20:22] = flags_offset.to_bytes(2, "big")
     frame[24:26] = b"\0\0"
-    frame[24:26] = udp._checksum(bytes(frame[14:34])).to_bytes(2, "big")
+    frame[24:26] = udp.checksum(bytes(frame[14:34])).to_bytes(2, "big")
     with pytest.raises(udp.FrameError, match="fragment"):
         udp.parse(bytes(frame))
     frame[20:22] = (0x4000).to_bytes(2, "big")  # don't-fragment alone is a whole datagram
     frame[24:26] = b"\0\0"
-    frame[24:26] = udp._checksum(bytes(frame[14:34])).to_bytes(2, "big")
+    frame[24:26] = udp.checksum(bytes(frame[14:34])).to_bytes(2, "big")
     assert udp.parse(bytes(frame)).payload == DATAGRAM.payload

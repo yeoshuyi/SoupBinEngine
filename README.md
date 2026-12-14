@@ -179,6 +179,7 @@ tests/hw/        board tests, run over JTAG
 sw/hal/          the NIC driver, register access, bus backends (JTAG, simulation, mock card)
 sw/proto/        protocol field model, generated field tables, MoldUDP64/ITCH/SoupBinTCP/OUCH codecs
 sw/pktio/        raw frames per port, the TAP bridge, pcap files, Ethernet/IPv4/UDP framing
+sw/flow/         userspace TCP client that hands its connection to the card and takes it back
 sw/book/         host order book built from the ITCH feed
 tools/           register and protocol generators, synthetic SGX feed, SystemVerilog lint, test map
 docs/            design notes, latency budget, registers, hardware evidence

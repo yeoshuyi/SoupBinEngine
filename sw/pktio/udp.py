@@ -41,7 +41,8 @@ def multicast_mac(ip: str) -> bytes:
     return bytes([0x01, 0x00, 0x5E]) + (int(addr) & 0x7FFFFF).to_bytes(3, "big")
 
 
-def _checksum(data: bytes) -> int:
+def checksum(data: bytes) -> int:
+    """The Internet checksum of `data` (RFC 1071)."""
     if len(data) % 2:
         data += b"\0"
     total = sum(int.from_bytes(data[i : i + 2], "big") for i in range(0, len(data), 2))
@@ -52,7 +53,7 @@ def _checksum(data: bytes) -> int:
 
 def _udp_checksum(src: bytes, dst: bytes, udp: bytes) -> int:
     pseudo = src + dst + struct.pack("!BBH", 0, IP_PROTO_UDP, len(udp))
-    value = _checksum(pseudo + udp)
+    value = checksum(pseudo + udp)
     return value or 0xFFFF  # 0 means "no checksum" in IPv4 UDP
 
 
@@ -67,7 +68,7 @@ def build(d: Datagram) -> bytes:
     ip = struct.pack(
         "!BBHHHBBH4s4s", 0x45, 0, ip_len, d.ip_id, 0x4000, d.ttl, IP_PROTO_UDP, 0, src, dst
     )
-    ip = ip[:10] + struct.pack("!H", _checksum(ip)) + ip[12:]
+    ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
     udp = struct.pack("!HHHH", d.src_port, d.dst_port, udp_len, 0) + d.payload
     udp = udp[:6] + struct.pack("!H", _udp_checksum(src, dst, udp)) + udp[8:]
     eth = d.dst_mac + d.src_mac + struct.pack("!H", ETHERTYPE_IPV4)
@@ -90,7 +91,7 @@ def parse(frame: bytes) -> Datagram:
         raise FrameError("an IPv4 fragment (fragments are not reassembled)")
     if proto != IP_PROTO_UDP:
         raise FrameError(f"IP protocol {proto}, not UDP")
-    if _checksum(ip) != 0:
+    if checksum(ip) != 0:
         raise FrameError("bad IPv4 header checksum")
     if ETH_LEN + ip_len > len(frame):
         raise FrameError("IPv4 length runs past the frame")
@@ -98,7 +99,7 @@ def parse(frame: bytes) -> Datagram:
     sport, dport, udp_len, udp_sum = struct.unpack("!HHHH", udp[:UDP_LEN])
     if udp_len != len(udp):
         raise FrameError(f"UDP length {udp_len}, IPv4 says {len(udp)}")
-    if udp_sum and _checksum(src + dst + struct.pack("!BBH", 0, IP_PROTO_UDP, udp_len) + udp):
+    if udp_sum and checksum(src + dst + struct.pack("!BBH", 0, IP_PROTO_UDP, udp_len) + udp):
         raise FrameError("bad UDP checksum")
     return Datagram(
         src_mac,

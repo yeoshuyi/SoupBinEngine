@@ -85,6 +85,33 @@
 //   0x120 mask_l4 x8 (stride 0x40): Mask for match_l4.
 //        rw    [7:0]   ip_proto = 0x0
 //        rw    [31:16] dst_port = 0x0
+//   0x300 flow_cmd: A command to port 0's flow table (an order port built with flows; otherwise
+//        inert). Set flow_cmd and flow_value, write flow_go, and wait for flow_status.busy to
+//        clear; then flow_status.refused and flow_rd hold the answer. Op 0 writes field of flow to
+//        flow_value (refused while the card owns the flow, except the ACK); op 1 hands flow to the
+//        card (flow_value bit 0 = 1) or takes it back (0), once its frame in progress ends; op 2
+//        reads field. Fields: 0 local IP, 1 remote IP, 2 ports (local << 16 | remote), 3 SEQ, 4
+//        ACK, 5 IP ID, 6 counter, 7 counter layout, 8 enable (read: bit 1 card owns it, 2 hand-over
+//        pending, 3 counter wrapped).
+//        rw    [1:0]   op = 0x0
+//        rw    [7:4]   flow = 0x0
+//        rw    [11:8]  field = 0x0
+//   0x304 flow_value_lo: The value of a flow write, bits 31..0.
+//        rw    [31:0]  value = 0x0
+//   0x308 flow_value_hi: The value of a flow write, bits 63..32.
+//        rw    [31:0]  value = 0x0
+//   0x30c flow_go: Write to send flow_cmd. Ignored (and counted in flow_lost) while busy.
+//        wo    [0]     go
+//   0x310 flow_status: The flow command's state.
+//        ro    [0]     busy
+//        ro    [1]     refused  The last write was refused.
+//        ro    [12:8]  flows  Flows in the table (0 without).
+//   0x314 flow_rd_lo: The last read's value, bits 31..0.
+//        ro    [31:0]  value
+//   0x318 flow_rd_hi: The last read's value, bits 63..32.
+//        ro    [31:0]  value
+//   0x31c flow_lost: Commands sent while busy, and so ignored.
+//        ro    [31:0]  value
 // Parameters : none
 // Latency    : read data 2 cycles after the AR handshake cycle; a write changes rw, w1c
 //              and wo fields, and pulses the _wr strobes, at the end of the cycle after
@@ -177,7 +204,28 @@ module nic_csr (
     output logic [7:0][31:0] mask_ip,
 
     output logic [7:0][7:0]  mask_l4_ip_proto,
-    output logic [7:0][15:0] mask_l4_dst_port
+    output logic [7:0][15:0] mask_l4_dst_port,
+
+    output logic [1:0]       flow_cmd_op,
+    output logic [3:0]       flow_cmd_flow,
+    output logic [3:0]       flow_cmd_field,
+
+    output logic [31:0]      flow_value_lo,
+
+    output logic [31:0]      flow_value_hi,
+
+    output logic             flow_go_go,
+    output logic             flow_go_wr,
+
+    input  wire              flow_status_busy,
+    input  wire              flow_status_refused,
+    input  wire  [4:0]       flow_status_flows,
+
+    input  wire  [31:0]      flow_rd_lo,
+
+    input  wire  [31:0]      flow_rd_hi,
+
+    input  wire  [31:0]      flow_lost
 );
 
     logic        reg_wr, reg_rd, reg_werr, reg_rerr;
@@ -1271,6 +1319,60 @@ module nic_csr (
         end
     end
 
+    // flow_cmd at 0x300
+    wire wr_flow_cmd = reg_wr && reg_waddr == 10'h300;
+
+    always_ff @(posedge clk) begin
+        if (wr_flow_cmd) begin
+            flow_cmd_op <= (flow_cmd_op & ~wmask[1:0]) | wbits[1:0];
+            flow_cmd_flow <= (flow_cmd_flow & ~wmask[7:4]) | wbits[7:4];
+            flow_cmd_field <= (flow_cmd_field & ~wmask[11:8]) | wbits[11:8];
+        end
+        if (rst) begin
+            flow_cmd_op <= 2'h0;
+            flow_cmd_flow <= 4'h0;
+            flow_cmd_field <= 4'h0;
+        end
+    end
+
+    // flow_value_lo at 0x304
+    wire wr_flow_value_lo = reg_wr && reg_waddr == 10'h304;
+
+    always_ff @(posedge clk) begin
+        if (wr_flow_value_lo) begin
+            flow_value_lo <= (flow_value_lo & ~wmask[31:0]) | wbits[31:0];
+        end
+        if (rst) begin
+            flow_value_lo <= 32'h00000000;
+        end
+    end
+
+    // flow_value_hi at 0x308
+    wire wr_flow_value_hi = reg_wr && reg_waddr == 10'h308;
+
+    always_ff @(posedge clk) begin
+        if (wr_flow_value_hi) begin
+            flow_value_hi <= (flow_value_hi & ~wmask[31:0]) | wbits[31:0];
+        end
+        if (rst) begin
+            flow_value_hi <= 32'h00000000;
+        end
+    end
+
+    // flow_go at 0x30c
+    wire wr_flow_go = reg_wr && reg_waddr == 10'h30c;
+
+    always_ff @(posedge clk) begin
+        flow_go_wr <= wr_flow_go;
+        if (wr_flow_go) begin
+            flow_go_go <= (flow_go_go & ~wmask[0]) | wbits[0];
+        end
+        if (rst) begin
+            flow_go_go <= 1'h0;
+            flow_go_wr <= 1'b0;
+        end
+    end
+
     // Read multiplexer and address decode; unmapped addresses answer SLVERR.
     always_comb begin
         reg_rdata = '0;
@@ -1621,6 +1723,33 @@ module nic_csr (
                 reg_rdata[7:0] = mask_l4_ip_proto[7];
                 reg_rdata[31:16] = mask_l4_dst_port[7];
             end
+            10'h300: begin
+                reg_rdata[1:0] = flow_cmd_op;
+                reg_rdata[7:4] = flow_cmd_flow;
+                reg_rdata[11:8] = flow_cmd_field;
+            end
+            10'h304: begin
+                reg_rdata[31:0] = flow_value_lo;
+            end
+            10'h308: begin
+                reg_rdata[31:0] = flow_value_hi;
+            end
+            10'h30c: begin
+            end
+            10'h310: begin
+                reg_rdata[0] = flow_status_busy;
+                reg_rdata[1] = flow_status_refused;
+                reg_rdata[12:8] = flow_status_flows;
+            end
+            10'h314: begin
+                reg_rdata[31:0] = flow_rd_lo;
+            end
+            10'h318: begin
+                reg_rdata[31:0] = flow_rd_hi;
+            end
+            10'h31c: begin
+                reg_rdata[31:0] = flow_lost;
+            end
             default: reg_rerr = 1'b1;
         endcase
     end
@@ -1642,7 +1771,8 @@ module nic_csr (
             10'h198, 10'h1d8, 10'h218, 10'h258, 10'h298, 10'h2d8,
             10'h11c, 10'h15c, 10'h19c, 10'h1dc, 10'h21c, 10'h25c,
             10'h29c, 10'h2dc, 10'h120, 10'h160, 10'h1a0, 10'h1e0,
-            10'h220, 10'h260, 10'h2a0, 10'h2e0: reg_werr = 1'b0;
+            10'h220, 10'h260, 10'h2a0, 10'h2e0, 10'h300, 10'h304,
+            10'h308, 10'h30c, 10'h310, 10'h314, 10'h318, 10'h31c: reg_werr = 1'b0;
             default: reg_werr = 1'b1;
         endcase
     end

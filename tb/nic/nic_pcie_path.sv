@@ -137,6 +137,7 @@ module nic_pcie_path (
         .hot_rx_tdata(), .hot_rx_tkeep(), .hot_rx_tvalid(), .hot_rx_tlast(), .hot_rx_tuser(),
         .hot_rx_ts(), .hot_tx_tdata('0), .hot_tx_tkeep('0), .hot_tx_tvalid('0), .hot_tx_tready(),
         .hot_tx_tlast('0), .hot_tx_tuser('0), .hot_tx_tstart('0), .hot_tx_started(),
+        .hot_tx_flow('0), .hot_tx_ctr('0),
         .host_clk(host_clk), .host_rst(host_rst),
         .s_axil_awaddr(axil_awaddr), .s_axil_awvalid(axil_awvalid), .s_axil_awready(axil_awready),
         .s_axil_wdata(axil_wdata), .s_axil_wstrb(axil_wstrb), .s_axil_wvalid(axil_wvalid),

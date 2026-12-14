@@ -8,7 +8,8 @@
 // transmit ring sent (nic_core). The host reaches the registers and rings through JTAG-to-AXI in
 // the 100 MHz system clock; PCIe replaces it later without changing nic_core. The hot-path ports
 // are left unused until the order path is built.
-// Parameters : SYNC_STAGES (receive clock crossing, 1 or 2), GT_BUFFER_BYPASS
+// Parameters : SYNC_STAGES (receive clock crossing, 1 or 2), GT_BUFFER_BYPASS, FLOWS (port 0's
+//              TCP flows, 0 for none; see nic_core)
 // Latency    : n/a (board top)
 // Back-press.: n/a (board top)
 // Resources  : nic_core, the transceivers, JTAG-to-AXI
@@ -17,7 +18,8 @@
 
 module top_nic #(
     parameter int unsigned SYNC_STAGES      = 1,
-    parameter bit          GT_BUFFER_BYPASS = 1'b1
+    parameter bit          GT_BUFFER_BYPASS = 1'b1,
+    parameter int unsigned FLOWS            = 0
 ) (
     input  wire        clk_100m_p,
     input  wire        clk_100m_n,
@@ -114,12 +116,13 @@ module top_nic #(
     logic       qpll0_lock_s, tx_done_s;
     logic [1:0] rx_done_s, power_good_s, mod_abs_s, los_s, tx_fault_s;
 
-    nic_core #(.SYNC_STAGES(SYNC_STAGES)) nic_i (
+    nic_core #(.SYNC_STAGES(SYNC_STAGES), .FLOWS(FLOWS)) nic_i (
         .clk(tx_clk), .rst(tx_rst), .rx_clk(rx_clk), .rx_rst(rx_rst),
         .serdes_rx_data(serdes_rx_data), .serdes_tx_data(serdes_tx_data), .block_lock(block_lock),
         .hot_rx_tdata(), .hot_rx_tkeep(), .hot_rx_tvalid(), .hot_rx_tlast(), .hot_rx_tuser(),
         .hot_rx_ts(), .hot_tx_tdata('0), .hot_tx_tkeep('0), .hot_tx_tvalid('0), .hot_tx_tready(),
         .hot_tx_tlast('0), .hot_tx_tuser('0), .hot_tx_tstart('0), .hot_tx_started(),
+        .hot_tx_flow('0), .hot_tx_ctr('0),
         .host_clk(clk), .host_rst(rst),
         .s_axil_awaddr(axil_awaddr), .s_axil_awvalid(axil_awvalid), .s_axil_awready(axil_awready),
         .s_axil_wdata(axil_wdata), .s_axil_wstrb(axil_wstrb), .s_axil_wvalid(axil_wvalid),

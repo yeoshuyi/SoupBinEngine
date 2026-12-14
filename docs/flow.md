@@ -90,3 +90,73 @@ beat; the TCP checksum doesn't pass until beat 6.
 Every frame out must equal scapy's build with the expected values, poisoned exactly when it should
 be. Every flow's SEQ, IP ID and token must end as the model's. The frames that went out whole must
 carry SEQ without a gap and tokens that only go up.
+
+## On the order port
+
+Built with `FLOWS` above 0 (`make nic-bit FLOWS=16`), port 0 of the NIC is an order port:
+
+```text
+ hot input ─────────(tag: hot, flow, ctr)──────┐
+                                               ├─► transmit mux ─► flow_stamper ─► MAC
+ host transmit ring ─(tag from the header)─────┘          ▲    │
+                                                    st    │    │ frm_begin / frm_end
+ host (flow_* registers) ─► flow_host ─► flow_table ◄─────┘◄───┘
+```
+
+- **The tag.** Every frame carries its tag through the mux on every beat: a parked first beat
+  and a cut frame's closing beat included.
+  - A host frame takes its tag from its ring header (`stamp`, `ctr`, `flow`).
+  - The hot path names its flow and whether the frame carries the counter.
+- **Host commands.** The host drives the table from its own clock through `flow_host`, one
+  command at a time:
+  - set `flow_cmd` and `flow_value`, write `flow_go`, and wait for `flow_status.busy` to clear;
+  - a write the table refuses (any field but the ACK while the card owns the flow) sets
+    `flow_status.refused`;
+  - a read leaves the field in `flow_rd`.
+
+  `cdc_cmd` carries each command across the clocks with a request toggle, and carries its answer
+  back with an acknowledge toggle. Each bus is sampled only after its toggle has crossed.
+- **Resets.** The table resets with the rings, not with the line side. A transceiver reset keeps
+  the flows, as it keeps the rings.
+
+### The host side
+
+`sw.hal.flows.Flows` (`Nic.flows()`) wraps the registers:
+- `set_up` writes a flow and enables it;
+- `give` hands it to the card;
+- `take_back` waits for the frame in progress, takes the flow back and returns its state.
+
+The host carries on from that state, then writes it back before handing the flow over again.
+`Nic.send(..., tags=[FlowTag(flow, ctr), ...])` sets each frame's tag.
+
+A frame the card stamps is built with the IP ID, SEQ, ACK and token zero, and its checksums
+computed that way.
+
+### One rule for the hot path
+
+A hot frame is pre-stamped from the flow's state when it fires. If a host frame of the same flow
+is ahead of it in the mux and reaches the wire whole, that frame advances the flow after the hot
+frame was stamped. The two frames would then carry the same SEQ. So the hot path fires on a flow
+only while the host has no frame of that flow queued, which is the normal case: once a flow is
+the card's, the host sends on it only through the card's stamp. The test keeps to this rule too.
+
+### Tests
+
+`tb/top/test_top_flow.py` runs `nic_core` with 4 flows and a cable between its cages, driven by
+the host driver over AXI-Lite:
+- **Flow 0** is the card's. The host sends its frames with the stamped fields zero: some long
+  (so a hot frame can cut them), some with the token, some heartbeats, some poisoned.
+- **Flow 1** is the card's, and the hot path sends its frames, pre-stamped. Some are poisoned,
+  and they pre-empt host frames on the wire.
+- **Flow 2** is the host's. Its frames are tagged all the same and must pass untouched.
+- **Hand-off.** Midway the host takes flow 0 back, carries on from what it reads, sends a few
+  frames itself and hands the flow over again.
+
+On port 1, the frames of flows 0 and 1 that arrive whole must carry:
+- SEQ without a gap;
+- IP IDs one apart;
+- tokens rising by one;
+- good checksums.
+
+The card's final state must follow from those frames. The cut frames of flow 0 must number at
+least three, and no more than the pre-emptions.

@@ -64,6 +64,9 @@ low lane first and top lane last. The write lands when its top lane arrives.
 | 16 | `bad` | Received: bad FCS, or the frame was cut short |
 | 17 | `poison` | To send: send it with a bad FCS |
 | 19:18 | `port` | Received: the cage it came from |
+| 23:20 | `flow` | To send, with `stamp`: the TCP flow it belongs to |
+| 24 | `ctr` | To send, with `stamp`: it carries the flow's counter |
+| 25 | `stamp` | To send: stamp it for its flow if the card owns the flow ([flow.md](flow.md)) |
 | 127:64 | `ts_sof` | Received: the time its start block arrived, in 161.13 MHz cycles |
 
 ## Moving frames
@@ -123,7 +126,12 @@ traffic it matches is quiet, or one frame may be routed by a half-written entry.
 ```bash
 make nic-bit              # build/hw/nic_sync1_byp/top_nic.bit (SYNC_STAGES, GT_BYPASS as eth-ll-bit)
 make nic-pcie-bit         # build/hw/nic_pcie_sync1_byp/top_nic_pcie.bit, PCIe as the host channel
+make nic-bit FLOWS=16     # build/hw/nic_sync1_byp_flows16/top_nic.bit: port 0 an order port
 ```
+
+With `FLOWS` above 0, port 0 becomes an order port: a flow table of that many TCP flows, set up
+through the `flow_*` registers, and a stamper between its transmit mux and its MAC
+([flow.md](flow.md)). Without it the registers read as a table of 0 flows.
 
 Both use `constraints/nic_core.xdc` for `nic_core` and the transceivers, plus their own pins and
 clocks (`nic.xdc`, `nic_pcie.xdc`).

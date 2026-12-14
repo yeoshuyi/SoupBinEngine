@@ -122,7 +122,18 @@ traffic. That needs the PCIe host channel.
 `XdmaBus` drives `top_nic_pcie` through the BSP's kernel-bypass driver
 ([`bsp/sw/as02dma`](https://github.com/yeoshuyi/AS02MC04-BSP/tree/main/sw/as02dma)). The card is
 bound to the kernel's generic `vfio-pci` driver, so there is no kernel module to build. The BSP's
-README covers binding the card and the IOMMU. Then:
+README covers binding the card and the IOMMU. Its
+[PCIe bring-up notes](https://github.com/yeoshuyi/AS02MC04-BSP/blob/v0.1.0/docs/pcie_bringup.md)
+cover a card passed to a virtual machine: rescanning after each JTAG load, unplugging the card from
+the guest first, no-IOMMU mode in a guest, and a closed root port memory window that makes every BAR
+read return all ones.
+
+The card enumerates as class 05/80/00 (other memory controller), so that no host driver claims it.
+Proxmox's device picker hides that class by default. `pvesh get /nodes/<node>/hardware/pci
+--pci-class-blacklist ""` lists it, and `qm set <vmid> -hostpci0 0000:01:00.0,pcie=1` (q35 machine)
+passes it through without the picker.
+
+Then:
 
 ```bash
 make as02dma                          # the driver library, into build/as02dma

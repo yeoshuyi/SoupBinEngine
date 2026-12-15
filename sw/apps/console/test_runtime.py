@@ -299,3 +299,39 @@ def test_turning_the_strategy_on_arms_only_books_that_trade() -> None:
     rt.step()
     credits = {r.name: r.credits for r in rt.controller.rule_stats()}
     assert credits == {"lift-7": rt.config.orders_per_book, "lift-9": 0}
+
+
+def test_snapshots_carry_each_trade_once_with_both_sides() -> None:
+    rt = Runtime(Config(seed=3))
+    rt.run(10)
+    snap = rt.snapshot()
+    trades = snap.trades
+    assert 0 < len(trades) <= 100
+    assert len({t.match for t in trades}) == len(trades)  # one per match, from its two fills
+    owners = {"MM", "TAKER", "NOISE", "SELLER", "MANUAL", "CARD01", "CARD02"}
+    for t in trades:
+        assert {t.buyer, t.seller} <= owners and t.quantity > 0
+        assert t.order_book_id in {7, 9} and 900 < t.price < 1100
+    ours = [t for t in trades if t.buyer.startswith("CARD")]
+    assert ours and all(t.seller != t.buyer for t in ours)
+    assert [t.t_ns for t in trades] == sorted(t.t_ns for t in trades)
+    assert {(b.order_book_id, b.partition) for b in snap.books} == {(7, 0), (9, 1)}
+    rt.run(50)
+    assert len(rt.snapshot().trades) == 100  # the latest hundred
+
+
+def test_a_stopped_runtime_refuses_commands_and_a_successor_keeps_counting() -> None:
+    rt = Runtime(Config(seed=3))
+    rt.start(speed=20)
+    rt.stop()
+    with pytest.raises(ConsoleError, match="stopped"):
+        rt.submit(Kill()).wait(0.1)  # at once: nothing would ever run it
+    after = Runtime(Config(seed=4))
+    after.follow(10_000)
+    assert after.snapshot().version == 10_001
+    after.start(speed=20)
+    try:
+        with pytest.raises(ConsoleError, match="before start"):
+            after.follow(5)
+    finally:
+        after.stop()

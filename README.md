@@ -150,7 +150,15 @@ The default build bypasses the transceiver buffers and uses the one-flop synchro
 `GT_BYPASS=0` and `SYNC_STAGES=2` select the other variants; pass the same settings to every target.
 Logs from the board are kept in [`docs/evidence/`](docs/evidence).
 
-**4. Change a register map or a protocol layout.** Edit `csr/<block>.yaml` or
+**4. Watch the loop in a browser.** The console runs the exchange simulator, the order
+sessions, the books and the card model's rules, and serves them over Tailscale
+([docs/console.md](docs/console.md)).
+
+```bash
+.venv/bin/python -m sw.apps.console          # prints http://<tailscale ip>:8410/?token=...
+```
+
+**5. Change a register map or a protocol layout.** Edit `csr/<block>.yaml` or
 `proto/<protocol>.yaml`, then run `make gen`. It regenerates the AXI4-Lite block, the Python map and
 the block's cocotb test ([docs/registers.md](docs/registers.md)), or the RTL offset package and the
 Python field tables ([docs/protocols.md](docs/protocols.md)).
@@ -201,7 +209,7 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 | [flow.md](docs/flow.md) | The TCP flow hand-off: the flow table, ownership, the stamper, the order port |
 | [t2t.md](docs/t2t.md) | The tick-to-trade block: registers, tables, the trigger, send modes, timing, the log |
 | [t2tctl.md](docs/t2tctl.md) | Rule sets: the JSON format, validation, compiling, applying by bank swap, the host executor |
-| [console.md](docs/console.md) | The console runtime: one owner thread for the whole loop, its commands, snapshots and the heartbeat. |
+| [console.md](docs/console.md) | The web console over Tailscale: running it, the page, the API, and the runtime that owns the whole loop. |
 | [strategy.md](docs/strategy.md) | The strategy API, the example BBO lifter and the end-to-end loop in mock mode |
 | [ports.md](docs/ports.md) | Port roles: the feed and the order sessions share SFP0; the lab profile |
 | [exchange_sim.md](docs/exchange_sim.md) | The lab exchange: matching engine, market data, order sessions, other players |

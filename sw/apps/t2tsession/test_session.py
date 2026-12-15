@@ -167,6 +167,27 @@ def test_a_send_that_fails_takes_no_token() -> None:
     s.take_back()  # the card's counter agrees
 
 
+def test_an_order_whose_send_raises_on_the_host_is_still_filed() -> None:
+    lab, _ = lab_with_market_maker()
+    s = session(lab, 0)
+    s.login()
+    real_send = lab.nic.send
+    lab.nic.send = lambda *a, **k: 0  # type: ignore[method-assign]
+    with pytest.raises(Exception, match="full"):
+        s.enter(7, "B", 1, 990)
+    lab.nic.send = real_send  # type: ignore[method-assign]
+    second = s.enter(7, "B", 1, 991)
+    settle(lab, [s])  # TCP retransmits the first: it reaches the exchange after all
+    assert second.token == token_text(2)
+    assert [(o.price, o.status) for o in s.orders.values()] == [
+        (990, OrderStatus.LIVE),
+        (991, OrderStatus.LIVE),
+    ]
+    with pytest.raises(SessionError, match="take the connection back"):
+        s.hand_off(lab.nic.flows(), 0)
+        s.login(client=session(lab, 0).client)
+
+
 def test_take_back_raises_if_the_card_stamped_other_tokens() -> None:
     lab, _ = lab_with_market_maker()
     s = session(lab, 0)

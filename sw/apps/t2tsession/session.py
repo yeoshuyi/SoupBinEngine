@@ -122,6 +122,8 @@ class OrderSession:
         table, `next_sequence` and `next_token` carry over, so the replay updates the orders.
         """
         if client is not None:
+            if self.on_card:
+                raise SessionError("take the connection back from the card before replacing it")
             self.client, self._reader = client, soupbintcp.PacketReader()
         if self.client.state is State.CLOSED:
             self.client.connect()
@@ -140,8 +142,8 @@ class OrderSession:
             raise SessionError(f"login rejected ({self._reject})")
 
     def logout(self, timeout: float = 2.0) -> None:
-        """Log out and close the connection, reading the server's last replies (such as the
-        cancels of orders left resting)."""
+        """Log out and close the connection. The server says nothing more on it: the cancels of
+        orders left resting come in the replay of the next login."""
         self._need_open()
         if self.on_card:
             raise SessionError("take the connection back from the card before logging out")
@@ -207,9 +209,13 @@ class OrderSession:
         order = Order(
             token, order_book_id, side, quantity, price, time_in_force, by_card=self.on_card
         )
-        self._send(packet, stamp_token=True)  # first: a send that fails takes no token
+        on_card = self.on_card
+        if on_card:  # a send that fails never reached the card, so its counter didn't move
+            self._send(packet, stamp_token=True)
         self.orders[token] = order
         self.next_token += 1
+        if not on_card:  # on the host even a send that raises is queued and retransmitted
+            self._send(packet)
         return order
 
     def cancel(self, token: str) -> None:

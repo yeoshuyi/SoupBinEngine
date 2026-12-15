@@ -30,9 +30,10 @@ alike. `server_silent` turns true after 15 s without hearing from the server.
 ## Tokens
 
 Tokens are 14 decimal digits right after the OUCH message type. The session predicts the token the
-card will stamp, so it files each order under that token before the reply comes back. An order
-takes its token only once it is sent: a send that fails leaves the prediction in step with the
-card's counter. Each
+card will stamp, so it files each order under that token before the reply comes back. While the
+card owns the connection, an order takes its token only once it is sent: a send that fails never
+reached the card, so the prediction stays in step with the card's counter. On the host, a send
+that raises is still queued and retransmitted by TCP, so the order is filed all the same. Each
 partition draws from its own range (`token_base`): with 10^12 per partition, tokens never repeat
 across partitions within a day.
 

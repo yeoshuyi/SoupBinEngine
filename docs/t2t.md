@@ -21,7 +21,7 @@ there.
 | `ctrl` | `kill` (no trigger at all), `arm_all` (triggers may fire), `deadline_margin` (cycles) |
 | `flow_mode[16]` | per flow: `confirmed` 0 is speculative, 1 is confirmed |
 | `bank` | `swap` makes the shadow bank active; `active` reads which bank is live |
-| `tbl_addr`, `tbl_wdata`, `tbl_rdata` | the table port (below) |
+| `tbl_addr`, `tbl_wdata`, `tbl_rdata`, `tbl_cursor`, `tbl_status` | the table port (below) |
 | `credit_cmd`, `credit_sel`, `credit` | set or add to an entry's credits at once; read them |
 | `log_head`, `log_tail` | the event log ring: records written, records read (modulo 256) |
 | `mold_next_lo/hi` | the next MoldUDP64 sequence number the feed should carry |
@@ -29,9 +29,16 @@ there.
 
 ## Tables
 
-Tables are reached through one port. Set `tbl_addr` to the table, row and word. Each write to
-`tbl_wdata` then writes that word in the **shadow** bank, and steps to the next word if
-`autoinc` is set. `tbl_rdata` reads the shadow bank, or the active one with `from_active`.
+Tables are reached through one port with a cursor:
+- **Set the cursor.** Writing `tbl_addr` (table, row, word) sets it; `tbl_cursor` reads it back.
+- **Write.** Each write to `tbl_wdata` writes the word at the cursor in the **shadow** bank, and
+  steps to the next word if `autoinc` is set.
+- **Read.** `tbl_rdata` reads at the cursor from the shadow bank, or from the active one with
+  `from_active`.
+- **Out of range.** An access outside its table (no such table, row or word, or a write to the
+  log) is dropped, or reads 0. Either way it sets `tbl_status.range_error` (write 1 to clear);
+  there is no bus error, since the register block answers by address alone. The driver checks
+  bounds before writing, and checks the flag after each row.
 
 | Table | Rows | Words a row | Row layout |
 |---|---|---|---|
@@ -50,15 +57,17 @@ Credits, counters and the log are live, not banked.
 
 ## The order frame
 
-An order is the flow's header row (frame bytes 0 to 47: Ethernet, IPv4 and TCP up to the window)
-followed by the entry's template (the checksum onward: SoupBinTCP and OUCH). The host builds
+An order is the flow's header row (frame bytes 0 to 47: Ethernet, IPv4 and TCP up to its flags)
+followed by the entry's template (the TCP window onward: window, checksum, urgent pointer,
+SoupBinTCP and OUCH). The host builds
 both the way it builds a frame for a card-owned flow (`docs/flow.md`):
 - IP ID, SEQ, ACK and the Order Token digits are zero;
 - the checksums cover the frame with those fields at zero.
 
 The card stamps those fields from the flow's state, and folds them into the checksums, as the
-stamper does. All flows sending this one template use the same frame length, because it sits in
-their header row. Market data decides whether an order goes, never what it says.
+stamper does. The frame length sits in the flow's header row, so every template a flow sends must
+be of that length; IPv4's Total Length and checksum in the header row assume it. Market data
+decides whether an order goes, never what it says.
 
 ## A trigger
 
@@ -80,7 +89,7 @@ For each message of a feed frame on the feed port, the block does the following:
    | `NOT_OWNED` | the entry's flow is not the card's |
    | `BAD_TEMPLATE` | the flow's header row is empty |
    | `RULE_MISS` | confirmed mode only: a rule fails |
-   | `BUSY` | the flow's last hot frame is still going out (one in flight per flow) |
+   | `BUSY` | the order port is still sending a hot frame, of any flow (one MAC sends one frame at a time) |
    | `DEADLINE` | the ingress FCS verdict would come later than the order's last beat minus `deadline_margin` |
 
 4. **Send.** The order goes out (`FIRED`). On its last beat, it commits if the rules passed and
@@ -99,6 +108,9 @@ A rule passes if all of these hold:
 - the quantity is within its bounds;
 - the price is within its signed bounds.
 
+Prices compare as signed 32-bit numbers. ITCH's "no price" (`0x80000000`) is therefore the
+lowest price, and any `price_min` above it rejects an Add Order without a price.
+
 A bound for a field the message type lacks passes:
 
 | Type | Quantity | Price |
@@ -108,6 +120,8 @@ A bound for a field the message type lacks passes:
 | `C` Order Executed with Price | executed quantity | trade price |
 | `D` Order Delete | none | none |
 | `P` Trade | quantity | trade price |
+
+A message shorter than its type's fields is not a trigger.
 
 ### Send modes and timing
 

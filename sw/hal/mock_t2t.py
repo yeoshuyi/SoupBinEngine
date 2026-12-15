@@ -9,8 +9,9 @@ A frame the NIC's match table sends to the hot path on the feed port goes throug
 1. MoldUDP64: messages already seen are skipped, a jump ahead is counted as a gap.
 2. Each tapped message (A, E, C, D, P) whose Order Book ID is in the active CAM, and whose type
    the entry's rule takes, is a trigger. The lowest matching CAM entry wins.
-3. The gates, in order: KILL, arm_all, credits, the flow owned by the card, (confirmed mode) the
-   rules, the flow's previous hot frame still going out, the FCS deadline.
+3. The gates, in order: KILL, arm_all, credits, the flow owned by the card, its header row
+   written, (confirmed mode) the rules, the order port still sending a hot frame, the FCS
+   deadline.
 4. The hot frame is the flow's header row and the entry's template, stamped as the stamper
    stamps. It commits if the rules pass (speculative mode checks them as it sends) and the ingress
    FCS is good; a committed order advances the flow and takes a credit. Otherwise it is poisoned.
@@ -79,7 +80,9 @@ class MockT2t:
         self.log: list[list[int]] = [[0] * ROW_WORDS[Table.LOG] for _ in range(LOG_SIZE)]
         self.log_head = 0
         self.mold_next = 0  # 0: take the first sequence number seen
-        self.busy_until = [-1] * flows  # card cycle of each flow's last hot frame's last beat
+        self.busy_until = -1  # card cycle of the last beat of the order port's last hot frame
+        self.cursor = 0  # the table port's cursor, laid out as tbl_addr
+        self.range_error = False
 
     @staticmethod
     def _empty() -> dict[Table, list[list[int]]]:
@@ -106,6 +109,10 @@ class MockT2t:
             return self.active << 8
         if reg.name == "tbl_rdata":
             return self._table_word(read=True)
+        if reg.name == "tbl_cursor":
+            return self.cursor
+        if reg.name == "tbl_status":
+            return int(self.range_error)
         if reg.name == "credit":
             return self.credits[self._reg("credit_sel") % len(self.credits)]
         if reg.name == "log_head":
@@ -132,6 +139,10 @@ class MockT2t:
             self._stored[offset] = word
         if reg.name == "bank" and value & 1:
             self.active ^= 1
+        elif reg.name == "tbl_addr":  # the strobe loads the cursor
+            self.cursor = value & 0x37FFFFF
+        elif reg.name == "tbl_status" and value & 1:
+            self.range_error = False
         elif reg.name == "tbl_wdata":
             self._table_word(read=False, value=value)
         elif reg.name == "credit_cmd":
@@ -141,29 +152,25 @@ class MockT2t:
                 self.credits[entry] = min(total, CREDIT_MAX)
 
     def _table_word(self, read: bool, value: int = 0) -> int:
-        a = BLOCK.register("tbl_addr")
-        addr = self._reg("tbl_addr")
-        table_no, row, word = (
-            a.field("table").get(addr),
-            a.field("row").get(addr),
-            a.field("word").get(addr),
-        )
-        if table_no == Table.LOG:
-            if not read:
-                return 0
-            rows: list[list[int]] = self.log
+        """A tbl_rdata read or tbl_wdata write at the cursor. Outside its table, the write is
+        dropped and the read gives 0; both set tbl_status.range_error."""
+        a = BLOCK.register("tbl_cursor")
+        table_no, row = a.field("table").get(self.cursor), a.field("row").get(self.cursor)
+        word = a.field("word").get(self.cursor)
+        rows: list[list[int]] | None = None
+        if table_no == Table.LOG and read:
+            rows = self.log
         elif table_no in TABLE_ROWS:
-            bank = self.active if read and a.field("from_active").get(addr) else self.active ^ 1
-            rows = self.banks[bank][Table(table_no)]
-        else:
-            raise BusError(f"t2t table {table_no}: SLVERR")
-        if row >= len(rows) or word >= len(rows[0]):
-            raise BusError(f"t2t table {table_no} row {row} word {word}: SLVERR")
+            from_active = read and a.field("from_active").get(self.cursor)
+            rows = self.banks[self.active if from_active else self.active ^ 1][Table(table_no)]
+        if rows is None or row >= len(rows) or word >= len(rows[0]):
+            self.range_error = True
+            return 0
         if read:
             return rows[row][word]
         rows[row][word] = value
-        if a.field("autoinc").get(addr):
-            self._stored[a.address()] = a.field("word").put(addr, word + 1)
+        if a.field("autoinc").get(self.cursor):
+            self.cursor = a.field("word").put(self.cursor, word + 1)
         return 0
 
     # The trigger
@@ -201,7 +208,7 @@ class MockT2t:
             if self.mold_next and seq > self.mold_next:
                 self._count(Reason.MOLD_GAP)
             self.mold_next = seq + 1
-            self._message(frame, msg_at, seq, sof, verdict, bad_fcs)
+            self._message(frame[:at], msg_at, seq, sof, verdict, bad_fcs)
         if count == 0 and sequence > self.mold_next:  # a heartbeat says where the feed is
             if self.mold_next:
                 self._count(Reason.MOLD_GAP)
@@ -210,12 +217,13 @@ class MockT2t:
     def _message(
         self, frame: bytes, at: int, seq: int, sof: int, verdict: int, bad_fcs: bool
     ) -> None:
-        tap = TAPS.get(frame[at])
+        tap = TAPS.get(frame[at])  # `frame` is cut at the message's end
         if tap is None:
             return
         obid_end = at + tap.order_book_id + 4
-        if obid_end > len(frame):
-            return
+        ends = [at + o + n for o, n in ((tap.quantity, 8), (tap.price, 4)) if o is not None]
+        if max([obid_end, at + tap.side + 1, *ends]) > len(frame):
+            return  # shorter than its type: not a trigger
         obid = int.from_bytes(frame[at + tap.order_book_id : obid_end], "big")
         bank = self.banks[self.active]
         for entry, words in enumerate(bank[Table.CAM]):
@@ -234,9 +242,7 @@ class MockT2t:
         if tap.price is not None:
             price = int.from_bytes(frame[at + tap.price : at + tap.price + 4], "big", signed=True)
             last = max(last, at + tap.price + 3)
-        confirmed = (
-            bool(self._field("flow_mode", "confirmed", cam.flow)) if cam.flow < 16 else False
-        )
+        confirmed = bool(self._field("flow_mode", "confirmed", cam.flow))
         passes = rule.passes(side, quantity, price)
         fire = beat(last if confirmed else obid_end - 1) + FIRE_DELAY
         header = bank[Table.HEADERS][cam.flow] if cam.flow < self.flows else [0] * 13
@@ -264,7 +270,7 @@ class MockT2t:
             return outcome(Reason.BAD_TEMPLATE)
         if confirmed and not passes:
             return outcome(Reason.RULE_MISS)
-        if sof + fire <= self.busy_until[cam.flow]:
+        if sof + fire <= self.busy_until:
             return outcome(Reason.BUSY)
         if verdict + self._field("ctrl", "deadline_margin") > order_end:
             return outcome(Reason.DEADLINE)
@@ -272,7 +278,7 @@ class MockT2t:
         order = unpack_bytes(header[:12]) + template[: length - HEADER_BYTES]
         poisoned, tcp_seq = self._send(cam.flow, order, not passes or bad_fcs)
         self._count(Reason.FIRED)
-        self.busy_until[cam.flow] = sof + order_end
+        self.busy_until = sof + order_end
         if not poisoned:
             self.credits[entry] -= 1
             return outcome(Reason.COMMITTED, tcp_seq)

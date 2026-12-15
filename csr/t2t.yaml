@@ -63,16 +63,18 @@ registers:
       - {name: active, bits: 8, access: ro, description: The active bank.}
   - name: tbl_addr
     offset: 0x18
-    description: Where the table port reads and writes.
+    description: >
+      Sets the table port's cursor (read it back in tbl_cursor). Write it before each run of
+      tbl_wdata writes or tbl_rdata reads.
     fields:
-      - {name: word, bits: [7, 0], access: rw, description: 32-bit word in the row.}
-      - {name: row, bits: [17, 8], access: rw}
+      - {name: word, bits: [7, 0], access: wo, description: 32-bit word in the row.}
+      - {name: row, bits: [17, 8], access: wo}
       - name: table
         bits: [22, 20]
-        access: rw
+        access: wo
         description: 0 CAM, 1 rules, 2 templates, 3 flow headers, 4 log (read only).
-      - {name: autoinc, bits: 24, access: rw, description: Step word after each tbl_wdata write.}
-      - {name: from_active, bits: 25, access: rw, description: "Read the active bank, not the shadow."}
+      - {name: autoinc, bits: 24, access: wo, description: Step word after each tbl_wdata write.}
+      - {name: from_active, bits: 25, access: wo, description: "Read the active bank, not the shadow."}
   - name: tbl_wdata
     offset: 0x1C
     description: Writes the word at tbl_addr in the shadow bank.
@@ -119,6 +121,25 @@ registers:
     offset: 0x3C
     fields:
       - {name: value, bits: [31, 0], access: ro}
+  - name: tbl_cursor
+    offset: 0xC0
+    description: The table port's cursor, laid out as tbl_addr.
+    fields:
+      - {name: word, bits: [7, 0], access: ro}
+      - {name: row, bits: [17, 8], access: ro}
+      - {name: table, bits: [22, 20], access: ro}
+      - {name: autoinc, bits: 24, access: ro}
+      - {name: from_active, bits: 25, access: ro}
+  - name: tbl_status
+    offset: 0xC4
+    description: The table port's errors.
+    fields:
+      - name: range_error
+        bits: 0
+        access: w1c
+        description: >
+          A tbl_wdata write or tbl_rdata read fell outside its table (no such table, row or word,
+          or a write to the log). The write was dropped; the read gave 0.
   - name: count
     offset: 0x80
     count: 16

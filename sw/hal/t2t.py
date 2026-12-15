@@ -111,7 +111,9 @@ class CamEntry:
 @dataclass(frozen=True)
 class Rule:
     """What a tapped message must be for the entry's order to commit. A bound the message's type
-    has no field for (no price in E or D, no quantity in D) passes."""
+    has no field for (no price in E or D, no quantity in D) passes. Prices compare as signed
+    32-bit numbers, so ITCH's "no price" (0x80000000) is the lowest: any price_min above it
+    rejects a message without a price."""
 
     type_mask: int = 0x1F
     side_mask: int = 0b11
@@ -165,7 +167,7 @@ class LogRecord:
     order_book_id: int
     sequence: int  # the message's MoldUDP64 sequence number
     sof: int  # card cycle the ingress frame started
-    fire: int  # cycles after sof: when the hot frame starts (or would have)
+    fire: int  # cycles after sof: the fire cycle (the frame starts TX_START later)
     order_end: int  # cycles after sof: the hot frame's last beat
     verdict: int  # cycles after sof: the ingress FCS verdict
     price: int
@@ -217,13 +219,24 @@ class T2t:
         self.log_records = self.regs.read_field("geometry", "log_records")
         self.feed_port = self.regs.read("feed_port")
 
+    def rows(self, table: Table) -> int:
+        return {
+            Table.CAM: self.cam_entries, Table.RULES: self.cam_entries, Table.TEMPLATES: self.slots,
+            Table.HEADERS: self.flows, Table.LOG: self.log_records,
+        }[table]  # fmt: skip
+
     def write_row(self, table: Table, row: int, words: Sequence[int]) -> None:
         """Into the shadow bank; swap() makes it live."""
         if len(words) != ROW_WORDS[table] or table is Table.LOG:
             raise T2tError(f"table {table.name} takes {ROW_WORDS[table]} words a row")
+        if not 0 <= row < self.rows(table):
+            raise T2tError(f"table {table.name} has {self.rows(table)} rows")
         self.regs.write("tbl_addr", word("tbl_addr", row=row, table=table, autoinc=1))
         for w in words:
             self.regs.write("tbl_wdata", w)
+        if self.regs.read_field("tbl_status", "range_error"):
+            self.regs.write("tbl_status", word("tbl_status", range_error=1))
+            raise T2tError(f"table {table.name} row {row}: the card refused the write")
 
     def read_row(self, table: Table, row: int, active: bool = False) -> list[int]:
         out = []

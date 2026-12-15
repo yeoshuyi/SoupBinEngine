@@ -31,12 +31,13 @@
 //   0x14 bank: The table banks.
 //        wo    [0]     swap  Write 1 to make the shadow bank active.
 //        ro    [8]     active  The active bank.
-//   0x18 tbl_addr: Where the table port reads and writes.
-//        rw    [7:0]   word = 0x0  32-bit word in the row.
-//        rw    [17:8]  row = 0x0
-//        rw    [22:20] table = 0x0  0 CAM, 1 rules, 2 templates, 3 flow headers, 4 log (read only).
-//        rw    [24]    autoinc = 0x0  Step word after each tbl_wdata write.
-//        rw    [25]    from_active = 0x0  Read the active bank, not the shadow.
+//   0x18 tbl_addr: Sets the table port's cursor (read it back in tbl_cursor). Write it before each
+//        run of tbl_wdata writes or tbl_rdata reads.
+//        wo    [7:0]   word  32-bit word in the row.
+//        wo    [17:8]  row
+//        wo    [22:20] table  0 CAM, 1 rules, 2 templates, 3 flow headers, 4 log (read only).
+//        wo    [24]    autoinc  Step word after each tbl_wdata write.
+//        wo    [25]    from_active  Read the active bank, not the shadow.
 //   0x1c tbl_wdata: Writes the word at tbl_addr in the shadow bank.
 //        wo    [31:0]  value
 //   0x20 tbl_rdata: The word at tbl_addr.
@@ -57,6 +58,16 @@
 //        ro    [31:0]  value
 //   0x3c mold_next_hi
 //        ro    [31:0]  value
+//   0xc0 tbl_cursor: The table port's cursor, laid out as tbl_addr.
+//        ro    [7:0]   word
+//        ro    [17:8]  row
+//        ro    [22:20] table
+//        ro    [24]    autoinc
+//        ro    [25]    from_active
+//   0xc4 tbl_status: The table port's errors.
+//        w1c   [0]     range_error  A tbl_wdata write or tbl_rdata read fell outside its table (no
+//                      such table, row or word, or a write to the log). The write was dropped; the
+//                      read gave 0.
 //   0x80 count x16 (stride 0x4): Counters by reason (docs/t2t.md), running freely from reset.
 //        ro    [31:0]  value
 // Parameters : GEOMETRY_CAM_ENTRIES, GEOMETRY_TPL_SLOTS, GEOMETRY_FLOWS, FEED_PORT
@@ -110,6 +121,7 @@ module t2t_csr #(
     output logic [2:0]        tbl_addr_table,
     output logic              tbl_addr_autoinc,
     output logic              tbl_addr_from_active,
+    output logic              tbl_addr_wr,
 
     output logic [31:0]       tbl_wdata,
     output logic              tbl_wdata_wr,
@@ -132,6 +144,15 @@ module t2t_csr #(
     input  wire  [31:0]       mold_next_lo,
 
     input  wire  [31:0]       mold_next_hi,
+
+    input  wire  [7:0]        tbl_cursor_word,
+    input  wire  [9:0]        tbl_cursor_row,
+    input  wire  [2:0]        tbl_cursor_table,
+    input  wire               tbl_cursor_autoinc,
+    input  wire               tbl_cursor_from_active,
+
+    output logic              tbl_status_range_error,
+    input  wire               tbl_status_range_error_set,
 
     input  wire  [15:0][31:0] count
 );
@@ -397,6 +418,7 @@ module t2t_csr #(
     wire wr_tbl_addr = reg_wr && reg_waddr == 8'h18;
 
     always_ff @(posedge clk) begin
+        tbl_addr_wr <= wr_tbl_addr;
         if (wr_tbl_addr) begin
             tbl_addr_word <= (tbl_addr_word & ~wmask[7:0]) | wbits[7:0];
             tbl_addr_row <= (tbl_addr_row & ~wmask[17:8]) | wbits[17:8];
@@ -410,6 +432,7 @@ module t2t_csr #(
             tbl_addr_table <= 3'h0;
             tbl_addr_autoinc <= 1'h0;
             tbl_addr_from_active <= 1'h0;
+            tbl_addr_wr <= 1'b0;
         end
     end
 
@@ -466,6 +489,17 @@ module t2t_csr #(
         end
         if (rst) begin
             log_tail <= 9'h000;
+        end
+    end
+
+    // tbl_status at 0xc4
+    wire wr_tbl_status = reg_wr && reg_waddr == 8'hc4;
+
+    always_ff @(posedge clk) begin
+        tbl_status_range_error <= (tbl_status_range_error & ~(wr_tbl_status ? wbits[0] : 1'h0))
+                                | tbl_status_range_error_set;
+        if (rst) begin
+            tbl_status_range_error <= 1'h0;
         end
     end
 
@@ -546,11 +580,6 @@ module t2t_csr #(
                 reg_rdata[8] = bank_active;
             end
             8'h18: begin
-                reg_rdata[7:0] = tbl_addr_word;
-                reg_rdata[17:8] = tbl_addr_row;
-                reg_rdata[22:20] = tbl_addr_table;
-                reg_rdata[24] = tbl_addr_autoinc;
-                reg_rdata[25] = tbl_addr_from_active;
             end
             8'h1c: begin
             end
@@ -576,6 +605,16 @@ module t2t_csr #(
             end
             8'h3c: begin
                 reg_rdata[31:0] = mold_next_hi;
+            end
+            8'hc0: begin
+                reg_rdata[7:0] = tbl_cursor_word;
+                reg_rdata[17:8] = tbl_cursor_row;
+                reg_rdata[22:20] = tbl_cursor_table;
+                reg_rdata[24] = tbl_cursor_autoinc;
+                reg_rdata[25] = tbl_cursor_from_active;
+            end
+            8'hc4: begin
+                reg_rdata[0] = tbl_status_range_error;
             end
             8'h80: begin
                 reg_rdata[31:0] = count[0];
@@ -636,9 +675,10 @@ module t2t_csr #(
             8'h5c, 8'h60, 8'h64, 8'h68, 8'h6c, 8'h70,
             8'h74, 8'h78, 8'h7c, 8'h14, 8'h18, 8'h1c,
             8'h20, 8'h24, 8'h28, 8'h2c, 8'h30, 8'h34,
-            8'h38, 8'h3c, 8'h80, 8'h84, 8'h88, 8'h8c,
-            8'h90, 8'h94, 8'h98, 8'h9c, 8'ha0, 8'ha4,
-            8'ha8, 8'hac, 8'hb0, 8'hb4, 8'hb8, 8'hbc: reg_werr = 1'b0;
+            8'h38, 8'h3c, 8'hc0, 8'hc4, 8'h80, 8'h84,
+            8'h88, 8'h8c, 8'h90, 8'h94, 8'h98, 8'h9c,
+            8'ha0, 8'ha4, 8'ha8, 8'hac, 8'hb0, 8'hb4,
+            8'hb8, 8'hbc: reg_werr = 1'b0;
             default: reg_werr = 1'b1;
         endcase
     end

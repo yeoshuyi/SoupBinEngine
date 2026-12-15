@@ -24,10 +24,12 @@ from sw.hal.t2t import (
     Table,
     header_words,
     pack_bytes,
+    word,
 )
 from sw.pktio.profile import Profile, apply_port_roles
 from sw.pktio.udp import Datagram, build, multicast_mac
 from sw.proto import itch, ouch, soupbintcp
+from sw.proto.fields.sgx_titan_itch import PROTOCOL
 from sw.proto.model import Value
 from sw.proto.moldudp64 import Packet
 
@@ -42,7 +44,7 @@ def ip(text: str) -> int:
     return int.from_bytes(bytes(int(b) for b in text.split(".")), "big")
 
 
-def order_frame(price: int = 101) -> bytes:
+def order_frame(price: int = 101, flow: int = 0) -> bytes:
     """An Enter Order as the host builds it for the card: stamped fields zero."""
     values: dict[str, Value] = {
         "order_token": "", "order_book_id": OBID, "side": "S", "quantity": 5, "price": price,
@@ -52,8 +54,8 @@ def order_frame(price: int = 101) -> bytes:
     payload = soupbintcp.encode("unsequenced_data", payload=ouch.encode("enter_order", values))
     payload = payload[: TOKEN.offset] + bytes(TOKEN.width) + payload[TOKEN.offset + TOKEN.width :]
     segment = Segment(
-        P.card_mac, EXCHANGE_MAC, P.card_ip, P.exchange_ip, P.local_ports[0], P.session_ports[0],
-        0, 0, PSH | 0x10, payload,
+        P.card_mac, EXCHANGE_MAC, P.card_ip, P.exchange_ip, P.local_ports[flow],
+        P.session_ports[flow], 0, 0, PSH | 0x10, payload,
     )  # fmt: skip
     return build_segment(segment)
 
@@ -88,6 +90,24 @@ class Card:
         self.t2t.write_row(Table.RULES, 0, rule.words())
         if swap:
             self.t2t.swap()
+
+    def second_flow(self, obid: int, header: bool = True) -> None:
+        """Flow 1 owned by the card, entry 1 armed on `obid` with it, in a whole new image."""
+        flow = Flow(
+            ip(P.card_ip), ip(P.exchange_ip), P.local_ports[1], P.session_ports[1], 77, 88, 1,
+            TOKEN.encode(500), TOKEN.cfg(),
+        )  # fmt: skip
+        self.flows.set_up(1, flow)
+        self.flows.give(1)
+        self.load(OBID, Rule(), swap=False)
+        frame = order_frame(flow=1)
+        if header:
+            self.t2t.write_row(Table.HEADERS, 1, header_words(frame[:HEADER_BYTES], len(frame)))
+        self.t2t.write_row(Table.TEMPLATES, 4, pack_bytes(frame[HEADER_BYTES:], 48))
+        self.t2t.write_row(Table.CAM, 1, CamEntry(obid, 1, 4).words())
+        self.t2t.write_row(Table.RULES, 1, Rule().words())
+        self.t2t.swap()
+        self.t2t.set_credit(1, 5)
 
     def feed(
         self, *messages: bytes, pad: int = 0, bad: bool = False, sequence: int = 0, idle: int = 1000
@@ -143,10 +163,24 @@ def test_registers_tables_banks_and_credits() -> None:
     assert t.credit(9) == 255
     t.set_credit(9, 4)
     assert t.credit(9) == 4
-    with pytest.raises(BusError):
+    with pytest.raises(T2tError):
         t.write_row(Table.TEMPLATES, 64, [0] * 48)
     with pytest.raises(T2tError):
         t.write_row(Table.LOG, 0, [0] * 16)
+    # The same row written twice: the address write restarts the cursor.
+    t.write_row(Table.CAM, 0, [1, 2])
+    t.write_row(Table.CAM, 0, [3, 4])
+    assert t.read_row(Table.CAM, 0) == [3, 4]
+    assert t.regs.read_field("tbl_cursor", "word") == 1  # where the last read left it
+    # Outside a table the card drops the write, reads 0 and flags it, without a bus error.
+    t.regs.write("tbl_addr", word("tbl_addr", table=Table.CAM, row=0, word=2))
+    t.regs.write("tbl_wdata", 9)
+    assert t.regs.read("tbl_rdata") == 0 and t.regs.read_field("tbl_status", "range_error")
+    t.regs.write("tbl_status", word("tbl_status", range_error=1))
+    assert not t.regs.read_field("tbl_status", "range_error")
+    t.regs.write("tbl_addr", word("tbl_addr", table=Table.LOG, row=0))
+    t.regs.write("tbl_wdata", 9)  # the log is read only
+    assert t.regs.read_field("tbl_status", "range_error")
     plain = MockNic(flows=1)
     with pytest.raises(BusError):
         T2t(plain)
@@ -337,3 +371,77 @@ def test_log_records_round_trip() -> None:
         40, 30, -(1 << 31), (1 << 64) - 1, 0xFFFFFFFF, 255,
     )  # fmt: skip
     assert LogRecord.from_words(record.words()) == record
+
+
+def message(name: str, **values: Value) -> bytes:
+    base: dict[str, Value] = {
+        "timestamp_ns": 1, "order_id": 9, "order_book_id": OBID, "side": "B",
+        "executed_quantity": 5, "match_id": 1, "combo_group_id": 0, "reserved_1": "",
+        "reserved_2": "", "quantity": 5, "trade_price": 100, "printable": "Y",
+        "occurred_at_cross": "N",
+    }  # fmt: skip
+    (spec,) = [m for m in PROTOCOL.messages if m.name == name]
+    names = {f.name for f in spec.fields}
+    return itch.encode(name, {k: v for k, v in {**base, **values}.items() if k in names})
+
+
+@pytest.mark.parametrize("name", ["order_executed", "order_delete", "trade"])
+def test_the_other_taps(name: str) -> None:
+    card = Card(credits=1)
+    card.feed(message(name))
+    assert len(card.sent()) == 1
+    (record,) = card.t2t.read_log()
+    tap = TAPS[record.msg_type]
+    obid_end = 14 + 20 + 8 + 20 + 2 + tap.order_book_id + 4
+    assert record.fire == (obid_end - 1) // BYTES_PER_CYCLE + FIRE_DELAY  # speculative
+
+
+def test_a_message_shorter_than_its_type_is_not_a_trigger() -> None:
+    card = Card(credits=1)
+    card.feed(add()[:-12])  # cut inside the price
+    assert card.sent() == [] and sum(card.t2t.counters().values()) == 0
+
+
+def test_an_empty_header_row_and_a_frame_not_of_its_flow() -> None:
+    card = Card(credits=5)
+    card.second_flow(OBID + 1, header=False)
+    card.feed(add(obid=OBID + 1))
+    assert card.sent() == [] and card.t2t.counters()[Reason.BAD_TEMPLATE] == 1
+    wrong = order_frame(flow=1)  # flow 1's ports in flow 0's header row: the stamper poisons it
+    card.load(OBID, Rule(), swap=False)
+    card.t2t.write_row(Table.HEADERS, 0, header_words(wrong[:HEADER_BYTES], len(wrong)))
+    card.t2t.swap()
+    card.feed(add())
+    (sent,) = card.model.wire[0]  # its checksums are not for these ports: no parsing it
+    assert sent.poison and card.t2t.counters()[Reason.BAD_TEMPLATE] == 2
+    assert card.t2t.credit(0) == 5 and card.model.flow_table.flows[0].seq == SEQ
+
+
+def test_one_hot_frame_at_a_time_on_the_order_port() -> None:
+    card = Card(credits=5)
+    card.second_flow(OBID + 1)
+    card.feed(add(), add(obid=OBID + 1))  # two flows, one MAC: the second waits its turn
+    ((first, _),) = card.sent()
+    assert first.src_port == P.local_ports[0] and card.t2t.counters()[Reason.BUSY] == 1
+    card.feed(add(obid=OBID + 1))
+    ((second, _),) = card.sent()
+    assert second.src_port == P.local_ports[1] and second.seq == 77
+
+
+def test_busy_ends_after_the_last_beat() -> None:
+    card = Card(credits=5)
+    card.feed(add())
+    (record,) = (card.sent(), card.t2t.read_log())[1]
+    busy_until = record.sof + record.order_end
+    card.model.cycles = busy_until - record.fire  # fire lands on the last beat: still busy
+    card.feed(add(), idle=0)
+    assert card.sent() == [] and card.t2t.counters()[Reason.BUSY] == 1
+    card.model.cycles = busy_until - record.fire + 1
+    card.feed(add(), idle=0)
+    assert len(card.sent()) == 1
+
+
+def test_a_heartbeat_first_sets_the_sequence_without_a_gap() -> None:
+    card = Card()
+    card.feed(sequence=5)
+    assert card.t2t.mold_next() == 5 and card.t2t.counters()[Reason.MOLD_GAP] == 0

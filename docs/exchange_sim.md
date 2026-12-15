@@ -91,13 +91,19 @@ The same session runs over the virtual cable, over kernel sockets and in tests.
 - **Cancel on disconnect:** when a session ends by logout, timeout or a bad packet, the owner's
   orders are canceled. The cancels are in its stream for the next login.
 - **Checks made on the client** (`Exchange.stats`):
-  - an Order Token that repeats within the day is rejected and counted;
-  - more than `throttle` orders, cancels and replaces in any one second is a breach. The message is
-    rejected, or, for a cancel, dropped, and the breach is counted;
-  - a packet that doesn't parse, or arrives before login, is counted, and before login it ends the
-    session.
-- **End of day:** `end_of_day` sends SoupBinTCP's end of session, closes every session, and cancels
-  every order left.
+  - An Order Token that repeats within the day is rejected and counted.
+  - More than `throttle` orders, cancels and replaces in any one second is a breach. The message is
+    rejected (a cancel is dropped, since OUCH has no reply for it) and counted. Every attempt counts
+    toward the window, rejected ones too, so a client that keeps sending faster than the limit is
+    refused until it slows down. The window belongs to the connection.
+  - Malformed traffic is counted:
+    - A SoupBinTCP packet that doesn't parse, or a packet type that doesn't belong, ends the
+      session. Packets before it in the same read are handled first.
+    - An OUCH payload that doesn't parse, or a server message sent by the client, is counted and
+      ignored without a reply.
+- **End of day:** `end_of_day` cancels every order left and sends SoupBinTCP's end of session. It
+  then closes every session and returns the market data's last packets: the deletes, the closing
+  system event and MoldUDP64's end of session.
 
 The server's Order Replaced message shares Replace's type byte, so a replace is answered with a
 Canceled for the old token (reason "replaced") and an Accepted for the new one.

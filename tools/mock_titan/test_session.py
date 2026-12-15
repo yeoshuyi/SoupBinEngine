@@ -223,13 +223,78 @@ def test_end_of_day() -> None:
     ex = exchange()
     s = open_session(ex)
     bot = open_session(ex, "BOT001")
+    waiting = ex.connect(0)  # connected, never logged in
     s.receive(T0, order("T1"))
     bot.receive(T0, order("S1", side="S", price=120))
     replies(s)
-    ex.end_of_day(T0 + 5)
-    assert [p.name for p in packets(s)] == ["end_of_session"]
-    assert s.state is State.CLOSED and bot.closed
+    last = ex.end_of_day(T0 + 5)
+    got = packets(s)
+    assert [p.name for p in got] == ["sequenced_data", "end_of_session"]
+    assert ouch.decode(got[0].payload).values["reason"] == CancelReason.SESSION_END
+    assert s.state is State.CLOSED and bot.closed and waiting.closed
     assert ex.engine.orders == {}
-    assert [m.name for m in (ouch.decode(x) for x in ex.stream("CARD01").messages)][
-        -1
-    ] == "order_canceled"
+    names = [itch.decode(m).name for p in last for m in p.messages]
+    assert names[-3:] == ["order_delete", "order_delete", "system_event"]
+    assert last[-1].end_of_session
+
+
+def test_throttled_cancels_server_types_and_unexpected_packets() -> None:
+    ex = exchange(throttle=2)
+    s = open_session(ex)
+    s.receive(T0, order("T1") + order("T2"))
+    cancel = soupbintcp.encode(
+        "unsequenced_data", payload=ouch.encode("cancel_order", {"order_token": "T1"})
+    )
+    s.receive(T0 + 1, cancel)
+    assert [m.name for m in replies(s)] == ["order_accepted", "order_accepted"]  # cancel dropped
+    assert ex.stats.throttle_breaches == 1 and len(ex.engine.orders) == 2
+    server_type = ouch.encode(
+        "order_rejected", {"timestamp": 0, "order_token": "X", "reject_code": 1}
+    )
+    s.receive(T0 + 2, soupbintcp.encode("unsequenced_data", payload=server_type))
+    assert ex.stats.malformed == 1 and ex.stats.orders == 3 and not s.closed
+    s.receive(T0 + 3, soupbintcp.encode("login_request", {"username": "CARD01", "password": "pw",
+              "requested_session": "", "requested_sequence_number": 0}))  # fmt: skip
+    assert s.closed and s.reason == "unexpected login_request"
+    assert ex.engine.orders == {}  # canceled on disconnect
+
+
+def test_good_packets_before_a_bad_one_are_handled() -> None:
+    ex = exchange()
+    s = open_session(ex)
+    s.receive(T0, order("T1") + b"\x00\x01~")
+    assert ex.stats.orders == 1 and s.closed and ex.stats.malformed == 1
+    assert ex.engine.orders == {}  # rested, then canceled on disconnect
+    names = [itch.decode(m).name for p in ex.publisher.flush() for m in p.messages]
+    assert names[-2:] == ["add_order", "order_delete"]
+
+
+def test_sessions_without_cancel_on_disconnect_and_odd_logins() -> None:
+    ex = Exchange(SPECS, ACCOUNTS, cancel_on_disconnect=False)
+    ex.start(T0)
+    s = open_session(ex)
+    s.receive(T0, order("T1"))
+    s.receive(T0, soupbintcp.encode("logout_request"))
+    assert len(ex.engine.orders) == 1  # left on the book
+    again = ex.connect(0)
+    again.receive(T0 + 1, login(seq=99))  # past the end: the next message
+    assert packets(again)[0].values["sequence_number"] == 2
+    silent = ex.connect(0, now_ns=T0)
+    silent.poll(T0 + 16 * NS_PER_SECOND)
+    assert silent.closed and silent.reason == "client timeout"
+
+
+def test_replies_reach_an_owner_with_no_open_session_by_replay() -> None:
+    ex = Exchange(SPECS, ACCOUNTS, cancel_on_disconnect=False)
+    ex.start(T0)
+    bot = open_session(ex, "BOT001")
+    bot.receive(T0, order("S1", side="S", qty=10, price=100))
+    bot.receive(T0, soupbintcp.encode("logout_request"))
+    card = open_session(ex)
+    card.receive(T0 + 1, order("B1", qty=4, price=100, tif=3))
+    assert [m.name for m in replies(card)] == ["order_accepted", "order_executed"]
+    back = ex.connect(0)
+    back.receive(T0 + 2, login("BOT001", seq=2))
+    got = packets(back)
+    assert got[0].values["sequence_number"] == 2
+    assert [ouch.decode(p.payload).name for p in got[1:]] == ["order_executed"]

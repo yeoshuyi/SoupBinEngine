@@ -30,6 +30,7 @@ from enum import Enum
 from sw.proto import ouch, soupbintcp
 from sw.proto.codec import Decoded, UnknownMessage
 from sw.proto.model import Value
+from sw.proto.moldudp64 import Packet
 from tools.mock_titan.engine import (
     BOOK_EVENTS,
     Accepted,
@@ -108,9 +109,12 @@ class Exchange:
     def start(self, now_ns: int) -> None:
         self.publisher.start(now_ns, self.instruments)
 
-    def connect(self, partition: int) -> ServerSession:
-        """A new TCP connection to the partition's order port."""
+    def connect(self, partition: int, now_ns: int | None = None) -> ServerSession:
+        """A new TCP connection to the partition's order port, made at `now_ns` if given: a
+        connection that then never sends a byte times out like a silent client."""
+        self.sessions = [s for s in self.sessions if not s.closed]
         s = ServerSession(self, partition)
+        s._last_in = now_ns
         self.sessions.append(s)
         return s
 
@@ -134,14 +138,16 @@ class Exchange:
         for listener in self.listeners:
             listener(events)
 
-    def end_of_day(self, now_ns: int) -> None:
-        """Ends every session with SoupBinTCP's end of session and closes the market data."""
+    def end_of_day(self, now_ns: int) -> list[Packet]:
+        """Cancels every order left, ends every session with SoupBinTCP's end of session, and
+        closes the market data: returns its last packets, ending with MoldUDP64's end of session."""
+        for owner in sorted({o.owner for o in self.engine.orders.values()}):
+            self.apply(self.engine.cancel_all(now_ns, owner))
         for s in self.sessions:
             if s.state is State.OPEN:
                 s.out += soupbintcp.encode("end_of_session")
-                s.close(now_ns, "end of session", cancel=False)
-        for owner in sorted({o.owner for o in self.engine.orders.values()}):
-            self.apply(self.engine.cancel_all(now_ns, owner))
+            s.close(now_ns, "end of session", cancel=False)
+        return self.publisher.end(now_ns)
 
 
 def _reply(e: Event, rested: set[int]) -> tuple[str, bytes] | None:
@@ -211,7 +217,8 @@ class ServerSession:
         self.username = ""
         self.reason = ""  # why it closed
         self.out = b""
-        self._reader = soupbintcp.PacketReader()
+        self._buffer = b""
+        self._traffic = False  # sequenced data queued since the last poll
         self._last_in: int | None = None
         self._last_out: int | None = None
         self._recent: deque[int] = deque()  # arrival times of the last second's order messages
@@ -224,14 +231,19 @@ class ServerSession:
         self._last_in = now_ns
         if self._last_out is None:
             self._last_out = now_ns
-        try:
-            packets = self._reader.feed(data)
-        except (ValueError, UnknownMessage):
-            self.exchange.stats.malformed += 1
-            self.close(now_ns, "malformed packet")
-            return
-        for p in packets:
-            self._packet(now_ns, p)
+        self._buffer += data
+        while len(self._buffer) >= 2:  # each packet is handled before the next is decoded
+            end = 2 + int.from_bytes(self._buffer[:2], "big")
+            if len(self._buffer) < end:
+                return
+            raw, self._buffer = self._buffer[:end], self._buffer[end:]
+            try:
+                packet = soupbintcp.decode(raw)
+            except (ValueError, UnknownMessage):
+                self.exchange.stats.malformed += 1
+                self.close(now_ns, "malformed packet")
+                return
+            self._packet(now_ns, packet)
             if self.closed:  # the packet ended the session
                 return
 
@@ -242,8 +254,8 @@ class ServerSession:
             self.exchange.stats.timeouts += 1
             self.close(now_ns, "client timeout")
             return
-        if self.out:  # replies queued since the last poll count as traffic
-            self._last_out = now_ns
+        if self._traffic:  # replies sent since the last poll count as traffic
+            self._last_out, self._traffic = now_ns, False
         quiet = now_ns - (self._last_out if self._last_out is not None else now_ns)
         if self.state is State.OPEN and quiet >= self.exchange.heartbeat_ns:
             self._send(now_ns, soupbintcp.encode("server_heartbeat"))
@@ -258,6 +270,7 @@ class ServerSession:
 
     def push_sequenced(self, message: bytes) -> None:
         self.out += soupbintcp.encode("sequenced_data", payload=message)
+        self._traffic = True
 
     def close(self, now_ns: int, reason: str, cancel: bool = True) -> None:
         if self.state is State.CLOSED:
@@ -333,6 +346,9 @@ class ServerSession:
         except (ValueError, UnknownMessage):
             ex.stats.malformed += 1
             return
+        if msg.name not in ("enter_order", "replace_order", "cancel_order"):
+            ex.stats.malformed += 1  # a server message sent by the client
+            return
         while self._recent and now_ns - self._recent[0] >= NS_PER_SECOND:
             self._recent.popleft()
         throttled = len(self._recent) >= ex.throttle
@@ -364,8 +380,5 @@ class ServerSession:
                     msg.number("quantity"), msg.number("price"), self.partition,
                 )
             )  # fmt: skip
-        elif msg.name == "cancel_order":
-            if not throttled:  # a throttled cancel is dropped: OUCH has no reply for it
-                ex.apply(ex.engine.cancel(now_ns, who, msg.text("order_token"), CancelReason.USER))
-        else:
-            ex.stats.malformed += 1  # a server message sent by the client
+        elif not throttled:  # a cancel; a throttled one is dropped: OUCH has no reply for it
+            ex.apply(ex.engine.cancel(now_ns, who, msg.text("order_token"), CancelReason.USER))

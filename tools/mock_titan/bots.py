@@ -5,6 +5,7 @@ Each bot trades under its own owner name, at its own rate, from its own seed:
   as that side has traded away, and moves both sides when the mid moves.
 - `Taker` sends immediate-or-cancel orders that hit the best bid or lift the best offer.
 - `Noise` adds day orders around the mid and cancels its own at random.
+- `Seller` offers inside the spread, a tick over the best bid, and leaves the offer resting.
 
 A bot acts at times drawn from its seed (exponential gaps at its rate), and `Players.step(now)`
 runs every action due by `now` in time order, at the time it was due. So a seeded run gives the
@@ -146,6 +147,26 @@ class Noise(Bot):
         offset = self.rng.randint(1, self.reach)
         price = self.mid(spec) - offset if side == "B" else self.mid(spec) + offset
         return self.enter(now_ns, ex, spec, side, self.rng.randint(1, self.max_lots), price)
+
+
+@dataclass
+class Seller(Bot):
+    """A seller in a hurry: it offers a tick over the best bid, inside the spread, and leaves
+    the order resting. These are the offers a strategy that lifts cheap offers trades on."""
+
+    max_lots: int = 2
+
+    def _check(self) -> None:
+        if self.max_lots < 1:
+            raise ValueError("a seller's size must be at least 1")
+
+    def act(self, now_ns: int, ex: Exchange) -> list[Event]:
+        spec = self.rng.choice(self.instruments)
+        book = ex.engine.books[spec.order_book_id]
+        bid, offer = book.best("B"), book.best("S")
+        if bid is None or offer is None or offer - bid < 2:
+            return []  # no room inside the spread
+        return self.enter(now_ns, ex, spec, "S", self.rng.randint(1, self.max_lots), bid + 1)
 
 
 class Players:

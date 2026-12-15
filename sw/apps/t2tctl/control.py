@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 from sw.book.market import MarketBook, Update
 from sw.hal.t2t import LogRecord, Reason, T2t, T2tError, Table
@@ -13,6 +14,16 @@ from sw.hal.t2t import LogRecord, Reason, T2t, T2tError, Table
 from .image import Image, global_words
 
 CONTINUOUS = "CONTINUOUS"  # the Order Book State that trading resumes in
+
+
+@dataclass(frozen=True)
+class RuleStats:
+    name: str
+    credits: int  # left on the block
+    triggers: int  # every outcome logged for the rule
+    committed: int
+    poisoned: int
+    stopped: tuple[tuple[str, int], ...]  # the gates that held its triggers, by reason name
 
 
 class Controller:
@@ -79,7 +90,8 @@ class Controller:
             if i not in kept:
                 t.set_credit(i, max(0, credits - spent.get(i, 0)))
         for name, value in writes:
-            t.regs.write(name, value)
+            if t.regs.read(name) != value:  # a hb_timeout write restarts the watchdog's count
+                t.regs.write(name, value)
         self.image = image
 
     # Arming
@@ -129,7 +141,7 @@ class Controller:
                 self.events.append(r)
         return records
 
-    def rule_stats(self) -> list[dict[str, object]]:
+    def rule_stats(self) -> list[RuleStats]:
         """Per rule: credits left and what its triggers came to."""
         if self.image is None:
             return []
@@ -137,14 +149,14 @@ class Controller:
         for i, r in enumerate(self.image.ruleset.rules):
             seen = self.stats.get(i, Counter())
             out.append(
-                {
-                    "name": r.name,
-                    "credits": self.t2t.credit(i),
-                    "triggers": sum(seen.values()),
-                    "committed": seen[Reason.COMMITTED],
-                    "poisoned": seen[Reason.POISON_RULE] + seen[Reason.POISON_FCS],
-                    "stopped": {k.name: v for k, v in seen.items() if k not in SENT},
-                }
+                RuleStats(
+                    r.name,
+                    self.t2t.credit(i),
+                    sum(seen.values()),
+                    seen[Reason.COMMITTED],
+                    seen[Reason.POISON_RULE] + seen[Reason.POISON_FCS],
+                    tuple(sorted((k.name, v) for k, v in seen.items() if k not in SENT)),
+                )
             )
         return out
 

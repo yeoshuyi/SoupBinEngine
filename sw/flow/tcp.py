@@ -19,9 +19,10 @@ from __future__ import annotations
 
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from typing import Protocol
 
 from sw.flow.packet import (
     ACK,
@@ -39,7 +40,7 @@ from sw.flow.packet import (
     parse_segment,
 )
 from sw.hal.flows import CtrFormat, Field, Flow, Flows, FlowTag, ctr_cfg
-from sw.hal.nic import Nic
+from sw.hal.nic import RxFrame
 from sw.pktio.udp import FrameError
 
 MSS = 1400
@@ -48,6 +49,16 @@ SEQ_MOD = 1 << 32
 
 class TcpError(RuntimeError):
     pass
+
+
+class PortIo(Protocol):
+    """What the client needs of a NIC port: a `Nic`, or a share of one that several clients use."""
+
+    def send(
+        self, port: int, frames: Sequence[bytes], *, tags: Sequence[FlowTag | None] | None = None
+    ) -> int: ...
+
+    def receive(self, port: int) -> list[RxFrame]: ...
 
 
 class State(Enum):
@@ -110,7 +121,7 @@ class _Unacked:
 
 @dataclass
 class TcpClient:
-    nic: Nic
+    nic: PortIo
     port: int
     local: Endpoint
     remote_ip: str

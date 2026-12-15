@@ -40,6 +40,7 @@ class Book:
     edge: int = 0  # buy offers at least this far under the BBO mid
     quantity: int = 1
     orders: int = 1  # orders the card may send per trading phase; each sent uses one
+    mode: str = "speculative"  # or "confirmed": no frame starts until the rule's fields are in
 
 
 @dataclass
@@ -83,7 +84,7 @@ class BboLifter:
             order = Order("B", b.quantity, limit, IOC)
             name = f"lift-{b.order_book_id}"
             rule = Rule(name, b.order_book_id, order, flow=b.flow, types="A", sides="S")
-            rules.append(replace(rule, price_max=limit, credits=b.orders, rearm=True))
+            rules.append(replace(rule, price_max=limit, credits=b.orders, rearm=True, mode=b.mode))
         return RuleSet(tuple(rules), self.globals)
 
     def _book(self, order_book_id: int) -> Book | None:

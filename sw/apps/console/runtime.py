@@ -1,0 +1,714 @@
+"""The console's runtime: the whole loop, owned by one thread, driven by commands.
+
+`Runtime` builds the lab and steps it a millisecond of model time at a time:
+- the exchange with its bots, the virtual cable and the card model;
+- the host side: the port's receive ring, one order session per partition, and the feed copy;
+- the rules: a strategy (the BBO lifter by default) or a fixed rule set, through `t2tctl`.
+
+Only the owner thread touches any of it. Other threads `submit` commands, which run between
+steps, and read `snapshot()`, an immutable view published every few steps. The runtime is also
+the host heartbeat: it kicks the trigger's watchdog, so a stalled runtime stops the triggers.
+
+Two executors run the rules in mock mode: the card model's trigger (`model`) or the host
+executor (`host`), with the sessions on the host. The other modes are separate milestones: the
+TAP cable in a network namespace (#116) and the card itself (#118).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import threading
+import time
+from collections import Counter, deque
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field, replace
+from enum import Enum
+
+from sw.apps.t2tctl.control import CONTINUOUS, Controller, RuleStats
+from sw.apps.t2tctl.host import HostExecutor
+from sw.apps.t2tctl.image import Card, Problem, compile_image, validate
+from sw.apps.t2tctl.ruleset import Globals, RuleSet
+from sw.apps.t2tsession.session import TOKEN, OrderSession, SessionState
+from sw.book.market import MarketBook, Update
+from sw.flow.tcp import Endpoint, TcpClient
+from sw.hal.flows import FlowTag
+from sw.hal.nic import RxFrame
+from sw.hal.t2t import Reason, T2t
+from sw.strategy.api import BboLifter, Book, Runner
+from tools.mock_titan.bots import MarketMaker, Noise, Players, Seller, Taker
+from tools.mock_titan.engine import DAY, Fill, InstrumentSpec
+from tools.mock_titan.exchange import Account, Exchange
+from tools.mock_titan.lab import T0, Lab
+
+CARD_HZ = 161_130_000
+UDP_PAYLOAD_AT = 42
+TOKEN_RANGE = 10**12  # each partition's share of the day's tokens
+UNKILL_CONFIRM = "CLEAR KILL"  # typed to clear the kill switch
+SPECS = (InstrumentSpec(7, "SIMA", partition=0), InstrumentSpec(9, "SIMB", partition=1))
+ACCOUNTS = (Account("CARD01", "pw", 0), Account("CARD02", "pw", 1))
+
+
+class ConsoleError(RuntimeError):
+    """A command or a configuration the runtime refuses."""
+
+
+class Mode(Enum):
+    MOCK = "mock"
+    NETNS = "netns"
+    HW = "hw"
+
+
+class ExecutorKind(Enum):
+    MODEL = "model"  # the card model's trigger, sessions handed to its flows
+    HOST = "host"  # the host executor, sessions on the host
+    CARD = "card"  # the card's trigger tables
+
+
+@dataclass(frozen=True)
+class Config:
+    mode: Mode = Mode.MOCK
+    executor: ExecutorKind = ExecutorKind.MODEL
+    seed: int = 1
+    instruments: tuple[InstrumentSpec, ...] = SPECS
+    accounts: tuple[Account, ...] = ACCOUNTS  # one per partition, in partition order
+    mid: int = 1000
+    orders_per_book: int = 20  # the lifter's budget per book and trading phase
+    heartbeat_ms: int = 100
+    watchdog_ms: int = 500
+    snapshot_every: int = 10  # steps
+    depth: int = 5  # levels per side in a snapshot
+
+
+# ---------------------------------------------------------------------------- commands
+
+
+@dataclass(frozen=True)
+class Kill:
+    pass
+
+
+@dataclass(frozen=True)
+class Unkill:
+    confirm: str  # must be UNKILL_CONFIRM
+
+
+@dataclass(frozen=True)
+class DisarmAll:
+    pass
+
+
+@dataclass(frozen=True)
+class ApplyRules:
+    """A fixed rule set in place of the strategy. A set that fails validation changes nothing;
+    the ticket's result is the problems. A set without a watchdog gets the runtime's."""
+
+    rules: RuleSet
+
+
+@dataclass(frozen=True)
+class SetStrategy:
+    on: bool
+
+
+@dataclass(frozen=True)
+class SetBot:
+    name: str
+    enabled: bool | None = None
+    rate_hz: float | None = None
+
+
+@dataclass(frozen=True)
+class PlayerOrder:
+    """A manual order from the other player, entered at the exchange."""
+
+    order_book_id: int
+    side: str
+    quantity: int
+    price: int
+    time_in_force: int = DAY
+
+
+@dataclass(frozen=True)
+class SessionOrder:
+    """An order of our own, sent by a partition's session (through the card if it owns it)."""
+
+    partition: int
+    order_book_id: int
+    side: str
+    quantity: int
+    price: int
+    time_in_force: int = DAY
+
+
+@dataclass(frozen=True)
+class SessionCancel:
+    partition: int
+    token: str
+
+
+@dataclass(frozen=True)
+class SetHeartbeat:
+    on: bool
+
+
+Command = (
+    Kill | Unkill | DisarmAll | ApplyRules | SetStrategy | SetBot | PlayerOrder | SessionOrder
+    | SessionCancel | SetHeartbeat
+)  # fmt: skip
+
+
+@dataclass
+class Ticket:
+    """A submitted command; `wait` gives its result once the owner thread has run it."""
+
+    command: Command
+    done: threading.Event = field(default_factory=threading.Event)
+    result: object = None
+    error: Exception | None = None
+
+    def wait(self, timeout: float = 5.0) -> object:
+        if not self.done.wait(timeout):
+            raise TimeoutError(f"{self.command} did not run within {timeout} s")
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+# ---------------------------------------------------------------------------- snapshots
+
+LevelRow = tuple[int, int, int]  # price, quantity, orders
+
+
+@dataclass(frozen=True)
+class SessionView:
+    partition: int
+    username: str
+    state: str
+    on_card: bool
+    orders: int
+    live: int
+    by_trigger: int
+    fills: int
+    heartbeats_sent: int
+
+
+@dataclass(frozen=True)
+class BookView:
+    order_book_id: int
+    symbol: str
+    state: str
+    host_bids: tuple[LevelRow, ...]
+    host_asks: tuple[LevelRow, ...]
+    exchange_bids: tuple[LevelRow, ...]
+    exchange_asks: tuple[LevelRow, ...]
+    match: bool  # every level, not only those shown
+
+
+@dataclass(frozen=True)
+class BotView:
+    name: str
+    kind: str
+    enabled: bool
+    rate_hz: float
+    actions: int
+    orders: int
+    fills: int
+    traded: int
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    version: int
+    t_ns: int
+    mode: str
+    executor: str
+    strategy: bool
+    killed: bool
+    watchdog_expired: bool
+    heartbeat: bool
+    heartbeats: int
+    sessions: tuple[SessionView, ...]
+    books: tuple[BookView, ...]
+    rules: tuple[RuleStats, ...]
+    counters: tuple[tuple[str, int], ...]  # the trigger's outcome counters
+    bots: tuple[BotView, ...]
+    exchange: tuple[tuple[str, int], ...]  # the exchange's checks: tokens, throttle, ...
+    frames: int  # frames seen on the cable
+    actions: tuple[tuple[int, str], ...]  # what the console did, with the model time
+    errors: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+# ---------------------------------------------------------------------------- the runtime
+
+
+class _Share:
+    """One TCP client's share of the order port: it sends through the NIC and receives only
+    what the runtime routed to it, since one client reading the ring would take all of it."""
+
+    def __init__(self, lab: Lab) -> None:
+        self.lab = lab
+        self.inbox: list[RxFrame] = []
+
+    def send(
+        self, port: int, frames: Sequence[bytes], *, tags: Sequence[FlowTag | None] | None = None
+    ) -> int:
+        return self.lab.nic.send(port, frames, tags=tags)
+
+    def receive(self, port: int) -> list[RxFrame]:
+        out, self.inbox = self.inbox, []
+        return out
+
+
+class Runtime:
+    def __init__(self, config: Config | None = None) -> None:
+        self.config = c = config or Config()
+        if c.mode is Mode.NETNS:
+            raise ConsoleError("netns mode runs the exchange behind a TAP cable (#116)")
+        if c.mode is Mode.HW:
+            raise ConsoleError("hw mode drives the card over PCIe (#118)")
+        if c.executor is ExecutorKind.CARD:
+            raise ConsoleError("the card executor needs hw mode")
+        if len(c.accounts) != len({s.partition for s in c.instruments}):
+            raise ConsoleError("one account per partition")
+        if c.watchdog_ms <= c.heartbeat_ms:
+            raise ConsoleError("the watchdog must be longer than the heartbeat period")
+        self.lab = Lab(
+            Exchange(list(c.instruments), list(c.accounts)),
+            flows=len(c.accounts),
+            t2t=c.executor is ExecutorKind.MODEL,
+        )
+        specs = list(c.instruments)
+        self.players = Players(
+            self.lab.exchange,
+            [
+                MarketMaker("MM", specs, rate_hz=20, seed=c.seed),
+                Taker("TAKER", specs, rate_hz=2, seed=c.seed + 1),
+                Noise("NOISE", specs, rate_hz=10, seed=c.seed + 2),
+                Seller("SELLER", specs, rate_hz=1, seed=c.seed + 3),
+            ],
+            self.lab.t,
+        )
+        for spec in specs:
+            self.players.set_mid(spec.order_book_id, c.mid)
+        self.lab.before_step.append(self.players.step)
+        self.exchange_fills: list[Fill] = []  # ours, as the exchange matched them
+        ours = {a.username for a in c.accounts}
+        self.lab.exchange.listeners.append(
+            lambda events: self.exchange_fills.extend(
+                e for e in events if isinstance(e, Fill) and e.owner in ours
+            )
+        )
+        p = self.lab.profile
+        self._feed = ipaddress.IPv4Address(p.feed_group).packed + p.feed_udp_port.to_bytes(2, "big")
+        self._setting_up = True  # waits while setting up let the lab run
+        self.shares: list[_Share] = []
+        self.sessions: list[OrderSession] = []
+        for i, account in enumerate(c.accounts):
+            share = _Share(self.lab)
+            client = TcpClient(
+                share, 0, Endpoint(p.card_mac, p.card_ip, p.local_ports[i]), p.exchange_ip,
+                p.session_ports[i], now=self._clock, rto=0.05,
+            )  # fmt: skip
+            self.shares.append(share)
+            self.sessions.append(
+                OrderSession(
+                    client,
+                    account.username,
+                    account.password,
+                    self._clock,
+                    token_base=max(1, i * TOKEN_RANGE),
+                )
+            )
+        self.market = MarketBook()
+        self.host: HostExecutor | None = None
+        if c.executor is ExecutorKind.HOST:
+            self.host = HostExecutor(
+                dict(enumerate(self.sessions)), self.cycles, (p.feed_group, p.feed_udp_port)
+            )
+            self.controller = self.host.controller
+        else:
+            self.controller = Controller(T2t(self.lab.card))
+        self.framers = {
+            i: (lambda packet, s=s: s.client.stamped_frame(packet, TOKEN))
+            for i, s in enumerate(self.sessions)
+        }
+        self.watchdog = c.watchdog_ms * CARD_HZ // 1000  # cycles
+        self.lifter = BboLifter(
+            [
+                Book(
+                    spec.order_book_id,
+                    spec.partition,
+                    1,
+                    orders=c.orders_per_book,
+                    # in a busy book a speculative fire poisons on every other Add, and the
+                    # poison limiter then holds the fires that would have matched
+                    mode="confirmed",
+                )
+                for spec in specs
+            ],
+            Globals(arm_all=True, hb_timeout=self.watchdog),
+        )
+        self.runner = Runner(self.lifter, self.controller, self.framers, self.card)
+        self.strategy_on = True
+        self.heartbeat_on = True
+        self.heartbeats = 0
+        self.counters: Counter[Reason] = Counter()
+        self.actions: deque[tuple[int, str]] = deque(maxlen=200)
+        self.errors: deque[str] = deque(maxlen=50)
+        self._fills_seen = [0] * len(self.sessions)
+        self._commands: deque[Ticket] = deque()
+        self._lock = threading.Lock()
+        self._published = threading.Condition()
+        self._snapshot: Snapshot | None = None
+        self._version = 0
+        self._steps = 0
+        self._next_beat = self.lab.t
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._failed = False  # the owner thread died: commands are refused until a new start
+
+        t2t = self.controller.t2t
+        t2t.regs.write("hb_timeout", self.watchdog)
+        t2t.kick()
+        for s in self.sessions:
+            s.login()
+        if c.executor is ExecutorKind.MODEL:
+            for i, s in enumerate(self.sessions):
+                s.hand_off(self.lab.nic.flows(), i)
+        self._setting_up = False
+        self.run(0.3)  # the directory, the states and the first quotes
+        self._log("started")
+        self._publish()
+
+    # ------------------------------------------------------------------ time
+
+    def cycles(self) -> int:
+        """The card's time base, from the model time."""
+        return (self.lab.t - T0) * CARD_HZ // 1_000_000_000
+
+    def _clock(self) -> float:
+        if self._setting_up:  # a login waits on its clock: let the lab run meanwhile
+            self._advance()
+        return self.lab.t / 1e9
+
+    # ------------------------------------------------------------------ the owner thread
+
+    def submit(self, command: Command) -> Ticket:
+        ticket = Ticket(command)
+        with self._lock:
+            if self._failed:
+                ticket.error = ConsoleError("the runtime stopped")
+                ticket.done.set()
+            else:
+                self._commands.append(ticket)
+        return ticket
+
+    def start(self, speed: float = 1.0) -> None:
+        """Step in a thread of its own, `speed` times real time."""
+        if self._thread is not None:
+            raise ConsoleError("already running")
+        self._stop.clear()
+        self._failed = False
+        self._thread = threading.Thread(target=self._loop, args=(speed,), daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        thread = self._thread  # read once: a failing loop clears it from its own thread
+        if thread is not None:
+            self._stop.set()
+            thread.join()
+            self._thread = None
+
+    def _loop(self, speed: float) -> None:
+        wall0, t0 = time.monotonic(), self.lab.t
+        try:
+            while not self._stop.is_set():
+                self.step()
+                ahead = (self.lab.t - t0) / 1e9 / speed - (time.monotonic() - wall0)
+                if ahead > 0:
+                    time.sleep(ahead)
+        except Exception as e:  # the loop is dead: say so, and fail what is still waiting
+            self._error(f"the runtime stopped: {type(e).__name__}: {e}")
+            with self._lock:
+                self._failed = True
+                waiting, self._commands = list(self._commands), deque()
+            for ticket in waiting:
+                ticket.error = ConsoleError("the runtime stopped")
+                ticket.done.set()
+            self._thread = None
+            self._publish()
+
+    def run(self, seconds: float) -> None:
+        """Step for `seconds` of model time here, for a caller that owns the runtime."""
+        if self._thread is not None and threading.current_thread() is not self._thread:
+            raise ConsoleError("the runtime is running in its own thread")
+        end = self.lab.t + int(seconds * 1e9)
+        while self.lab.t < end:
+            self.step()
+
+    def step(self) -> None:
+        """One step of the whole loop: commands, then a millisecond of the lab, then the host."""
+        self._run_commands()
+        self._advance()
+        for i, s in enumerate(self.sessions):
+            try:
+                s.poll()
+            except Exception as e:  # the session is shown as it is; the loop carries on
+                self._error(f"{s.username}: {e}")
+            for fill in s.fills[self._fills_seen[i] :]:
+                order = s.orders.get(fill.token)
+                if order is not None and self.strategy_on:  # off, its rules are disarmed
+                    self.runner.on_fill(fill, order.order_book_id)
+            self._fills_seen[i] = len(s.fills)
+        if self.heartbeat_on and self.lab.t >= self._next_beat:
+            self.controller.t2t.kick()
+            self.heartbeats += 1
+            self._next_beat = self.lab.t + self.config.heartbeat_ms * 1_000_000
+        for r in self.controller.drain():
+            self.counters[r.reason] += 1
+        self._steps += 1
+        if self._steps % self.config.snapshot_every == 0:
+            self._publish()
+
+    def _advance(self) -> None:
+        """A millisecond of the lab, then the frames the port received go where they belong."""
+        card = self.lab.card
+        card.cycles = max(card.cycles, self.cycles())  # the card's clock keeps up with time
+        self.lab.step()
+        while rx := self.lab.nic.receive(0):
+            for frame in rx:
+                if not frame.bad:
+                    self._route(frame)
+
+    def _route(self, rx: RxFrame) -> None:
+        frame = rx.data
+        if frame[30:34] + frame[36:38] == self._feed:
+            if self.host is not None:  # KILL holds its fires; it still follows the feed
+                self.host.on_frame(frame)  # the block sees it before the books move
+            for update in self.market.on_datagram(frame[UDP_PAYLOAD_AT:]):
+                self._on_update(update)
+            return
+        dst_port = int.from_bytes(frame[36:38], "big")
+        for share, s in zip(self.shares, self.sessions, strict=True):
+            if frame[12:14] == b"\x08\x06" or s.client.local.port == dst_port:
+                share.inbox.append(rx)  # ARP is for everyone
+
+    def _on_update(self, update: Update) -> None:
+        if self._setting_up:  # no flows are up yet: the strategy starts with the next move
+            return
+        if self.strategy_on:
+            self.runner.on_update(update, self.market)
+        else:
+            self.controller.on_update(update, self.market)
+
+    def card(self) -> Card:
+        """What the rules can use now: the flows whose session is open (and, with the card
+        model, handed to it)."""
+        up = frozenset(
+            i
+            for i, s in enumerate(self.sessions)
+            if s.state is SessionState.OPEN and (s.on_card or self.host is not None)
+        )
+        return Card.of(self.controller.t2t, up, self.market.instruments)
+
+    # ------------------------------------------------------------------ commands
+
+    def _run_commands(self) -> None:
+        while True:
+            with self._lock:
+                if not self._commands:
+                    return
+                ticket = self._commands.popleft()
+            try:
+                ticket.result = self._do(ticket.command)
+            except Exception as e:
+                ticket.error = e
+                self._log(f"refused {type(ticket.command).__name__}: {e}")
+            ticket.done.set()
+
+    def _do(self, cmd: Command) -> object:
+        if isinstance(cmd, Kill):
+            self.controller.kill()
+            self._log("KILL set")
+        elif isinstance(cmd, Unkill):
+            if cmd.confirm != UNKILL_CONFIRM:
+                raise ConsoleError(f"type {UNKILL_CONFIRM!r} to clear KILL")
+            self.controller.unkill()
+            self._log("KILL cleared")
+        elif isinstance(cmd, DisarmAll):
+            self.controller.disarm_all()
+            self._log("disarmed all")
+        elif isinstance(cmd, ApplyRules):
+            rules = cmd.rules
+            if not rules.globals.hb_timeout:  # the runtime is the heartbeat: keep its watchdog
+                rules = replace(rules, globals=replace(rules.globals, hb_timeout=self.watchdog))
+            problems: list[Problem] = validate(rules, self.card())
+            beat = self.config.heartbeat_ms * CARD_HZ // 1000
+            if rules.globals.hb_timeout <= beat:
+                problems.append(Problem("", "globals: hb_timeout is not longer than the heartbeat"))
+            if problems:
+                return problems
+            self.controller.apply(compile_image(rules, self.framers))
+            self.strategy_on = False
+            self._log(f"applied {len(cmd.rules.rules)} rules; strategy off")
+            return problems
+        elif isinstance(cmd, SetStrategy):
+            self._set_strategy(cmd.on)
+        elif isinstance(cmd, SetBot):
+            bot = self.players.bots.get(cmd.name)
+            if bot is None:
+                raise ConsoleError(f"no bot {cmd.name!r}")
+            if cmd.rate_hz is not None and cmd.rate_hz <= 0:
+                raise ConsoleError("a bot's rate must be positive")
+            if cmd.enabled is not None:
+                bot.enabled = cmd.enabled
+            if cmd.rate_hz is not None:
+                bot.rate_hz = cmd.rate_hz
+            self._log(f"bot {bot.name}: {'on' if bot.enabled else 'off'} at {bot.rate_hz} Hz")
+        elif isinstance(cmd, PlayerOrder):
+            self.players.enter(
+                self.lab.t, cmd.order_book_id, cmd.side, cmd.quantity, cmd.price,
+                cmd.time_in_force,
+            )  # fmt: skip
+            self._log(f"player {cmd.side} {cmd.quantity} @ {cmd.price} on {cmd.order_book_id}")
+        elif isinstance(cmd, SessionOrder):
+            order = self._session(cmd.partition).enter(
+                cmd.order_book_id, cmd.side, cmd.quantity, cmd.price, cmd.time_in_force
+            )
+            self._log(f"order {order.token}: {cmd.side} {cmd.quantity} @ {cmd.price}")
+            return order.token
+        elif isinstance(cmd, SessionCancel):
+            self._session(cmd.partition).cancel(cmd.token)
+            self._log(f"cancel {cmd.token}")
+        elif isinstance(cmd, SetHeartbeat):
+            self.heartbeat_on = cmd.on
+            self._log(f"heartbeat {'on' if cmd.on else 'off'}")
+        return None
+
+    def _set_strategy(self, on: bool) -> None:
+        """Off disarms every rule, so nothing trades at a limit the strategy no longer moves.
+        On puts its rules back from the current books, with a new budget."""
+        if on and not self.strategy_on:
+            applied = self.runner.applied
+            self.lifter.limits.clear()  # every book's limit is new
+            for spec in self.config.instruments:
+                top = Update("add", spec.order_book_id, 0, 0, top_changed=True)
+                self.runner.on_update(top, self.market)
+            if self.runner.applied == applied:  # refused, or no book to trade: nothing changed
+                why = self.runner.refused[-1][1] if self.runner.refused else []
+                reasons = "; ".join(p.message for p in why) or "no book has a two-sided market"
+                raise ConsoleError(f"the strategy's rules were refused: {reasons}")
+            self.strategy_on = True
+            image = self.controller.image
+            assert image is not None
+            for i, rule in enumerate(image.ruleset.rules):  # a new budget, only where it trades
+                live = self._continuous(rule.order_book_id)
+                self.controller.t2t.set_credit(i, rule.credits if live else 0)
+        elif not on:
+            self.strategy_on = False
+            self.controller.disarm_all()
+        self._log(f"strategy {'on' if on else 'off'}")
+
+    def _continuous(self, order_book_id: int) -> bool:
+        inst = self.market.instruments.get(order_book_id)
+        return inst is not None and inst.state == CONTINUOUS
+
+    def _session(self, partition: int) -> OrderSession:
+        if not 0 <= partition < len(self.sessions):
+            raise ConsoleError(f"no partition {partition}")
+        return self.sessions[partition]
+
+    def _log(self, text: str) -> None:
+        self.actions.append((self.lab.t, text))
+
+    def _error(self, text: str) -> None:
+        if not self.errors or self.errors[-1] != text:
+            self.errors.append(text)
+
+    # ------------------------------------------------------------------ snapshots
+
+    def snapshot(self) -> Snapshot:
+        """The latest published view (one is published as the runtime starts)."""
+        with self._published:
+            assert self._snapshot is not None
+            return self._snapshot
+
+    def wait_snapshot(self, after: int, timeout: float = 1.0) -> Snapshot:
+        """The first snapshot with a version past `after`, or the latest at the timeout."""
+        with self._published:
+            self._published.wait_for(
+                lambda: self._snapshot is not None and self._snapshot.version > after, timeout
+            )
+        return self.snapshot()
+
+    def _publish(self) -> None:
+        view = self._view()
+        with self._published:
+            self._snapshot = view
+            self._published.notify_all()
+
+    def _view(self) -> Snapshot:
+        self._version += 1
+        c, t2t = self.config, self.controller.t2t
+        return Snapshot(
+            version=self._version,
+            t_ns=self.lab.t,
+            mode=c.mode.value,
+            executor=c.executor.value,
+            strategy=self.strategy_on,
+            killed=t2t.killed,
+            watchdog_expired=t2t.watchdog_expired,
+            heartbeat=self.heartbeat_on,
+            heartbeats=self.heartbeats,
+            sessions=tuple(self._session_view(i, s) for i, s in enumerate(self.sessions)),
+            books=tuple(self._book_view(spec) for spec in c.instruments),
+            rules=tuple(self.controller.rule_stats()),
+            counters=tuple((k.name, v) for k, v in sorted(self.counters.items())),
+            bots=tuple(
+                BotView(
+                    b.name,
+                    type(b).__name__,
+                    b.enabled,
+                    b.rate_hz,
+                    b.stats.actions,
+                    b.stats.orders,
+                    b.stats.fills,
+                    b.stats.traded,
+                )
+                for b in self.players.bots.values()
+            ),
+            exchange=tuple(asdict(self.lab.exchange.stats).items()),
+            frames=len(self.lab.captured),
+            actions=tuple(self.actions),
+            errors=tuple(self.errors),
+        )
+
+    def _session_view(self, i: int, s: OrderSession) -> SessionView:
+        orders = s.orders.values()
+        return SessionView(
+            i, s.username, s.state.value, s.on_card, len(s.orders), len(s.live()),
+            sum(o.by_trigger for o in orders), len(s.fills), s.heartbeats_sent,
+        )  # fmt: skip
+
+    def _book_view(self, spec: InstrumentSpec) -> BookView:
+        n = self.config.depth
+        obid = spec.order_book_id
+        host = self.market.book(obid)
+        engine = self.lab.exchange.engine.books[obid]
+        sides = {
+            side: (
+                [(lv.price, lv.quantity, lv.orders) for lv in host.depth(side)],
+                engine.depth(side),
+            )
+            for side in "BS"
+        }
+        inst = self.market.instruments.get(obid)
+        return BookView(
+            obid, spec.symbol, inst.state if inst else "",
+            tuple(sides["B"][0][:n]), tuple(sides["S"][0][:n]),
+            tuple(sides["B"][1][:n]), tuple(sides["S"][1][:n]),
+            all(h == e for h, e in sides.values()),
+        )  # fmt: skip

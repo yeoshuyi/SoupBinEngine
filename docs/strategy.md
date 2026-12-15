@@ -34,7 +34,9 @@ For each book it trades, the lifter arms one rule. The rule buys any new offer (
 Order on the sell side) at or under the BBO mid less an edge, with an IOC order at that limit. It
 re-centres when the top of the book moves. A book's `orders` budget is the rule's credits, so
 the card stops after sending that many orders, however often the limit moves. The rule re-arms
-when the book returns to continuous trading, which starts a new budget.
+when the book returns to continuous trading, which starts a new budget. A book's `mode` is the
+rule's: `speculative` by default, or `confirmed`, which suits a busy book (a speculative fire
+that fails its rule is poisoned, and the poison limiter then holds the fires that would match).
 
 ## The loop in mock mode
 

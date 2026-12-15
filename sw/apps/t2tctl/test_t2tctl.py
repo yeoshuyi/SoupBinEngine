@@ -186,7 +186,7 @@ def test_the_card_lifts_offers_until_its_credits_run_out() -> None:
     sell_three(lab, players)
     ctl.drain()
     (stats,) = ctl.rule_stats()
-    assert (stats["committed"], stats["credits"], stats["stopped"]) == (2, 0, {"NO_CREDIT": 1})
+    assert (stats.committed, stats.credits, stats.stopped) == (2, 0, (("NO_CREDIT", 1),))
     position = lab.exchange.engine.positions["CARD01"][7]
     assert (position.quantity, position.cash) == (2, -2 * 1001)  # both lifted the 1001 offers
     assert len(lab.exchange.engine.tokens["CARD01"]) == 2
@@ -218,7 +218,7 @@ def test_kill_and_rearm_after_the_book_returns_to_continuous() -> None:
     ctl.kill()
     sell_three(lab, players)
     ctl.drain()
-    assert ctl.rule_stats()[0]["committed"] == 0 and ctl.t2t.killed
+    assert ctl.rule_stats()[0].committed == 0 and ctl.t2t.killed
     ctl.unkill()
     ctl.disarm_all()
     market = MarketBook()
@@ -350,7 +350,7 @@ def test_the_host_executor_trades_the_same_rules_through_the_session() -> None:
     assert host.sent == 2 and len(session.orders) == 2
     assert lab.exchange.engine.positions["CARD01"][7].quantity == 2
     host.controller.drain()
-    assert host.controller.rule_stats()[0]["committed"] == 2
+    assert host.controller.rule_stats()[0].committed == 2
 
 
 def test_the_host_executor_never_sends_a_poisoned_order() -> None:
@@ -398,3 +398,23 @@ def test_keep_spent_follows_a_rule_to_another_entry() -> None:
     moved = RuleSet((replace(LIFT, credits=5, price_max=999),))  # now at entry 0
     ctl.apply(compile_image(moved, framers(session)), keep_spent=True)
     assert [t.credit(0), t.credit(1)] == [2, 0]
+
+
+def test_applying_the_same_watchdog_again_does_not_restart_it() -> None:
+    lab, _, session, ctl = lab_with_card()
+    rules = RuleSet((LIFT,), Globals(arm_all=True, hb_timeout=1000))
+    ctl.apply(compile_image(rules, framers(session)))
+    block = lab.card.t2t
+    assert block is not None
+    started = block.last_kick
+    lab.card.cycles += 600
+    ctl.apply(
+        compile_image(RuleSet((replace(LIFT, price_max=999),), rules.globals), framers(session))
+    )
+    assert block.last_kick == started  # unchanged: not written again
+    lab.card.cycles += 600
+    assert ctl.t2t.watchdog_expired
+    ctl.apply(
+        compile_image(RuleSet((LIFT,), Globals(arm_all=True, hb_timeout=5000)), framers(session))
+    )
+    assert block.last_kick == lab.card.cycles  # a new timeout counts from its write

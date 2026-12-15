@@ -119,6 +119,7 @@ switched on and off at any time:
 | `MarketMaker` | Quotes a bid and an ask `spread` ticks around a mid that drifts a tick at a time. It re-quotes a side as soon as that side trades away, and moves both when the mid moves. |
 | `Taker` | Sends immediate-or-cancel orders that hit the best bid or lift the best offer. |
 | `Noise` | Adds day orders up to `reach` ticks from the mid, and cancels its own at random. |
+| `Seller` | Offers a tick over the best bid, inside the spread, and leaves the offer resting: the offers a strategy that lifts cheap offers trades on. |
 
 A bot's actions are due at times drawn from its seed: exponential gaps at its rate, from the start
 time given to `Players`. `step(now)` runs every action due by `now`, in time order, at the time it

@@ -246,3 +246,22 @@ def test_a_host_order_cut_short_on_the_card_is_found_by_the_next_reply() -> None
     assert (lost.token, lost.status) == (host_token(0), OrderStatus.UNSENT)
     assert (later.token, later.status) == (host_token(0, 1), OrderStatus.LIVE)
     assert [o.token for o in s.live()] == [later.token]
+
+
+def test_a_cut_order_left_last_is_found_after_the_next_hand_off() -> None:
+    lab, _ = lab_with_market_maker()
+    s = session(lab, 0)
+    s.login()
+    s.hand_off(lab.nic.flows(), 0)
+    real = s.client.send_order
+    s.client.send_order = lambda payload, with_token=True: None  # type: ignore[method-assign]
+    lost = s.enter(7, "B", 1, 900)
+    s.client.send_order = real  # type: ignore[method-assign]
+    settle(lab, [s])
+    s.take_back()
+    assert lost.status is OrderStatus.SENT  # nothing has told yet
+    s.hand_off(lab.nic.flows(), 0)
+    later = s.enter(7, "B", 1, 901)
+    settle(lab, [s])
+    assert (lost.status, later.status) == (OrderStatus.UNSENT, OrderStatus.LIVE)
+    assert [o.token for o in s.live()] == [later.token]

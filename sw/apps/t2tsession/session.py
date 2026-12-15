@@ -109,7 +109,6 @@ class OrderSession:
     _reject: str = ""
     _card_tokens: list[list[int]] = field(default_factory=list)  # [first, end) per hand-off
     host_token: int = 0  # the next token of a host order while the card owns the connection
-    _host_from: int = 0  # the first host token of the latest hand-off
     _matches: set[tuple[str, int]] = field(default_factory=set)  # executions already filed
 
     def __post_init__(self) -> None:
@@ -182,7 +181,6 @@ class OrderSession:
         self.client.flush()
         self.client.give_to_fpga(flows, flow, TOKEN, self.next_token)
         self._card_tokens.append([self.next_token, -1])  # open until the take-back
-        self._host_from = self.host_token
 
     def take_back(self) -> None:
         """Take the connection back; the card's counter is the next token. Only the card's
@@ -249,14 +247,17 @@ class OrderSession:
         return any(first <= value < (end if end >= 0 else live) for first, end in self._card_tokens)
 
     def _lost_before(self, token: int) -> None:
-        """The exchange answers Enter Orders in the order of the stream, so host orders of the
-        same hand-off sent before this one and still unanswered were cut short on the line (a
-        hot frame took it) and never went out."""
+        """The exchange answers Enter Orders in the order of the stream, and a login replays
+        what was missed before anything new, so host orders sent on the card before this one
+        and still unanswered were cut short on the line (a hot frame took it) and never went
+        out. Host tokens on the card rise across hand-offs, so this holds across them too."""
         for o in self.orders.values():
             if (
-                o.by_card and not o.by_trigger and o.status is OrderStatus.SENT
-                and self._host_from <= int(o.token) < token
-            ):  # fmt: skip
+                o.by_card
+                and not o.by_trigger
+                and o.status is OrderStatus.SENT
+                and int(o.token) < token
+            ):
                 o.status = OrderStatus.UNSENT
 
     def _file_card_token(self, m: Decoded) -> Order | None:

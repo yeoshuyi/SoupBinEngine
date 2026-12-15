@@ -30,8 +30,11 @@ class Controller:
         keeps the credits it has left. Triggers in between find the old image, or the new one,
         never a mix. Anything that cannot be written fails before the first write."""
         t, old = self.t2t, self.image
-        if len(image.entries) > min(t.cam_entries, t.slots):
-            raise T2tError(f"{len(image.entries)} rules; this block holds {t.cam_entries}")
+        capacity = min(t.cam_entries, t.slots)
+        if len(image.entries) > capacity:
+            raise T2tError(f"{len(image.entries)} rules; this block holds {capacity}")
+        if any(flow >= t.flows for flow in image.headers):
+            raise T2tError(f"a rule's flow is beyond this block's {t.flows} flows")
         writes = global_words(image.ruleset.globals)
         kept = {
             i

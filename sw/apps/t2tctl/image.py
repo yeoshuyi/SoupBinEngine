@@ -89,33 +89,50 @@ def enter_order(order_book_id: int, rule: Rule) -> bytes:
     return soupbintcp.encode("unsequenced_data", payload=ouch.encode("enter_order", values))
 
 
+def _global_fields(g: Globals) -> dict[str, dict[str, int]]:
+    """Each global register's fields, by the globals' names."""
+    return {
+        "ctrl": {"arm_all": int(g.arm_all), "deadline_margin": g.deadline_margin},
+        "hb_timeout": {"hb_timeout": g.hb_timeout},
+        "bucket_period": {"bucket_period": g.bucket_period},
+        "poison_period": {"poison_period": g.poison_period},
+        "limits": {
+            "bucket_burst": g.bucket_burst,
+            "poison_burst": g.poison_burst,
+            "max_outstanding": g.max_outstanding,
+            "disarm_ports": g.disarm_ports,
+        },
+    }
+
+
+def _field(register: str, name: str) -> str:
+    return "value" if name == register else name  # one-field registers name it "value"
+
+
+def global_problems(g: Globals) -> list[str]:
+    """Every global that does not fit its register field."""
+    out = []
+    for register, values in _global_fields(g).items():
+        for name, value in values.items():
+            try:
+                word(register, **{_field(register, name): value})
+            except ValueError:
+                out.append(f"globals: {name} {value} does not fit its register")
+    return out
+
+
 def global_words(g: Globals) -> list[tuple[str, int]]:
     """The register writes for the globals; raises ValueError if one does not fit its field."""
     return [
-        ("ctrl", word("ctrl", arm_all=int(g.arm_all), deadline_margin=g.deadline_margin)),
-        ("hb_timeout", word("hb_timeout", value=g.hb_timeout)),
-        ("bucket_period", word("bucket_period", value=g.bucket_period)),
-        ("poison_period", word("poison_period", value=g.poison_period)),
-        (
-            "limits",
-            word(
-                "limits",
-                bucket_burst=g.bucket_burst,
-                poison_burst=g.poison_burst,
-                max_outstanding=g.max_outstanding,
-                disarm_ports=g.disarm_ports,
-            ),
-        ),
+        (register, word(register, **{_field(register, n): v for n, v in values.items()}))
+        for register, values in _global_fields(g).items()
     ]
 
 
 def validate(rules: RuleSet, card: Card) -> list[Problem]:
     problems: list[Problem] = []
     g = rules.globals
-    try:
-        global_words(g)
-    except ValueError as e:
-        problems.append(Problem("", f"globals: {e}"))
+    problems += [Problem("", p) for p in global_problems(g)]
     if g.max_quantity < 0 or g.max_notional < 0:
         problems.append(Problem("", "globals: max_quantity and max_notional must not be negative"))
     capacity = min(card.cam_entries, card.slots)

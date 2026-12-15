@@ -284,6 +284,11 @@ def test_bad_globals_are_refused_before_anything_is_written(bad: Globals) -> Non
         t.credit(0) == 2
         and CamEntry.from_words(t.read_row(Table.CAM, 0, active=True)).order_book_id == 7
     )
+    assert problems(RuleSet((), Globals(bucket_burst=256, hb_timeout=-5, disarm_ports=99))) == [
+        "globals: hb_timeout -5 does not fit its register",
+        "globals: bucket_burst 256 does not fit its register",
+        "globals: disarm_ports 99 does not fit its register",
+    ]
     assert problems(RuleSet((), Globals(max_notional=-1))) == [
         "globals: max_quantity and max_notional must not be negative"
     ]
@@ -297,6 +302,10 @@ def test_the_image_must_fit_the_block() -> None:
     assert problems(too_many, card) == ["65 rules; the card holds 64"]
     with pytest.raises(T2tError, match="65 rules"):
         ctl.apply(compile_image(too_many, framers(session)))
+    beyond = RuleSet((replace(LIFT, flow=2),))
+    with pytest.raises(T2tError, match="beyond this block's 2 flows"):
+        ctl.apply(compile_image(beyond, {2: framers(session)[0]}))
+    assert ctl.t2t.credit(0) == 0  # nothing of it was written
     assert problems(RuleSet((replace(LIFT, order_book_id=1 << 32),))) == [
         "lift-sima: order_book_id must be 32-bit"
     ]

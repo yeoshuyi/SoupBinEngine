@@ -8,67 +8,100 @@
 // between frames. Credits and counters are live, not banked.
 //
 // Registers (byte offset; access, bits, field = reset):
-//   0x00 id: Block, "T2T1".
+//   0x000 id: Block, "T2T1".
 //        const [31:0]  value = 0x54325431
-//   0x04 version: Register map version, 0xMMMMmmmm.
-//        const [31:0]  value = 0x10000
-//   0x08 geometry: Sizes this build was made with.
+//   0x004 version: Register map version, 0xMMMMmmmm.
+//        const [31:0]  value = 0x20000
+//   0x008 geometry: Sizes this build was made with.
 //        const [7:0]   cam_entries = 0x40
 //        const [15:8]  tpl_slots = 0x40
 //        const [20:16] flows = 0x10
 //        const [31:24] log_records = 0x80  Records in the log ring.
-//   0x0c feed_port: The port the trigger listens to (a build parameter).
+//   0x00c feed_port: The port the trigger listens to (a build parameter).
 //        const [0]     value = 0x0
-//   0x10 ctrl: Global gates. A trigger needs kill clear and arm_all set.
-//        rw    [0]     kill = 0x0  Suppress every trigger.
+//   0x010 ctrl: Global settings. A trigger also needs the card not killed (kill).
 //        rw    [1]     arm_all = 0x0  Triggers may fire at all.
 //        rw    [15:8]  deadline_margin = 0x2  Cycles the ingress FCS verdict must come before the
 //                      order's last beat; a trigger that would miss it is suppressed.
-//   0x40 flow_mode x16 (stride 0x4): Send mode per flow.
+//   0x040 flow_mode x16 (stride 0x4): Send mode per flow.
 //        rw    [0]     confirmed = 0x0  0 fires at the last Order Book ID byte and poisons the
 //                      order if a rule fails; 1 waits for the message's rule fields, so only a bad
 //                      ingress FCS can poison it.
-//   0x14 bank: The table banks.
+//   0x014 bank: The table banks.
 //        wo    [0]     swap  Write 1 to make the shadow bank active.
 //        ro    [8]     active  The active bank.
-//   0x18 tbl_addr: Sets the table port's cursor (read it back in tbl_cursor). Write it before each
+//   0x018 tbl_addr: Sets the table port's cursor (read it back in tbl_cursor). Write it before each
 //        run of tbl_wdata writes or tbl_rdata reads.
 //        wo    [7:0]   word  32-bit word in the row.
 //        wo    [17:8]  row
 //        wo    [22:20] table  0 CAM, 1 rules, 2 templates, 3 flow headers, 4 log (read only).
 //        wo    [24]    autoinc  Step word after each tbl_wdata write.
 //        wo    [25]    from_active  Read the active bank, not the shadow.
-//   0x1c tbl_wdata: Writes the word at tbl_addr in the shadow bank.
+//   0x01c tbl_wdata: Writes the word at tbl_addr in the shadow bank.
 //        wo    [31:0]  value
-//   0x20 tbl_rdata: The word at tbl_addr.
+//   0x020 tbl_rdata: The word at tbl_addr.
 //        ro    [31:0]  value
-//   0x24 credit_cmd: Sets or adds to a CAM entry's credits at once (adds saturate at 255).
+//   0x024 credit_cmd: Sets or adds to a CAM entry's credits at once (adds saturate at 255).
 //        wo    [7:0]   entry
 //        wo    [15:8]  value
 //        wo    [16]    add  1 adds value, 0 sets it.
-//   0x28 credit_sel: The CAM entry credit reads.
+//   0x028 credit_sel: The CAM entry credit reads.
 //        rw    [7:0]   value = 0x0
-//   0x2c credit: Credits of the entry credit_sel names; a committed order takes one.
+//   0x02c credit: Credits of the entry credit_sel names; a committed order takes one.
 //        ro    [7:0]   value
-//   0x30 log_head: Log records written, modulo twice the ring size.
+//   0x030 log_head: Log records written, modulo twice the ring size.
 //        ro    [8:0]   value
-//   0x34 log_tail: Log records the host has read, modulo twice the ring size.
+//   0x034 log_tail: Log records the host has read, modulo twice the ring size.
 //        rw    [8:0]   value = 0x0
-//   0x38 mold_next_lo: The next MoldUDP64 sequence number the feed is expected to carry.
+//   0x038 mold_next_lo: The next MoldUDP64 sequence number the feed is expected to carry.
 //        ro    [31:0]  value
-//   0x3c mold_next_hi
+//   0x03c mold_next_hi
 //        ro    [31:0]  value
-//   0xc0 tbl_cursor: The table port's cursor, laid out as tbl_addr.
+//   0x0c0 tbl_cursor: The table port's cursor, laid out as tbl_addr.
 //        ro    [7:0]   word
 //        ro    [17:8]  row
 //        ro    [22:20] table
 //        ro    [24]    autoinc
 //        ro    [25]    from_active
-//   0xc4 tbl_status: The table port's errors.
+//   0x0c4 tbl_status: The table port's errors.
 //        w1c   [0]     range_error  A tbl_wdata write or tbl_rdata read fell outside its table (no
 //                      such table, row or word, or a write to the log). The write was dropped; the
 //                      read gave 0.
-//   0x80 count x16 (stride 0x4): Counters by reason (docs/t2t.md), running freely from reset.
+//   0x0c8 kill: KILL suppresses every trigger and stays set until cleared on purpose: set it with
+//        set; clear it only with clear and key 0xC1EA in one write.
+//        wo    [0]     set
+//        wo    [1]     clear
+//        wo    [31:16] key
+//        ro    [8]     killed
+//   0x0cc hb: The host heartbeat. With hb_timeout set, the watchdog expires when no kick comes for
+//        that many cycles: every entry is disarmed and triggers stop until the next kick.
+//        wo    [0]     kick
+//        ro    [8]     expired
+//   0x0d0 hb_timeout: Watchdog timeout in cycles; 0 turns it off.
+//        rw    [31:0]  value = 0x0
+//   0x0d4 bucket_period: Each flow's token bucket gains a token every this many cycles; 0 turns it
+//        off. At reset, a token every 1/42 s, which with a burst of 8 keeps a flow at or under 50
+//        orders in any second.
+//        rw    [31:0]  value = 0x3a8a0d
+//   0x0d8 limits: Risk limits.
+//        rw    [7:0]   bucket_burst = 0x8  Tokens a flow's bucket holds.
+//        rw    [15:8]  poison_burst = 0x4  Poisons the limiter allows at once.
+//        rw    [23:16] max_outstanding = 0x0  Committed orders per flow not yet reported done by
+//                      the host; 0 is no cap.
+//        rw    [25:24] disarm_ports = 0x1  Ports whose loss of block lock disarms every entry.
+//   0x0dc poison_period: The poison limiter gains a token every this many cycles (one a second at
+//        reset).
+//        rw    [31:0]  value = 0x99aa610
+//   0x0e0 risk_status: Sticky risk flags.
+//        w1c   [0]     poison_limited  The poison limiter ran dry.
+//   0x0e4 outstanding_cmd: The host reports orders of a flow done (filled, canceled or rejected).
+//        wo    [3:0]   flow
+//        wo    [15:8]  done
+//   0x180 bucket_level x16 (stride 0x4): Tokens in each flow's bucket.
+//        ro    [7:0]   value
+//   0x1c0 outstanding x16 (stride 0x4): Each flow's committed orders not yet reported done.
+//        ro    [7:0]   value
+//   0x100 count x32 (stride 0x4): Counters by reason (docs/t2t.md), running freely from reset.
 //        ro    [31:0]  value
 // Parameters : GEOMETRY_CAM_ENTRIES, GEOMETRY_TPL_SLOTS, GEOMETRY_FLOWS, FEED_PORT
 // Latency    : read data 2 cycles after the AR handshake cycle; a write changes rw, w1c
@@ -88,7 +121,7 @@ module t2t_csr #(
     input  wire               clk,
     input  wire               rst,
 
-    input  wire  [7:0]        s_axil_awaddr,
+    input  wire  [8:0]        s_axil_awaddr,
     input  wire               s_axil_awvalid,
     output logic              s_axil_awready,
     input  wire  [31:0]       s_axil_wdata,
@@ -98,7 +131,7 @@ module t2t_csr #(
     output logic [1:0]        s_axil_bresp,
     output logic              s_axil_bvalid,
     input  wire               s_axil_bready,
-    input  wire  [7:0]        s_axil_araddr,
+    input  wire  [8:0]        s_axil_araddr,
     input  wire               s_axil_arvalid,
     output logic              s_axil_arready,
     output logic [31:0]       s_axil_rdata,
@@ -106,7 +139,6 @@ module t2t_csr #(
     output logic              s_axil_rvalid,
     input  wire               s_axil_rready,
 
-    output logic              ctrl_kill,
     output logic              ctrl_arm_all,
     output logic [7:0]        ctrl_deadline_margin,
 
@@ -154,15 +186,47 @@ module t2t_csr #(
     output logic              tbl_status_range_error,
     input  wire               tbl_status_range_error_set,
 
-    input  wire  [15:0][31:0] count
+    output logic              kill_set,
+    output logic              kill_clear,
+    output logic [15:0]       kill_key,
+    input  wire               kill_killed,
+    output logic              kill_wr,
+
+    output logic              hb_kick,
+    input  wire               hb_expired,
+    output logic              hb_wr,
+
+    output logic [31:0]       hb_timeout,
+
+    output logic [31:0]       bucket_period,
+
+    output logic [7:0]        limits_bucket_burst,
+    output logic [7:0]        limits_poison_burst,
+    output logic [7:0]        limits_max_outstanding,
+    output logic [1:0]        limits_disarm_ports,
+
+    output logic [31:0]       poison_period,
+
+    output logic              risk_status_poison_limited,
+    input  wire               risk_status_poison_limited_set,
+
+    output logic [3:0]        outstanding_cmd_flow,
+    output logic [7:0]        outstanding_cmd_done,
+    output logic              outstanding_cmd_wr,
+
+    input  wire  [15:0][7:0]  bucket_level,
+
+    input  wire  [15:0][7:0]  outstanding,
+
+    input  wire  [31:0][31:0] count
 );
 
     logic        reg_wr, reg_rd, reg_werr, reg_rerr;
-    logic [7:0]  reg_waddr, reg_raddr;
+    logic [8:0]  reg_waddr, reg_raddr;
     logic [31:0] reg_wdata, reg_rdata;
     logic [3:0]  reg_wstrb;
 
-    csr_axil #(.AW(8)) axil_i (
+    csr_axil #(.AW(9)) axil_i (
         .clk(clk), .rst(rst),
         .s_axil_awaddr(s_axil_awaddr),
         .s_axil_awvalid(s_axil_awvalid),
@@ -192,24 +256,22 @@ module t2t_csr #(
         {{8{reg_wstrb[3]}}, {8{reg_wstrb[2]}}, {8{reg_wstrb[1]}}, {8{reg_wstrb[0]}}};
     wire [31:0] wbits = reg_wdata & wmask;
 
-    // ctrl at 0x10
-    wire wr_ctrl = reg_wr && reg_waddr == 8'h10;
+    // ctrl at 0x010
+    wire wr_ctrl = reg_wr && reg_waddr == 9'h010;
 
     always_ff @(posedge clk) begin
         if (wr_ctrl) begin
-            ctrl_kill <= (ctrl_kill & ~wmask[0]) | wbits[0];
             ctrl_arm_all <= (ctrl_arm_all & ~wmask[1]) | wbits[1];
             ctrl_deadline_margin <= (ctrl_deadline_margin & ~wmask[15:8]) | wbits[15:8];
         end
         if (rst) begin
-            ctrl_kill <= 1'h0;
             ctrl_arm_all <= 1'h0;
             ctrl_deadline_margin <= 8'h02;
         end
     end
 
-    // flow_mode[0] at 0x40
-    wire wr_flow_mode_0 = reg_wr && reg_waddr == 8'h40;
+    // flow_mode[0] at 0x040
+    wire wr_flow_mode_0 = reg_wr && reg_waddr == 9'h040;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_0) begin
@@ -220,8 +282,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[1] at 0x44
-    wire wr_flow_mode_1 = reg_wr && reg_waddr == 8'h44;
+    // flow_mode[1] at 0x044
+    wire wr_flow_mode_1 = reg_wr && reg_waddr == 9'h044;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_1) begin
@@ -232,8 +294,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[2] at 0x48
-    wire wr_flow_mode_2 = reg_wr && reg_waddr == 8'h48;
+    // flow_mode[2] at 0x048
+    wire wr_flow_mode_2 = reg_wr && reg_waddr == 9'h048;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_2) begin
@@ -244,8 +306,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[3] at 0x4c
-    wire wr_flow_mode_3 = reg_wr && reg_waddr == 8'h4c;
+    // flow_mode[3] at 0x04c
+    wire wr_flow_mode_3 = reg_wr && reg_waddr == 9'h04c;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_3) begin
@@ -256,8 +318,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[4] at 0x50
-    wire wr_flow_mode_4 = reg_wr && reg_waddr == 8'h50;
+    // flow_mode[4] at 0x050
+    wire wr_flow_mode_4 = reg_wr && reg_waddr == 9'h050;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_4) begin
@@ -268,8 +330,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[5] at 0x54
-    wire wr_flow_mode_5 = reg_wr && reg_waddr == 8'h54;
+    // flow_mode[5] at 0x054
+    wire wr_flow_mode_5 = reg_wr && reg_waddr == 9'h054;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_5) begin
@@ -280,8 +342,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[6] at 0x58
-    wire wr_flow_mode_6 = reg_wr && reg_waddr == 8'h58;
+    // flow_mode[6] at 0x058
+    wire wr_flow_mode_6 = reg_wr && reg_waddr == 9'h058;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_6) begin
@@ -292,8 +354,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[7] at 0x5c
-    wire wr_flow_mode_7 = reg_wr && reg_waddr == 8'h5c;
+    // flow_mode[7] at 0x05c
+    wire wr_flow_mode_7 = reg_wr && reg_waddr == 9'h05c;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_7) begin
@@ -304,8 +366,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[8] at 0x60
-    wire wr_flow_mode_8 = reg_wr && reg_waddr == 8'h60;
+    // flow_mode[8] at 0x060
+    wire wr_flow_mode_8 = reg_wr && reg_waddr == 9'h060;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_8) begin
@@ -316,8 +378,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[9] at 0x64
-    wire wr_flow_mode_9 = reg_wr && reg_waddr == 8'h64;
+    // flow_mode[9] at 0x064
+    wire wr_flow_mode_9 = reg_wr && reg_waddr == 9'h064;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_9) begin
@@ -328,8 +390,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[10] at 0x68
-    wire wr_flow_mode_10 = reg_wr && reg_waddr == 8'h68;
+    // flow_mode[10] at 0x068
+    wire wr_flow_mode_10 = reg_wr && reg_waddr == 9'h068;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_10) begin
@@ -340,8 +402,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[11] at 0x6c
-    wire wr_flow_mode_11 = reg_wr && reg_waddr == 8'h6c;
+    // flow_mode[11] at 0x06c
+    wire wr_flow_mode_11 = reg_wr && reg_waddr == 9'h06c;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_11) begin
@@ -352,8 +414,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[12] at 0x70
-    wire wr_flow_mode_12 = reg_wr && reg_waddr == 8'h70;
+    // flow_mode[12] at 0x070
+    wire wr_flow_mode_12 = reg_wr && reg_waddr == 9'h070;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_12) begin
@@ -364,8 +426,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[13] at 0x74
-    wire wr_flow_mode_13 = reg_wr && reg_waddr == 8'h74;
+    // flow_mode[13] at 0x074
+    wire wr_flow_mode_13 = reg_wr && reg_waddr == 9'h074;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_13) begin
@@ -376,8 +438,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[14] at 0x78
-    wire wr_flow_mode_14 = reg_wr && reg_waddr == 8'h78;
+    // flow_mode[14] at 0x078
+    wire wr_flow_mode_14 = reg_wr && reg_waddr == 9'h078;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_14) begin
@@ -388,8 +450,8 @@ module t2t_csr #(
         end
     end
 
-    // flow_mode[15] at 0x7c
-    wire wr_flow_mode_15 = reg_wr && reg_waddr == 8'h7c;
+    // flow_mode[15] at 0x07c
+    wire wr_flow_mode_15 = reg_wr && reg_waddr == 9'h07c;
 
     always_ff @(posedge clk) begin
         if (wr_flow_mode_15) begin
@@ -400,8 +462,8 @@ module t2t_csr #(
         end
     end
 
-    // bank at 0x14
-    wire wr_bank = reg_wr && reg_waddr == 8'h14;
+    // bank at 0x014
+    wire wr_bank = reg_wr && reg_waddr == 9'h014;
 
     always_ff @(posedge clk) begin
         bank_wr <= wr_bank;
@@ -414,8 +476,8 @@ module t2t_csr #(
         end
     end
 
-    // tbl_addr at 0x18
-    wire wr_tbl_addr = reg_wr && reg_waddr == 8'h18;
+    // tbl_addr at 0x018
+    wire wr_tbl_addr = reg_wr && reg_waddr == 9'h018;
 
     always_ff @(posedge clk) begin
         tbl_addr_wr <= wr_tbl_addr;
@@ -436,8 +498,8 @@ module t2t_csr #(
         end
     end
 
-    // tbl_wdata at 0x1c
-    wire wr_tbl_wdata = reg_wr && reg_waddr == 8'h1c;
+    // tbl_wdata at 0x01c
+    wire wr_tbl_wdata = reg_wr && reg_waddr == 9'h01c;
 
     always_ff @(posedge clk) begin
         tbl_wdata_wr <= wr_tbl_wdata;
@@ -450,8 +512,8 @@ module t2t_csr #(
         end
     end
 
-    // credit_cmd at 0x24
-    wire wr_credit_cmd = reg_wr && reg_waddr == 8'h24;
+    // credit_cmd at 0x024
+    wire wr_credit_cmd = reg_wr && reg_waddr == 9'h024;
 
     always_ff @(posedge clk) begin
         credit_cmd_wr <= wr_credit_cmd;
@@ -468,8 +530,8 @@ module t2t_csr #(
         end
     end
 
-    // credit_sel at 0x28
-    wire wr_credit_sel = reg_wr && reg_waddr == 8'h28;
+    // credit_sel at 0x028
+    wire wr_credit_sel = reg_wr && reg_waddr == 9'h028;
 
     always_ff @(posedge clk) begin
         if (wr_credit_sel) begin
@@ -480,8 +542,8 @@ module t2t_csr #(
         end
     end
 
-    // log_tail at 0x34
-    wire wr_log_tail = reg_wr && reg_waddr == 8'h34;
+    // log_tail at 0x034
+    wire wr_log_tail = reg_wr && reg_waddr == 9'h034;
 
     always_ff @(posedge clk) begin
         if (wr_log_tail) begin
@@ -492,8 +554,8 @@ module t2t_csr #(
         end
     end
 
-    // tbl_status at 0xc4
-    wire wr_tbl_status = reg_wr && reg_waddr == 8'hc4;
+    // tbl_status at 0x0c4
+    wire wr_tbl_status = reg_wr && reg_waddr == 9'h0c4;
 
     always_ff @(posedge clk) begin
         tbl_status_range_error <= (tbl_status_range_error & ~(wr_tbl_status ? wbits[0] : 1'h0))
@@ -503,166 +565,448 @@ module t2t_csr #(
         end
     end
 
+    // kill at 0x0c8
+    wire wr_kill = reg_wr && reg_waddr == 9'h0c8;
+
+    always_ff @(posedge clk) begin
+        kill_wr <= wr_kill;
+        if (wr_kill) begin
+            kill_set <= (kill_set & ~wmask[0]) | wbits[0];
+            kill_clear <= (kill_clear & ~wmask[1]) | wbits[1];
+            kill_key <= (kill_key & ~wmask[31:16]) | wbits[31:16];
+        end
+        if (rst) begin
+            kill_set <= 1'h0;
+            kill_clear <= 1'h0;
+            kill_key <= 16'h0000;
+            kill_wr <= 1'b0;
+        end
+    end
+
+    // hb at 0x0cc
+    wire wr_hb = reg_wr && reg_waddr == 9'h0cc;
+
+    always_ff @(posedge clk) begin
+        hb_wr <= wr_hb;
+        if (wr_hb) begin
+            hb_kick <= (hb_kick & ~wmask[0]) | wbits[0];
+        end
+        if (rst) begin
+            hb_kick <= 1'h0;
+            hb_wr <= 1'b0;
+        end
+    end
+
+    // hb_timeout at 0x0d0
+    wire wr_hb_timeout = reg_wr && reg_waddr == 9'h0d0;
+
+    always_ff @(posedge clk) begin
+        if (wr_hb_timeout) begin
+            hb_timeout <= (hb_timeout & ~wmask[31:0]) | wbits[31:0];
+        end
+        if (rst) begin
+            hb_timeout <= 32'h00000000;
+        end
+    end
+
+    // bucket_period at 0x0d4
+    wire wr_bucket_period = reg_wr && reg_waddr == 9'h0d4;
+
+    always_ff @(posedge clk) begin
+        if (wr_bucket_period) begin
+            bucket_period <= (bucket_period & ~wmask[31:0]) | wbits[31:0];
+        end
+        if (rst) begin
+            bucket_period <= 32'h003a8a0d;
+        end
+    end
+
+    // limits at 0x0d8
+    wire wr_limits = reg_wr && reg_waddr == 9'h0d8;
+
+    always_ff @(posedge clk) begin
+        if (wr_limits) begin
+            limits_bucket_burst <= (limits_bucket_burst & ~wmask[7:0]) | wbits[7:0];
+            limits_poison_burst <= (limits_poison_burst & ~wmask[15:8]) | wbits[15:8];
+            limits_max_outstanding <= (limits_max_outstanding & ~wmask[23:16]) | wbits[23:16];
+            limits_disarm_ports <= (limits_disarm_ports & ~wmask[25:24]) | wbits[25:24];
+        end
+        if (rst) begin
+            limits_bucket_burst <= 8'h08;
+            limits_poison_burst <= 8'h04;
+            limits_max_outstanding <= 8'h00;
+            limits_disarm_ports <= 2'h1;
+        end
+    end
+
+    // poison_period at 0x0dc
+    wire wr_poison_period = reg_wr && reg_waddr == 9'h0dc;
+
+    always_ff @(posedge clk) begin
+        if (wr_poison_period) begin
+            poison_period <= (poison_period & ~wmask[31:0]) | wbits[31:0];
+        end
+        if (rst) begin
+            poison_period <= 32'h099aa610;
+        end
+    end
+
+    // risk_status at 0x0e0
+    wire wr_risk_status = reg_wr && reg_waddr == 9'h0e0;
+
+    always_ff @(posedge clk) begin
+        risk_status_poison_limited <= (risk_status_poison_limited & ~(wr_risk_status ? wbits[0] : 1'h0))
+                                    | risk_status_poison_limited_set;
+        if (rst) begin
+            risk_status_poison_limited <= 1'h0;
+        end
+    end
+
+    // outstanding_cmd at 0x0e4
+    wire wr_outstanding_cmd = reg_wr && reg_waddr == 9'h0e4;
+
+    always_ff @(posedge clk) begin
+        outstanding_cmd_wr <= wr_outstanding_cmd;
+        if (wr_outstanding_cmd) begin
+            outstanding_cmd_flow <= (outstanding_cmd_flow & ~wmask[3:0]) | wbits[3:0];
+            outstanding_cmd_done <= (outstanding_cmd_done & ~wmask[15:8]) | wbits[15:8];
+        end
+        if (rst) begin
+            outstanding_cmd_flow <= 4'h0;
+            outstanding_cmd_done <= 8'h00;
+            outstanding_cmd_wr <= 1'b0;
+        end
+    end
+
     // Read multiplexer and address decode; unmapped addresses answer SLVERR.
     always_comb begin
         reg_rdata = '0;
         reg_rerr  = 1'b0;
         case (reg_raddr)
-            8'h00: begin
+            9'h000: begin
                 reg_rdata[31:0] = 32'h54325431;
             end
-            8'h04: begin
-                reg_rdata[31:0] = 32'h00010000;
+            9'h004: begin
+                reg_rdata[31:0] = 32'h00020000;
             end
-            8'h08: begin
+            9'h008: begin
                 reg_rdata[7:0] = GEOMETRY_CAM_ENTRIES;
                 reg_rdata[15:8] = GEOMETRY_TPL_SLOTS;
                 reg_rdata[20:16] = GEOMETRY_FLOWS;
                 reg_rdata[31:24] = 8'h80;
             end
-            8'h0c: begin
+            9'h00c: begin
                 reg_rdata[0] = FEED_PORT;
             end
-            8'h10: begin
-                reg_rdata[0] = ctrl_kill;
+            9'h010: begin
                 reg_rdata[1] = ctrl_arm_all;
                 reg_rdata[15:8] = ctrl_deadline_margin;
             end
-            8'h40: begin
+            9'h040: begin
                 reg_rdata[0] = flow_mode_confirmed[0];
             end
-            8'h44: begin
+            9'h044: begin
                 reg_rdata[0] = flow_mode_confirmed[1];
             end
-            8'h48: begin
+            9'h048: begin
                 reg_rdata[0] = flow_mode_confirmed[2];
             end
-            8'h4c: begin
+            9'h04c: begin
                 reg_rdata[0] = flow_mode_confirmed[3];
             end
-            8'h50: begin
+            9'h050: begin
                 reg_rdata[0] = flow_mode_confirmed[4];
             end
-            8'h54: begin
+            9'h054: begin
                 reg_rdata[0] = flow_mode_confirmed[5];
             end
-            8'h58: begin
+            9'h058: begin
                 reg_rdata[0] = flow_mode_confirmed[6];
             end
-            8'h5c: begin
+            9'h05c: begin
                 reg_rdata[0] = flow_mode_confirmed[7];
             end
-            8'h60: begin
+            9'h060: begin
                 reg_rdata[0] = flow_mode_confirmed[8];
             end
-            8'h64: begin
+            9'h064: begin
                 reg_rdata[0] = flow_mode_confirmed[9];
             end
-            8'h68: begin
+            9'h068: begin
                 reg_rdata[0] = flow_mode_confirmed[10];
             end
-            8'h6c: begin
+            9'h06c: begin
                 reg_rdata[0] = flow_mode_confirmed[11];
             end
-            8'h70: begin
+            9'h070: begin
                 reg_rdata[0] = flow_mode_confirmed[12];
             end
-            8'h74: begin
+            9'h074: begin
                 reg_rdata[0] = flow_mode_confirmed[13];
             end
-            8'h78: begin
+            9'h078: begin
                 reg_rdata[0] = flow_mode_confirmed[14];
             end
-            8'h7c: begin
+            9'h07c: begin
                 reg_rdata[0] = flow_mode_confirmed[15];
             end
-            8'h14: begin
+            9'h014: begin
                 reg_rdata[8] = bank_active;
             end
-            8'h18: begin
+            9'h018: begin
             end
-            8'h1c: begin
+            9'h01c: begin
             end
-            8'h20: begin
+            9'h020: begin
                 reg_rdata[31:0] = tbl_rdata;
             end
-            8'h24: begin
+            9'h024: begin
             end
-            8'h28: begin
+            9'h028: begin
                 reg_rdata[7:0] = credit_sel;
             end
-            8'h2c: begin
+            9'h02c: begin
                 reg_rdata[7:0] = credit;
             end
-            8'h30: begin
+            9'h030: begin
                 reg_rdata[8:0] = log_head;
             end
-            8'h34: begin
+            9'h034: begin
                 reg_rdata[8:0] = log_tail;
             end
-            8'h38: begin
+            9'h038: begin
                 reg_rdata[31:0] = mold_next_lo;
             end
-            8'h3c: begin
+            9'h03c: begin
                 reg_rdata[31:0] = mold_next_hi;
             end
-            8'hc0: begin
+            9'h0c0: begin
                 reg_rdata[7:0] = tbl_cursor_word;
                 reg_rdata[17:8] = tbl_cursor_row;
                 reg_rdata[22:20] = tbl_cursor_table;
                 reg_rdata[24] = tbl_cursor_autoinc;
                 reg_rdata[25] = tbl_cursor_from_active;
             end
-            8'hc4: begin
+            9'h0c4: begin
                 reg_rdata[0] = tbl_status_range_error;
             end
-            8'h80: begin
+            9'h0c8: begin
+                reg_rdata[8] = kill_killed;
+            end
+            9'h0cc: begin
+                reg_rdata[8] = hb_expired;
+            end
+            9'h0d0: begin
+                reg_rdata[31:0] = hb_timeout;
+            end
+            9'h0d4: begin
+                reg_rdata[31:0] = bucket_period;
+            end
+            9'h0d8: begin
+                reg_rdata[7:0] = limits_bucket_burst;
+                reg_rdata[15:8] = limits_poison_burst;
+                reg_rdata[23:16] = limits_max_outstanding;
+                reg_rdata[25:24] = limits_disarm_ports;
+            end
+            9'h0dc: begin
+                reg_rdata[31:0] = poison_period;
+            end
+            9'h0e0: begin
+                reg_rdata[0] = risk_status_poison_limited;
+            end
+            9'h0e4: begin
+            end
+            9'h180: begin
+                reg_rdata[7:0] = bucket_level[0];
+            end
+            9'h184: begin
+                reg_rdata[7:0] = bucket_level[1];
+            end
+            9'h188: begin
+                reg_rdata[7:0] = bucket_level[2];
+            end
+            9'h18c: begin
+                reg_rdata[7:0] = bucket_level[3];
+            end
+            9'h190: begin
+                reg_rdata[7:0] = bucket_level[4];
+            end
+            9'h194: begin
+                reg_rdata[7:0] = bucket_level[5];
+            end
+            9'h198: begin
+                reg_rdata[7:0] = bucket_level[6];
+            end
+            9'h19c: begin
+                reg_rdata[7:0] = bucket_level[7];
+            end
+            9'h1a0: begin
+                reg_rdata[7:0] = bucket_level[8];
+            end
+            9'h1a4: begin
+                reg_rdata[7:0] = bucket_level[9];
+            end
+            9'h1a8: begin
+                reg_rdata[7:0] = bucket_level[10];
+            end
+            9'h1ac: begin
+                reg_rdata[7:0] = bucket_level[11];
+            end
+            9'h1b0: begin
+                reg_rdata[7:0] = bucket_level[12];
+            end
+            9'h1b4: begin
+                reg_rdata[7:0] = bucket_level[13];
+            end
+            9'h1b8: begin
+                reg_rdata[7:0] = bucket_level[14];
+            end
+            9'h1bc: begin
+                reg_rdata[7:0] = bucket_level[15];
+            end
+            9'h1c0: begin
+                reg_rdata[7:0] = outstanding[0];
+            end
+            9'h1c4: begin
+                reg_rdata[7:0] = outstanding[1];
+            end
+            9'h1c8: begin
+                reg_rdata[7:0] = outstanding[2];
+            end
+            9'h1cc: begin
+                reg_rdata[7:0] = outstanding[3];
+            end
+            9'h1d0: begin
+                reg_rdata[7:0] = outstanding[4];
+            end
+            9'h1d4: begin
+                reg_rdata[7:0] = outstanding[5];
+            end
+            9'h1d8: begin
+                reg_rdata[7:0] = outstanding[6];
+            end
+            9'h1dc: begin
+                reg_rdata[7:0] = outstanding[7];
+            end
+            9'h1e0: begin
+                reg_rdata[7:0] = outstanding[8];
+            end
+            9'h1e4: begin
+                reg_rdata[7:0] = outstanding[9];
+            end
+            9'h1e8: begin
+                reg_rdata[7:0] = outstanding[10];
+            end
+            9'h1ec: begin
+                reg_rdata[7:0] = outstanding[11];
+            end
+            9'h1f0: begin
+                reg_rdata[7:0] = outstanding[12];
+            end
+            9'h1f4: begin
+                reg_rdata[7:0] = outstanding[13];
+            end
+            9'h1f8: begin
+                reg_rdata[7:0] = outstanding[14];
+            end
+            9'h1fc: begin
+                reg_rdata[7:0] = outstanding[15];
+            end
+            9'h100: begin
                 reg_rdata[31:0] = count[0];
             end
-            8'h84: begin
+            9'h104: begin
                 reg_rdata[31:0] = count[1];
             end
-            8'h88: begin
+            9'h108: begin
                 reg_rdata[31:0] = count[2];
             end
-            8'h8c: begin
+            9'h10c: begin
                 reg_rdata[31:0] = count[3];
             end
-            8'h90: begin
+            9'h110: begin
                 reg_rdata[31:0] = count[4];
             end
-            8'h94: begin
+            9'h114: begin
                 reg_rdata[31:0] = count[5];
             end
-            8'h98: begin
+            9'h118: begin
                 reg_rdata[31:0] = count[6];
             end
-            8'h9c: begin
+            9'h11c: begin
                 reg_rdata[31:0] = count[7];
             end
-            8'ha0: begin
+            9'h120: begin
                 reg_rdata[31:0] = count[8];
             end
-            8'ha4: begin
+            9'h124: begin
                 reg_rdata[31:0] = count[9];
             end
-            8'ha8: begin
+            9'h128: begin
                 reg_rdata[31:0] = count[10];
             end
-            8'hac: begin
+            9'h12c: begin
                 reg_rdata[31:0] = count[11];
             end
-            8'hb0: begin
+            9'h130: begin
                 reg_rdata[31:0] = count[12];
             end
-            8'hb4: begin
+            9'h134: begin
                 reg_rdata[31:0] = count[13];
             end
-            8'hb8: begin
+            9'h138: begin
                 reg_rdata[31:0] = count[14];
             end
-            8'hbc: begin
+            9'h13c: begin
                 reg_rdata[31:0] = count[15];
+            end
+            9'h140: begin
+                reg_rdata[31:0] = count[16];
+            end
+            9'h144: begin
+                reg_rdata[31:0] = count[17];
+            end
+            9'h148: begin
+                reg_rdata[31:0] = count[18];
+            end
+            9'h14c: begin
+                reg_rdata[31:0] = count[19];
+            end
+            9'h150: begin
+                reg_rdata[31:0] = count[20];
+            end
+            9'h154: begin
+                reg_rdata[31:0] = count[21];
+            end
+            9'h158: begin
+                reg_rdata[31:0] = count[22];
+            end
+            9'h15c: begin
+                reg_rdata[31:0] = count[23];
+            end
+            9'h160: begin
+                reg_rdata[31:0] = count[24];
+            end
+            9'h164: begin
+                reg_rdata[31:0] = count[25];
+            end
+            9'h168: begin
+                reg_rdata[31:0] = count[26];
+            end
+            9'h16c: begin
+                reg_rdata[31:0] = count[27];
+            end
+            9'h170: begin
+                reg_rdata[31:0] = count[28];
+            end
+            9'h174: begin
+                reg_rdata[31:0] = count[29];
+            end
+            9'h178: begin
+                reg_rdata[31:0] = count[30];
+            end
+            9'h17c: begin
+                reg_rdata[31:0] = count[31];
             end
             default: reg_rerr = 1'b1;
         endcase
@@ -670,15 +1014,24 @@ module t2t_csr #(
 
     always_comb begin
         case (reg_waddr)
-            8'h00, 8'h04, 8'h08, 8'h0c, 8'h10, 8'h40,
-            8'h44, 8'h48, 8'h4c, 8'h50, 8'h54, 8'h58,
-            8'h5c, 8'h60, 8'h64, 8'h68, 8'h6c, 8'h70,
-            8'h74, 8'h78, 8'h7c, 8'h14, 8'h18, 8'h1c,
-            8'h20, 8'h24, 8'h28, 8'h2c, 8'h30, 8'h34,
-            8'h38, 8'h3c, 8'hc0, 8'hc4, 8'h80, 8'h84,
-            8'h88, 8'h8c, 8'h90, 8'h94, 8'h98, 8'h9c,
-            8'ha0, 8'ha4, 8'ha8, 8'hac, 8'hb0, 8'hb4,
-            8'hb8, 8'hbc: reg_werr = 1'b0;
+            9'h000, 9'h004, 9'h008, 9'h00c, 9'h010, 9'h040,
+            9'h044, 9'h048, 9'h04c, 9'h050, 9'h054, 9'h058,
+            9'h05c, 9'h060, 9'h064, 9'h068, 9'h06c, 9'h070,
+            9'h074, 9'h078, 9'h07c, 9'h014, 9'h018, 9'h01c,
+            9'h020, 9'h024, 9'h028, 9'h02c, 9'h030, 9'h034,
+            9'h038, 9'h03c, 9'h0c0, 9'h0c4, 9'h0c8, 9'h0cc,
+            9'h0d0, 9'h0d4, 9'h0d8, 9'h0dc, 9'h0e0, 9'h0e4,
+            9'h180, 9'h184, 9'h188, 9'h18c, 9'h190, 9'h194,
+            9'h198, 9'h19c, 9'h1a0, 9'h1a4, 9'h1a8, 9'h1ac,
+            9'h1b0, 9'h1b4, 9'h1b8, 9'h1bc, 9'h1c0, 9'h1c4,
+            9'h1c8, 9'h1cc, 9'h1d0, 9'h1d4, 9'h1d8, 9'h1dc,
+            9'h1e0, 9'h1e4, 9'h1e8, 9'h1ec, 9'h1f0, 9'h1f4,
+            9'h1f8, 9'h1fc, 9'h100, 9'h104, 9'h108, 9'h10c,
+            9'h110, 9'h114, 9'h118, 9'h11c, 9'h120, 9'h124,
+            9'h128, 9'h12c, 9'h130, 9'h134, 9'h138, 9'h13c,
+            9'h140, 9'h144, 9'h148, 9'h14c, 9'h150, 9'h154,
+            9'h158, 9'h15c, 9'h160, 9'h164, 9'h168, 9'h16c,
+            9'h170, 9'h174, 9'h178, 9'h17c: reg_werr = 1'b0;
             default: reg_werr = 1'b1;
         endcase
     end

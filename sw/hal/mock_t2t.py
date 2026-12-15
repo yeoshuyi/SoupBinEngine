@@ -1,32 +1,42 @@
-"""The tick-to-trade block as MockNic models it: the trigger half (docs/t2t.md).
+"""The tick-to-trade block as MockNic models it (docs/t2t.md).
 
 Exact about what the host and the wire can observe: the registers and tables of `csr/t2t.yaml`,
 which messages trigger, the hot frames (stamped as the card stamps them, committed or poisoned),
-credits, counters and log records. Time is in card cycles, from constants that follow the
-trigger path in docs/latency_budget.md; the trigger RTL's tests are to confirm them.
+credits, the risk gate, auto-disarm, counters and log records. Time is in card cycles: the NIC
+model's clock (`MockNic.cycles`), with trigger-path constants that follow docs/latency_budget.md;
+the trigger RTL's tests are to confirm them. Timers (the watchdog, link loss, token buckets) are
+brought up to date whenever the host or a frame touches the block, each event stamped with the
+cycle it happened in.
 
 A frame the NIC's match table sends to the hot path on the feed port goes through `on_frame`:
-1. MoldUDP64: messages already seen are skipped, a jump ahead is counted as a gap.
-2. Each tapped message (A, E, C, D, P) whose Order Book ID is in the active CAM, and whose type
+1. MoldUDP64: a sequence number already seen, or a jump ahead, disarms every entry.
+2. An Order Book State (`O`) message disarms the entries armed on its book.
+3. Each tapped message (A, E, C, D, P) whose Order Book ID is in the active CAM, and whose type
    the entry's rule takes, is a trigger. The lowest matching CAM entry wins.
-3. The gates, in order: KILL, arm_all, credits, the flow owned by the card, its header row
-   written, (confirmed mode) the rules, the order port still sending a hot frame, the FCS
-   deadline.
-4. The hot frame is the flow's header row and the entry's template, stamped as the stamper
+4. The risk gate stops it at the first that applies, in the order of GATES.
+5. The hot frame is the flow's header row and the entry's template, stamped as the stamper
    stamps. It commits if the rules pass (speculative mode checks them as it sends) and the ingress
-   FCS is good; a committed order advances the flow and takes a credit. Otherwise it is poisoned.
+   FCS is good; a committed order advances the flow, takes a credit and counts as outstanding.
+   Otherwise it is poisoned, which takes a poison token.
+
+Frames received on the order port go through `on_order_rx`: RST, FIN or a SoupBinTCP End of
+Session (`Z`) on a card-owned flow disarms that flow's entries.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from sw.hal.csr import Access, BusError, Register
 from sw.hal.regmaps.t2t import BLOCK
 from sw.hal.t2t import (
+    ALL_ENTRIES,
     CREDIT_MAX,
     HEADER_BYTES,
+    KILL_KEY,
     ROW_WORDS,
+    SEVERAL_ENTRIES,
     TAPS,
     CamEntry,
     LogRecord,
@@ -43,15 +53,61 @@ PREAMBLE = 8
 VERDICT_DELAY = 2  # from the ingress frame's last beat to its FCS verdict
 FCS = 4
 UDP_PAYLOAD_AT = 14 + 20 + 8  # IPv4 without options
+TCP_PAYLOAD_AT = 14 + 20 + 20
 MOLD_HEADER = 20
 LOG_SIZE = 128
-COUNTERS = 16
+COUNTERS = 32
 TABLE_ROWS = {Table.CAM: 64, Table.RULES: 64, Table.TEMPLATES: 64, Table.HEADERS: 16}
+ORDER_BOOK_STATE, STATE_OBID_AT = ord("O"), 5
+RST, FIN = 0x04, 0x01
+END_OF_SESSION = ord("Z")
+MAX_FLOWS = 16
+
+# The risk gate's order: the contract for the RTL's risk_gate. Global stops first, then the
+# entry's arming, the flow, the rate limits, the rules, and the line's timing last.
+GATES = (
+    Reason.KILL,
+    Reason.WATCHDOG,
+    Reason.DISARMED,
+    Reason.NO_CREDIT,
+    Reason.NOT_OWNED,
+    Reason.BAD_TEMPLATE,
+    Reason.OUTSTANDING,
+    Reason.BUCKET,
+    Reason.POISON_RATE,
+    Reason.RULE_MISS,
+    Reason.BUSY,
+    Reason.DEADLINE,
+)
 
 
 def beat(byte: int) -> int:
     """The cycle, counted from the frame's first beat, in which a byte of it passes."""
     return byte // BYTES_PER_CYCLE
+
+
+@dataclass
+class Bucket:
+    """A token bucket: one token every `period` cycles, up to `burst`; period 0 is no limit."""
+
+    level: int = -1  # full on first use
+    stamp: int = 0
+
+    def refill(self, now: int, period: int, burst: int) -> int:
+        if self.level < 0 or period == 0:
+            self.level, self.stamp = burst, now
+        else:  # events come stamped in order, but not every look is later
+            gained = max(0, now - self.stamp) // period
+            self.level = min(burst, self.level + gained)  # a lower burst drops tokens at once
+            if self.level == burst:
+                self.stamp = max(self.stamp, now)
+            else:
+                self.stamp += gained * period
+        return self.level
+
+    def take(self, period: int) -> None:
+        if period and self.level > 0:
+            self.level -= 1
 
 
 class MockT2t:
@@ -60,15 +116,20 @@ class MockT2t:
         flows: int,
         owned: Callable[[int], bool],
         send: Callable[[int, bytes, bool], tuple[bool, int]],
+        now: Callable[[], int],
+        link: Callable[[], list[bool]],
         feed_port: int = 0,
     ) -> None:
         """`owned(flow)` tells whether the card owns a flow. `send(flow, frame, poison)` puts a
         hot frame on the order port through the stamper; it returns whether the frame went out
-        poisoned, and the SEQ it carried."""
+        poisoned, and the SEQ it carried. `now()` is the card's cycle count, `link()` each
+        port's block lock."""
         self.flows = flows
         self.feed_port = feed_port
         self._owned = owned
         self._send = send
+        self._now = now
+        self._link = link
         self._regs: dict[int, Register] = {
             r.address(i): r for r in BLOCK.registers for i in range(r.count)
         }
@@ -83,6 +144,14 @@ class MockT2t:
         self.busy_until = -1  # card cycle of the last beat of the order port's last hot frame
         self.cursor = 0  # the table port's cursor, laid out as tbl_addr
         self.range_error = False
+        self.killed = False
+        self.last_kick = now()
+        self.expired = False
+        self.locked = list(link())
+        self.buckets = [Bucket() for _ in range(MAX_FLOWS)]
+        self.poisons = Bucket()
+        self.poison_limited = False
+        self.outstanding = [0] * MAX_FLOWS
 
     @staticmethod
     def _empty() -> dict[Table, list[list[int]]]:
@@ -100,35 +169,37 @@ class MockT2t:
         reg = self._regs.get(offset)
         if reg is None:
             raise BusError(f"t2t offset {offset:#x}: SLVERR")
+        now = self._now()
+        self._catch_up(now)
         index = (offset - reg.offset) // reg.stride if reg.count > 1 else 0
-        if reg.name == "geometry":
-            return reg.reset & ~0x1F0000 | self.flows << 16
-        if reg.name == "feed_port":
-            return self.feed_port
-        if reg.name == "bank":
-            return self.active << 8
-        if reg.name == "tbl_rdata":
-            return self._table_word(read=True)
-        if reg.name == "tbl_cursor":
-            return self.cursor
-        if reg.name == "tbl_status":
-            return int(self.range_error)
-        if reg.name == "credit":
-            return self.credits[self._reg("credit_sel") % len(self.credits)]
-        if reg.name == "log_head":
-            return self.log_head
-        if reg.name == "mold_next_lo":
-            return self.mold_next & 0xFFFFFFFF
-        if reg.name == "mold_next_hi":
-            return self.mold_next >> 32
-        if reg.name == "count":
-            return self.counts[index]
-        return self._stored[offset]
+        live: dict[str, Callable[[], int]] = {
+            "geometry": lambda: reg.reset & ~0x1F0000 | self.flows << 16,
+            "feed_port": lambda: self.feed_port,
+            "bank": lambda: self.active << 8,
+            "tbl_rdata": lambda: self._table_word(read=True),
+            "tbl_cursor": lambda: self.cursor,
+            "tbl_status": lambda: int(self.range_error),
+            "credit": lambda: self.credits[self._reg("credit_sel") % len(self.credits)],
+            "log_head": lambda: self.log_head,
+            "mold_next_lo": lambda: self.mold_next & 0xFFFFFFFF,
+            "mold_next_hi": lambda: self.mold_next >> 32,
+            "count": lambda: self.counts[index],
+            "kill": lambda: int(self.killed) << 8,
+            "hb": lambda: int(self.expired) << 8,
+            "risk_status": lambda: int(self.poison_limited),
+            "outstanding": lambda: self.outstanding[index],
+            "bucket_level": lambda: self.buckets[index].refill(
+                now, self._reg("bucket_period"), self._field("limits", "bucket_burst")
+            ),
+        }
+        return live[reg.name]() if reg.name in live else self._stored[offset]
 
     def write32(self, offset: int, value: int) -> None:
         reg = self._regs.get(offset)
         if reg is None:
             raise BusError(f"t2t offset {offset:#x}: SLVERR")
+        now = self._now()
+        self._catch_up(now)
         word = 0
         for f in reg.fields:
             if f.access is Access.RW:
@@ -150,6 +221,20 @@ class MockT2t:
             if entry < len(self.credits):
                 total = self.credits[entry] + amount if add else amount
                 self.credits[entry] = min(total, CREDIT_MAX)
+        elif reg.name == "kill":
+            if value & 1:
+                self.killed = True
+            elif value & 2 and value >> 16 == KILL_KEY:
+                self.killed = False
+        elif reg.name == "hb" and value & 1:
+            self.last_kick, self.expired = now, False
+        elif reg.name == "hb_timeout":  # a new timeout counts from its write
+            self.last_kick = now
+        elif reg.name == "risk_status" and value & 1:
+            self.poison_limited = False
+        elif reg.name == "outstanding_cmd":
+            flow, done = value & 15, value >> 8 & 0xFF
+            self.outstanding[flow] = max(0, self.outstanding[flow] - done)
 
     def _table_word(self, read: bool, value: int = 0) -> int:
         """A tbl_rdata read or tbl_wdata write at the cursor. Outside its table, the write is
@@ -173,7 +258,7 @@ class MockT2t:
             self.cursor = a.field("word").put(self.cursor, word + 1)
         return 0
 
-    # The trigger
+    # Events
 
     def _count(self, reason: Reason) -> None:
         self.counts[reason] = (self.counts[reason] + 1) & 0xFFFFFFFF
@@ -182,9 +267,75 @@ class MockT2t:
         if (self.log_head - self._reg("log_tail")) % (2 * LOG_SIZE) < LOG_SIZE:
             self.log[self.log_head % LOG_SIZE] = record.words()
             self.log_head = (self.log_head + 1) % (2 * LOG_SIZE)
+        else:
+            self._count(Reason.LOG_DROP)
+
+    def _disarm(
+        self, reason: Reason, at: int, entries: list[int] | None = None, flow: int = 0,
+        msg_type: int = 0, obid: int = 0, sequence: int = 0,
+    ) -> None:  # fmt: skip
+        """An auto-disarm event at cycle `at`: the entries' credits go (all, if None)."""
+        for e in range(len(self.credits)) if entries is None else entries:
+            self.credits[e] = 0
+        if entries is None:
+            entry = ALL_ENTRIES
+        else:
+            entry = entries[0] if len(entries) == 1 else SEVERAL_ENTRIES
+        self._count(reason)
+        self._log(
+            LogRecord(reason, entry, flow, False, msg_type, obid, sequence, at, 0, 0, 0, 0, 0, 0, 0)
+        )
+
+    def link_changed(self, now: int) -> None:
+        """The NIC tells the block when a port's block lock changes, so a flap between two
+        looks is not missed."""
+        self._catch_up(now)
+
+    def _catch_up(self, now: int) -> None:
+        """Events of the timers and the links up to cycle `now`, under the settings that held
+        until now: a register write comes after this."""
+        timeout = self._reg("hb_timeout")
+        if timeout and not self.expired and now - self.last_kick >= timeout:
+            self.expired = True
+            self._disarm(Reason.WATCHDOG, self.last_kick + timeout)
+        period, burst = self._reg("bucket_period"), self._field("limits", "bucket_burst")
+        for bucket in self.buckets:
+            bucket.refill(now, period, burst)
+        self.poisons.refill(now, self._reg("poison_period"), self._field("limits", "poison_burst"))
+        mask = self._field("limits", "disarm_ports")
+        link = self._link()
+        for port, ok in enumerate(link):
+            if mask >> port & 1 and self.locked[port] and not ok:
+                self._disarm(Reason.DISARM_LINK, now, flow=port)
+        self.locked = list(link)
+
+    def _entries(self, match: Callable[[CamEntry], bool]) -> list[int]:
+        """Valid active CAM entries that match and are armed."""
+        cam = [CamEntry.from_words(w) for w in self.banks[self.active][Table.CAM]]
+        return [e for e, c in enumerate(cam) if c.valid and match(c) and self.credits[e]]
+
+    def on_order_rx(self, frame: bytes, flow: int | None, at: int) -> None:
+        """A frame received on the order port; `flow` is the card-owned flow it belongs to."""
+        self._catch_up(at)
+        if flow is None:
+            return
+        flags = frame[47]
+        ended = bool(flags & (RST | FIN))
+        data = frame[TCP_PAYLOAD_AT : 14 + int.from_bytes(frame[16:18], "big")]
+        i = 0
+        while not ended and i + 3 <= len(data):  # SoupBinTCP packets, from the segment's start
+            ended = data[i + 2] == END_OF_SESSION
+            i += 2 + int.from_bytes(data[i : i + 2], "big")
+        if ended:
+            entries = self._entries(lambda c: c.flow == flow)
+            if entries:
+                self._disarm(Reason.DISARM_SESSION, at, entries, flow=flow)
+
+    # The trigger
 
     def on_frame(self, frame: bytes, sof: int, bad_fcs: bool) -> None:
         """A feed frame from the hot path, which started on the line at card cycle `sof`."""
+        self._catch_up(sof)
         if len(frame) < UDP_PAYLOAD_AT + MOLD_HEADER or frame[12:14] != b"\x08\x00":
             return
         if frame[14] != 0x45 or frame[23] != 17:
@@ -203,20 +354,27 @@ class MockT2t:
                 return
             seq = sequence + i
             if self.mold_next and seq < self.mold_next:
-                self._count(Reason.MOLD_DUPLICATE)
+                self._disarm(Reason.MOLD_DUPLICATE, sof, sequence=seq)
                 continue
             if self.mold_next and seq > self.mold_next:
-                self._count(Reason.MOLD_GAP)
+                self._disarm(Reason.MOLD_GAP, sof, sequence=seq)
             self.mold_next = seq + 1
             self._message(frame[:at], msg_at, seq, sof, verdict, bad_fcs)
         if count == 0 and sequence > self.mold_next:  # a heartbeat says where the feed is
             if self.mold_next:
-                self._count(Reason.MOLD_GAP)
+                self._disarm(Reason.MOLD_GAP, sof, sequence=sequence)
             self.mold_next = sequence
 
     def _message(
         self, frame: bytes, at: int, seq: int, sof: int, verdict: int, bad_fcs: bool
     ) -> None:
+        if frame[at] == ORDER_BOOK_STATE and at + STATE_OBID_AT + 4 <= len(frame):
+            obid = int.from_bytes(frame[at + STATE_OBID_AT : at + STATE_OBID_AT + 4], "big")
+            rows = self.banks[self.active][Table.CAM]
+            for e in self._entries(lambda c: c.order_book_id == obid):
+                flow = CamEntry.from_words(rows[e]).flow
+                self._disarm(Reason.DISARM_STATE, sof, [e], flow, frame[at], obid, seq)
+            return
         tap = TAPS.get(frame[at])  # `frame` is cut at the message's end
         if tap is None:
             return
@@ -248,6 +406,8 @@ class MockT2t:
         header = bank[Table.HEADERS][cam.flow] if cam.flow < self.flows else [0] * 13
         length = header[12]
         order_end = fire + TX_START + beat(PREAMBLE + length + FCS - 1)
+        now = sof + fire
+        self._catch_up(now)  # the gates are checked at fire
 
         def outcome(reason: Reason, tcp_seq: int = 0) -> None:
             self._count(reason)
@@ -258,30 +418,48 @@ class MockT2t:
                 )
             )  # fmt: skip
 
-        if self._field("ctrl", "kill"):
-            return outcome(Reason.KILL)
-        if not self._field("ctrl", "arm_all"):
-            return outcome(Reason.DISARMED)
-        if not self.credits[entry]:
-            return outcome(Reason.NO_CREDIT)
-        if cam.flow >= self.flows or not self._owned(cam.flow):
-            return outcome(Reason.NOT_OWNED)
-        if length <= HEADER_BYTES:  # the flow's header row was never written
-            return outcome(Reason.BAD_TEMPLATE)
-        if confirmed and not passes:
-            return outcome(Reason.RULE_MISS)
-        if sof + fire <= self.busy_until:
-            return outcome(Reason.BUSY)
-        if verdict + self._field("ctrl", "deadline_margin") > order_end:
-            return outcome(Reason.DEADLINE)
+        bucket_period, poison_period = self._reg("bucket_period"), self._reg("poison_period")
+        bucket = self.buckets[cam.flow]
+        max_out = self._field("limits", "max_outstanding")
+        stops = {
+            Reason.KILL: lambda: self.killed,
+            Reason.WATCHDOG: lambda: self.expired,
+            Reason.DISARMED: lambda: not self._field("ctrl", "arm_all"),
+            Reason.NO_CREDIT: lambda: not self.credits[entry],
+            Reason.NOT_OWNED: lambda: cam.flow >= self.flows or not self._owned(cam.flow),
+            Reason.BAD_TEMPLATE: lambda: length <= HEADER_BYTES,  # no header row
+            Reason.OUTSTANDING: lambda: bool(max_out) and self.outstanding[cam.flow] >= max_out,
+            Reason.BUCKET: lambda: (
+                bool(bucket_period)
+                and bucket.refill(now, bucket_period, self._field("limits", "bucket_burst")) == 0
+            ),
+            Reason.POISON_RATE: lambda: (
+                bool(poison_period)
+                and self.poisons.refill(now, poison_period, self._field("limits", "poison_burst"))
+                == 0
+            ),
+            Reason.RULE_MISS: lambda: confirmed and not passes,
+            Reason.BUSY: lambda: now <= self.busy_until,
+            Reason.DEADLINE: lambda: verdict + self._field("ctrl", "deadline_margin") > order_end,
+        }
+        for gate in GATES:
+            if stops[gate]():
+                if gate is Reason.POISON_RATE:
+                    self.poison_limited = True
+                return outcome(gate)
         template = unpack_bytes(bank[Table.TEMPLATES][cam.slot])
         order = unpack_bytes(header[:12]) + template[: length - HEADER_BYTES]
         poisoned, tcp_seq = self._send(cam.flow, order, not passes or bad_fcs)
         self._count(Reason.FIRED)
         self.busy_until = sof + order_end
+        bucket.take(bucket_period)
         if not poisoned:
             self.credits[entry] -= 1
+            self.outstanding[cam.flow] = min(self.outstanding[cam.flow] + 1, 0xFF)
             return outcome(Reason.COMMITTED, tcp_seq)
+        self.poisons.take(poison_period)
+        if poison_period and self.poisons.level == 0:
+            self.poison_limited = True
         if not passes:
             return outcome(Reason.POISON_RULE, tcp_seq)
         if bad_fcs:

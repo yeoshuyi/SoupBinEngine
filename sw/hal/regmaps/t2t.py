@@ -7,7 +7,7 @@ from sw.hal.csr import Access, Block, Field, Register
 
 BLOCK = Block(
     name="t2t",
-    address_bits=8,
+    address_bits=9,
     registers=(
         Register(
             name="id",
@@ -18,7 +18,7 @@ BLOCK = Block(
         Register(
             name="version",
             offset=0x4,
-            fields=(Field(name="value", lsb=0, width=32, access=Access.CONST, reset=0x10000),),
+            fields=(Field(name="value", lsb=0, width=32, access=Access.CONST, reset=0x20000),),
             description="Register map version, 0xMMMMmmmm.",
         ),
         Register(
@@ -54,13 +54,6 @@ BLOCK = Block(
             offset=0x10,
             fields=(
                 Field(
-                    name="kill",
-                    lsb=0,
-                    width=1,
-                    access=Access.RW,
-                    description="Suppress every trigger.",
-                ),
-                Field(
                     name="arm_all",
                     lsb=1,
                     width=1,
@@ -76,7 +69,7 @@ BLOCK = Block(
                     description="Cycles the ingress FCS verdict must come before the order's last beat; a trigger that would miss it is suppressed.\n",
                 ),
             ),
-            description="Global gates. A trigger needs kill clear and arm_all set.",
+            description="Global settings. A trigger also needs the card not killed (kill).",
         ),
         Register(
             name="flow_mode",
@@ -237,10 +230,125 @@ BLOCK = Block(
             description="The table port's errors.",
         ),
         Register(
-            name="count",
-            offset=0x80,
-            fields=(Field(name="value", lsb=0, width=32, access=Access.RO),),
+            name="kill",
+            offset=0xC8,
+            fields=(
+                Field(name="set", lsb=0, width=1, access=Access.WO),
+                Field(name="clear", lsb=1, width=1, access=Access.WO),
+                Field(name="key", lsb=16, width=16, access=Access.WO),
+                Field(name="killed", lsb=8, width=1, access=Access.RO),
+            ),
+            description="KILL suppresses every trigger and stays set until cleared on purpose: set it with set; clear it only with clear and key 0xC1EA in one write.\n",
+        ),
+        Register(
+            name="hb",
+            offset=0xCC,
+            fields=(
+                Field(name="kick", lsb=0, width=1, access=Access.WO),
+                Field(name="expired", lsb=8, width=1, access=Access.RO),
+            ),
+            description="The host heartbeat. With hb_timeout set, the watchdog expires when no kick comes for that many cycles: every entry is disarmed and triggers stop until the next kick.\n",
+        ),
+        Register(
+            name="hb_timeout",
+            offset=0xD0,
+            fields=(Field(name="value", lsb=0, width=32, access=Access.RW),),
+            description="Watchdog timeout in cycles; 0 turns it off.",
+        ),
+        Register(
+            name="bucket_period",
+            offset=0xD4,
+            fields=(Field(name="value", lsb=0, width=32, access=Access.RW, reset=0x3A8A0D),),
+            description="Each flow's token bucket gains a token every this many cycles; 0 turns it off. At reset, a token every 1/42 s, which with a burst of 8 keeps a flow at or under 50 orders in any second.\n",
+        ),
+        Register(
+            name="limits",
+            offset=0xD8,
+            fields=(
+                Field(
+                    name="bucket_burst",
+                    lsb=0,
+                    width=8,
+                    access=Access.RW,
+                    reset=0x8,
+                    description="Tokens a flow's bucket holds.",
+                ),
+                Field(
+                    name="poison_burst",
+                    lsb=8,
+                    width=8,
+                    access=Access.RW,
+                    reset=0x4,
+                    description="Poisons the limiter allows at once.",
+                ),
+                Field(
+                    name="max_outstanding",
+                    lsb=16,
+                    width=8,
+                    access=Access.RW,
+                    description="Committed orders per flow not yet reported done by the host; 0 is no cap.",
+                ),
+                Field(
+                    name="disarm_ports",
+                    lsb=24,
+                    width=2,
+                    access=Access.RW,
+                    reset=0x1,
+                    description="Ports whose loss of block lock disarms every entry.",
+                ),
+            ),
+            description="Risk limits.",
+        ),
+        Register(
+            name="poison_period",
+            offset=0xDC,
+            fields=(Field(name="value", lsb=0, width=32, access=Access.RW, reset=0x99AA610),),
+            description="The poison limiter gains a token every this many cycles (one a second at reset).",
+        ),
+        Register(
+            name="risk_status",
+            offset=0xE0,
+            fields=(
+                Field(
+                    name="poison_limited",
+                    lsb=0,
+                    width=1,
+                    access=Access.W1C,
+                    description="The poison limiter ran dry.",
+                ),
+            ),
+            description="Sticky risk flags.",
+        ),
+        Register(
+            name="outstanding_cmd",
+            offset=0xE4,
+            fields=(
+                Field(name="flow", lsb=0, width=4, access=Access.WO),
+                Field(name="done", lsb=8, width=8, access=Access.WO),
+            ),
+            description="The host reports orders of a flow done (filled, canceled or rejected).",
+        ),
+        Register(
+            name="bucket_level",
+            offset=0x180,
+            fields=(Field(name="value", lsb=0, width=8, access=Access.RO),),
             count=16,
+            stride=0x4,
+            description="Tokens in each flow's bucket.",
+        ),
+        Register(
+            name="outstanding",
+            offset=0x1C0,
+            fields=(Field(name="value", lsb=0, width=8, access=Access.RO),),
+            count=16,
+            stride=0x4,
+            description="Each flow's committed orders not yet reported done.",
+        ),
+        Register(
+            name="count",
+            offset=0x100,
+            fields=(Field(name="value", lsb=0, width=32, access=Access.RO),),
+            count=32,
             stride=0x4,
             description="Counters by reason (docs/t2t.md), running freely from reset.",
         ),

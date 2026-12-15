@@ -5,7 +5,7 @@ description: >
   tbl_rdata): the CAM of armed Order Book IDs, the rule rows, the order templates, the per-flow
   frame headers and the event log. Writes go to the shadow bank; bank.swap makes it the active one
   between frames. Credits and counters are live, not banked.
-address_bits: 8
+address_bits: 9
 registers:
   - name: id
     offset: 0x00
@@ -16,7 +16,7 @@ registers:
     offset: 0x04
     description: Register map version, 0xMMMMmmmm.
     fields:
-      - {name: value, bits: [31, 0], access: const, reset: 0x00010000}
+      - {name: value, bits: [31, 0], access: const, reset: 0x00020000}
   - name: geometry
     offset: 0x08
     description: Sizes this build was made with.
@@ -32,9 +32,8 @@ registers:
       - {name: value, bits: [0, 0], access: const, param: true, reset: 0}
   - name: ctrl
     offset: 0x10
-    description: Global gates. A trigger needs kill clear and arm_all set.
+    description: Global settings. A trigger also needs the card not killed (kill).
     fields:
-      - {name: kill, bits: 0, access: rw, description: Suppress every trigger.}
       - {name: arm_all, bits: 1, access: rw, description: Triggers may fire at all.}
       - name: deadline_margin
         bits: [15, 8]
@@ -140,9 +139,84 @@ registers:
         description: >
           A tbl_wdata write or tbl_rdata read fell outside its table (no such table, row or word,
           or a write to the log). The write was dropped; the read gave 0.
-  - name: count
-    offset: 0x80
+  - name: kill
+    offset: 0xC8
+    description: >
+      KILL suppresses every trigger and stays set until cleared on purpose: set it with set; clear
+      it only with clear and key 0xC1EA in one write.
+    fields:
+      - {name: set, bits: 0, access: wo}
+      - {name: clear, bits: 1, access: wo}
+      - {name: key, bits: [31, 16], access: wo}
+      - {name: killed, bits: 8, access: ro}
+  - name: hb
+    offset: 0xCC
+    description: >
+      The host heartbeat. With hb_timeout set, the watchdog expires when no kick comes for that
+      many cycles: every entry is disarmed and triggers stop until the next kick.
+    fields:
+      - {name: kick, bits: 0, access: wo}
+      - {name: expired, bits: 8, access: ro}
+  - name: hb_timeout
+    offset: 0xD0
+    description: Watchdog timeout in cycles; 0 turns it off.
+    fields:
+      - {name: value, bits: [31, 0], access: rw}
+  - name: bucket_period
+    offset: 0xD4
+    description: >
+      Each flow's token bucket gains a token every this many cycles; 0 turns it off. At reset, a
+      token every 1/42 s, which with a burst of 8 keeps a flow at or under 50 orders in any second.
+    fields:
+      - {name: value, bits: [31, 0], access: rw, reset: 3836429}
+  - name: limits
+    offset: 0xD8
+    description: Risk limits.
+    fields:
+      - {name: bucket_burst, bits: [7, 0], access: rw, reset: 8, description: Tokens a flow's bucket holds.}
+      - {name: poison_burst, bits: [15, 8], access: rw, reset: 4, description: Poisons the limiter allows at once.}
+      - name: max_outstanding
+        bits: [23, 16]
+        access: rw
+        description: Committed orders per flow not yet reported done by the host; 0 is no cap.
+      - name: disarm_ports
+        bits: [25, 24]
+        access: rw
+        reset: 1
+        description: Ports whose loss of block lock disarms every entry.
+  - name: poison_period
+    offset: 0xDC
+    description: The poison limiter gains a token every this many cycles (one a second at reset).
+    fields:
+      - {name: value, bits: [31, 0], access: rw, reset: 161130000}
+  - name: risk_status
+    offset: 0xE0
+    description: Sticky risk flags.
+    fields:
+      - {name: poison_limited, bits: 0, access: w1c, description: The poison limiter ran dry.}
+  - name: outstanding_cmd
+    offset: 0xE4
+    description: The host reports orders of a flow done (filled, canceled or rejected).
+    fields:
+      - {name: flow, bits: [3, 0], access: wo}
+      - {name: done, bits: [15, 8], access: wo}
+  - name: bucket_level
+    offset: 0x180
     count: 16
+    stride: 0x04
+    description: Tokens in each flow's bucket.
+    fields:
+      - {name: value, bits: [7, 0], access: ro}
+  - name: outstanding
+    offset: 0x1C0
+    count: 16
+    stride: 0x04
+    description: Each flow's committed orders not yet reported done.
+    fields:
+      - {name: value, bits: [7, 0], access: ro}
+  - name: count
+    offset: 0x100
+    count: 32
     stride: 0x04
     description: Counters by reason (docs/t2t.md), running freely from reset.
     fields:

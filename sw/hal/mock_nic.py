@@ -43,6 +43,7 @@ from sw.hal.nic import (
     words_to_int,
 )
 from sw.hal.regmaps.nic import BLOCK
+from sw.hal.regmaps.t2t import BLOCK as T2T_BLOCK
 from sw.hal.t2t import T2T_BASE
 
 WINDOWS = 1 + 4 * PORTS
@@ -81,19 +82,35 @@ class MockNic(WordBus):
         if t2t and not flows:
             raise ValueError("the tick-to-trade block sends on flows: give flows")
         self.t2t = (
-            MockT2t(flows, lambda f: self.flow_table.owned(f) is not None, self._send_stamped)
+            MockT2t(
+                flows,
+                owned=lambda f: self.flow_table.owned(f) is not None,
+                send=self._send_stamped,
+                now=lambda: self.cycles,
+                link=lambda: list(self.block_lock),
+            )
             if t2t
             else None
         )
 
     # Line side
 
+    def set_lock(self, port: int, locked: bool) -> None:
+        """A port's block lock comes or goes (the link, as the card sees it)."""
+        self.block_lock[port] = locked
+        if self.t2t is not None:
+            self.t2t.link_changed(self.cycles)
+
     def arrive(self, port: int, frame: bytes, bad: bool = False) -> None:
         """A frame (without its FCS) received on the port's cage."""
         stamp = self.cycles
         self.cycles += -(-(len(frame) + _PREAMBLE_FCS_GAP) // 8)
+        if self.t2t is not None:
+            self.t2t.link_changed(stamp)  # in case the lock changed without set_lock
         if not self.block_lock[port]:
             return
+        if self.t2t is not None and port == 0:  # the order port: the block watches its flows
+            self.t2t.on_order_rx(frame, self.flow_table.inbound(frame), stamp)
         sinks, _ = route(read_match_table(self._block, port), frame, HOST_SINK)
         if sinks >> HOT_SINK & 1:
             self.hot[port].append(frame)
@@ -238,7 +255,7 @@ class MockNic(WordBus):
     def _t2t_offset(self, address: int) -> int | None:
         if self.t2t is None or not T2T_BASE <= address < T2T_BASE + WINDOW_BYTES:
             return None
-        return (address - T2T_BASE) % (1 << 8)  # the block repeats through its window
+        return (address - T2T_BASE) % (1 << T2T_BLOCK.address_bits)  # repeats through its window
 
     def read32(self, address: int) -> int:
         t2t = self._t2t_offset(address)

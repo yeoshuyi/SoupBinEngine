@@ -9,6 +9,9 @@ Matching is continuous: an incoming order trades against the other side best pri
 first at a price, at the resting order's price. What is left rests on the book (day orders) or is
 canceled (immediate-or-cancel). A replace takes the order off the book and enters the new one, so
 it always loses its time priority.
+
+`Accepted` comes first in an entry's events, before any matching; whether the order ended up on
+the book is told by an `Added` with the same order ID later in the same list.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ class RejectCode(IntEnum):
     BAD_TIME_IN_FORCE = 7
     UNKNOWN_ORDER = 8
     THROTTLED = 9  # used by the order server
+    BAD_TOKEN = 10
 
 
 class CancelReason(IntEnum):
@@ -308,7 +312,9 @@ class Engine:
             return RejectCode.BAD_QUANTITY
         if not -(1 << 31) < price < 1 << 31:  # int32, and not the "no price" pattern
             return RejectCode.BAD_PRICE
-        if not token or token in self.tokens.get(owner, ()):
+        if not token:
+            return RejectCode.BAD_TOKEN
+        if token in self.tokens.get(owner, ()):
             return RejectCode.DUPLICATE_TOKEN
         return None
 

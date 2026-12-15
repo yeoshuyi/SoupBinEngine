@@ -46,6 +46,8 @@ The events come in two kinds:
 `publisher.Publisher` turns the book events into ITCH messages in one MoldUDP64 session:
 - **`start`** sends the opening system event, then each instrument's directory (`R`) and state (`O`).
 - **Book events:** an add is an `A`, an execution an `E` (with the match ID), a cancel a `D`.
+  Every trade is at the resting order's own price against a visible order, so the engine never
+  needs an execution at another price (`C`) or a trade with no visible order (`P`).
 - **Seconds:** a `T` goes out whenever the second changes. Every other message carries its
   nanoseconds within the second.
 - **`flush`** packs the waiting messages into as few packets as fit the largest UDP payload.

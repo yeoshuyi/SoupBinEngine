@@ -92,6 +92,9 @@ def test_packets_sequences_seconds_heartbeats_and_retransmission() -> None:
     assert pub.retransmit(pub.next_sequence, 5).messages == ()  # nothing sent there yet
     with pytest.raises(ValueError):
         pub.retransmit(0, 5)
+    with pytest.raises(ValueError):
+        pub.retransmit(pub.next_sequence + 1, 5)  # would look like a heartbeat announcing a gap
+    Publisher("X").start(START, [InstrumentSpec(1, "A" * 32)])  # the longest symbol fits
     end = pub.end(START + 10 * NS_PER_SECOND)
     assert itch.decode(end[0].messages[-1]).values["event_code"] == "C"
     assert end[-1].end_of_session and end[-1].sequence == pub.next_sequence

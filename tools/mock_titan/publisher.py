@@ -22,7 +22,7 @@ def directory(spec: InstrumentSpec) -> dict[str, Value]:
     return {
         "order_book_id": spec.order_book_id,
         "symbol": spec.symbol,
-        "long_name": f"Simulated future {spec.symbol}",
+        "long_name": f"Simulated future {spec.symbol}"[:32],
         "isin": "",
         "financial_product": 3,
         "trading_currency": "USD",
@@ -145,7 +145,7 @@ class Publisher:
 
     def retransmit(self, sequence: int, count: int) -> Packet:
         """Messages from `sequence` on, as many of `count` as were sent and fit one packet."""
-        if sequence < 1 or count < 0:
+        if sequence < 1 or count < 0 or sequence > self.next_sequence:
             raise ValueError(f"no messages at sequence {sequence}, count {count}")
         batch: list[bytes] = []
         size = HEADER.length

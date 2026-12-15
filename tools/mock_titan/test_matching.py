@@ -81,7 +81,8 @@ def test_the_rest_of_a_day_order_rests_and_ioc_is_canceled() -> None:
         (("T", 7, "B", 0, 100), RejectCode.BAD_QUANTITY),
         (("T", 7, "X", 5, 100), RejectCode.BAD_SIDE),
         (("T", 7, "B", 5, -(1 << 31)), RejectCode.BAD_PRICE),
-        (("", 7, "B", 5, 100), RejectCode.DUPLICATE_TOKEN),
+        (("T", 7, "B", 5, 1 << 31), RejectCode.BAD_PRICE),
+        (("", 7, "B", 5, 100), RejectCode.BAD_TOKEN),
     ],
 )
 def test_rejects(args: tuple[str, int, str, int, int], code: RejectCode) -> None:
@@ -150,3 +151,20 @@ def test_random_trading_keeps_the_books_and_positions_consistent() -> None:
         assert sum(e.position(o, obid).cash for o in owners) == 0
     resting = sum(q for b in e.books.values() for s in "BS" for _, q, _ in b.depth(s))
     assert resting == sum(o.quantity for o in e.orders.values())
+
+
+def test_a_partly_filled_order_keeps_its_place_and_a_replace_can_trade() -> None:
+    e = engine()
+    e.enter(1, "a", "S1", 7, "S", 20, 100)
+    e.enter(2, "b", "S2", 7, "S", 10, 100)
+    e.enter(3, "t", "B1", 7, "B", 5, 100)  # takes 5 of S1, which stays first
+    fills = [x for x in e.enter(4, "t", "B2", 7, "B", 20, 100) if isinstance(x, Fill)]
+    assert [(f.token, f.quantity) for f in fills if not f.aggressor] == [("S1", 15), ("S2", 5)]
+    e.enter(5, "c", "B3", 7, "B", 5, 90)
+    events = e.replace(6, "c", "B3", "B4", 10, 100)  # now crosses S2's last 5
+    assert [type(x) for x in events] == [
+        Deleted, Canceled, Accepted, Executed, Fill, Fill, Added
+    ]  # fmt: skip
+    assert e.books[7].depth("B") == [(100, 5, 1)] and e.books[7].depth("S") == []
+    assert code(e.replace(7, "c", "B4", "B5", 3, 100)) == RejectCode.BAD_QUANTITY  # round lot 5
+    assert code(e.replace(7, "c", "B4", "B6", 5, 100, partition=1)) == RejectCode.WRONG_PARTITION

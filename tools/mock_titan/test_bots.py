@@ -7,7 +7,7 @@ import pytest
 from sw.book.market import MarketBook
 from tools.mock_titan.bots import MANUAL, Bot, MarketMaker, Noise, Players, Taker
 from tools.mock_titan.engine import IOC, Accepted, Fill, InstrumentSpec
-from tools.mock_titan.exchange import Exchange
+from tools.mock_titan.exchange import Account, Exchange
 from tools.mock_titan.publisher import NS_PER_SECOND
 
 SPECS = [InstrumentSpec(7, "SIMA", round_lot=5), InstrumentSpec(9, "SIMB", partition=1)]
@@ -124,3 +124,44 @@ def test_the_market_maker_moves_its_quotes_with_the_mid() -> None:
     players.step(T0 + 2 * NS_PER_SECOND)
     prices = sorted(o.price for o in ex.engine.live_orders("MM") if o.order_book_id == 7)
     assert len(prices) == 2 and 590 < prices[0] < prices[1] < 610
+
+
+def test_a_jump_of_the_mid_never_makes_the_market_maker_trade_with_itself() -> None:
+    ex, players = world(take=1e-9, noise=1e-9)
+    seen: list[Fill] = []
+    ex.listeners.append(lambda events: seen.extend(e for e in events if isinstance(e, Fill)))
+    players.set_mid(7, 500)
+    players.step(T0 + NS_PER_SECOND)
+    for mid in (600, 400, 650):
+        players.set_mid(7, mid)
+        players.step(T0 + NS_PER_SECOND * (mid // 50))
+    assert seen == []
+
+
+def test_all_bots_follow_one_drifting_mid() -> None:
+    ex, players = world()
+    run(players, 120, 20 * MS)
+    for bot in players.bots.values():
+        assert bot.mids is players.mids
+    for spec in SPECS:
+        mid = players.mids[spec.order_book_id]
+        recent = [
+            o.price
+            for o in ex.engine.live_orders("NOISE")
+            if o.order_book_id == spec.order_book_id and o.ranking_ns >= T0 + 118 * NS_PER_SECOND
+        ]  # placed in the last two seconds, around the mid of the time
+        assert recent and all(abs(p - mid) <= 10 + 3 for p in recent)  # reach, plus drift since
+
+
+def test_bad_sizes_and_owner_names_are_refused() -> None:
+    for make in (
+        lambda: MarketMaker("MM", SPECS, spread=0),
+        lambda: MarketMaker("MM", SPECS, lots=0),
+        lambda: Taker("T", SPECS, max_lots=0),
+        lambda: Noise("N", SPECS, reach=0),
+    ):
+        with pytest.raises(ValueError):
+            make()
+    ex = Exchange(SPECS, [Account("CARD01", "pw", 0)])
+    with pytest.raises(ValueError):
+        Players(ex, [Taker("CARD01", SPECS)], T0)

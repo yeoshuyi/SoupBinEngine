@@ -49,7 +49,11 @@ class Bot:
         self.rng = random.Random(self.seed)
         self.next_ns: int | None = None
         self._tokens = 0
-        self.mids: dict[int, int] = {}
+        self.mids: dict[int, int] = {}  # shared by all the bots once they join Players
+        self._check()
+
+    def _check(self) -> None:
+        pass
 
     def token(self) -> str:
         self._tokens += 1
@@ -81,6 +85,10 @@ class MarketMaker(Bot):
     lots: int = 5
     drift: float = 0.2  # chance per action that the mid moves a tick
 
+    def _check(self) -> None:
+        if self.spread < 1 or self.lots < 1:
+            raise ValueError("a market maker needs a spread and a size of at least 1")
+
     def act(self, now_ns: int, ex: Exchange) -> list[Event]:
         spec = self.rng.choice(self.instruments)
         mid = self.mid(spec)
@@ -92,19 +100,23 @@ class MarketMaker(Bot):
             for o in ex.engine.live_orders(self.name)
             if o.order_book_id == spec.order_book_id
         }
-        for side, price in (("B", mid - self.spread), ("S", mid + self.spread)):
-            quote = quotes.get(side)
-            if quote is not None and quote.price == price:
-                continue
-            if quote is not None:
-                events += ex.engine.cancel(now_ns, self.name, quote.token)
-            events += self.enter(now_ns, ex, spec, side, self.lots, price)
+        wanted = {"B": mid - self.spread, "S": mid + self.spread}
+        stale = [q for side, q in quotes.items() if q.price != wanted[side]]
+        for quote in stale:  # both stale quotes go before either new one: never trade with itself
+            events += ex.engine.cancel(now_ns, self.name, quote.token)
+        for side, price in wanted.items():
+            if side not in quotes or quotes[side] in stale:
+                events += self.enter(now_ns, ex, spec, side, self.lots, price)
         return events
 
 
 @dataclass
 class Taker(Bot):
     max_lots: int = 3
+
+    def _check(self) -> None:
+        if self.max_lots < 1:
+            raise ValueError("a taker's size must be at least 1")
 
     def act(self, now_ns: int, ex: Exchange) -> list[Event]:
         spec = self.rng.choice(self.instruments)
@@ -121,6 +133,10 @@ class Noise(Bot):
     max_lots: int = 4
     cancel_share: float = 0.4
 
+    def _check(self) -> None:
+        if self.reach < 1 or self.max_lots < 1:
+            raise ValueError("a noise trader's reach and size must be at least 1")
+
     def act(self, now_ns: int, ex: Exchange) -> list[Event]:
         mine = ex.engine.live_orders(self.name)
         if mine and self.rng.random() < self.cancel_share:
@@ -134,12 +150,16 @@ class Noise(Bot):
 
 class Players:
     def __init__(self, exchange: Exchange, bots: list[Bot], start_ns: int) -> None:
-        if len({b.name for b in bots}) != len(bots) or MANUAL in {b.name for b in bots}:
-            raise ValueError("bot names must be unique and not MANUAL")
+        names = {b.name for b in bots}
+        taken = {MANUAL, *exchange.accounts}  # an owner name is a book of positions and replies
+        if len(names) != len(bots) or names & taken:
+            raise ValueError(f"bot names must be unique and not one of {sorted(taken)}")
         self.exchange = exchange
         self.bots = {b.name: b for b in bots}
+        self.mids: dict[int, int] = {}  # one mid per instrument, for every bot
         self._manual_tokens = 0
         for bot in bots:
+            bot.mids = self.mids
             bot.schedule(start_ns)
 
     def step(self, now_ns: int) -> None:
@@ -166,8 +186,7 @@ class Players:
 
     def set_mid(self, order_book_id: int, price: int) -> None:
         """Where the bots centre their orders on an instrument."""
-        for bot in self.bots.values():
-            bot.mids[order_book_id] = price
+        self.mids[order_book_id] = price
 
     def enter(
         self, now_ns: int, order_book_id: int, side: str, quantity: int, price: int,

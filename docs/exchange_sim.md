@@ -125,5 +125,11 @@ time given to `Players`. `step(now)` runs every action due by `now`, in time ord
 was due. So a seeded run gives the same orders, and the same market data byte for byte, however
 often `step` is called.
 
-`set_mid` moves where the bots centre their orders on an instrument. `enter` and `cancel` are
-orders typed by a person, under the owner `MANUAL`.
+The bots share one mid per instrument: the market maker drifts it, and `set_mid` moves it. When
+the market maker moves, it cancels both stale quotes before entering either new one, so it never
+trades with itself however far the mid jumps. `enter` and `cancel` are orders typed by a person,
+under the owner `MANUAL`. A bot can't take that name, or the name of an account that logs in,
+since an owner name is one set of positions and replies.
+
+Outside input (`set_mid`, manual orders, switching a bot) takes effect when it is called. To keep
+a run reproducible, call `step(now)` first, so the bot actions due before then have already run.

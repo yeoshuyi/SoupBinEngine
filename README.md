@@ -182,7 +182,7 @@ sw/proto/        protocol field model, generated field tables, MoldUDP64/ITCH/So
 sw/pktio/        raw frames per port, the TAP bridge, pcap files, Ethernet/IPv4/UDP framing
 sw/flow/         userspace TCP client that hands its connection to the card and takes it back
 sw/book/         host order book built from the ITCH feed
-tools/           register and protocol generators, synthetic SGX feed, SystemVerilog lint, test map
+tools/           register and protocol generators, synthetic SGX feed, lab exchange, SystemVerilog lint, test map
 docs/            design notes, latency budget, registers, hardware evidence
 bsp/             AS02MC04 board support package (git submodule)
 ```
@@ -199,6 +199,7 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 | [host.md](docs/host.md) | Host software: the bus backends, the NIC driver, the mock card, the TAP bridge |
 | [flow.md](docs/flow.md) | The TCP flow hand-off: the flow table, ownership, the stamper, the order port |
 | [ports.md](docs/ports.md) | Port roles: the feed and the order sessions share SFP0; the lab profile |
+| [exchange_sim.md](docs/exchange_sim.md) | The lab exchange: matching engine, market data, order sessions, other players |
 | [packet.md](docs/packet.md) | Packet helpers for the hot path: parser, framer, taps, checksums, ASCII counter, stamper, template emitter |
 | [registers.md](docs/registers.md) | Register map format, the generator and access from Python |
 | [protocols.md](docs/protocols.md) | Protocol layouts, generated offsets and field tables, codecs, the synthetic feed |

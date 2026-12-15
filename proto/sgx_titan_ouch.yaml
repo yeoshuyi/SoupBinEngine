@@ -1,8 +1,9 @@
 protocol: sgx_titan_ouch
 description: >-
   SGX Titan order entry (OUCH, Genium INET data types), carried in SoupBinTCP data packets. The
-  FPGA sends Enter Order; the host also cancels. Replace and the server's responses are added once
-  the layouts are checked against the specification.
+  FPGA sends Enter Order; the host also cancels and replaces. The server answers with Accepted,
+  Rejected, Canceled and Executed. Its Order Replaced message shares Replace's type byte and is
+  left out: this table is keyed by type. All layouts are the Genium INET baseline until checked.
 status: unverified
 source: >-
   SGX Titan OUCH Protocol Specification (layouts are the Genium INET baseline until checked)
@@ -34,3 +35,78 @@ messages:
     description: Cancels the rest of an order.
     fields:
       - {name: order_token, offset: 1, size: 14, kind: alpha}
+
+  - name: replace_order
+    type: U
+    description: Replaces an order's quantity and price under a new token.
+    fields:
+      - {name: existing_order_token, offset: 1, size: 14, kind: alpha}
+      - {name: replacement_order_token, offset: 15, size: 14, kind: alpha}
+      - {name: quantity, offset: 29, size: 8, kind: uint}
+      - {name: price, offset: 37, size: 4, kind: int}
+      - {name: open_close, offset: 41, size: 1, kind: uint}
+      - {name: client_account, offset: 42, size: 16, kind: alpha}
+      - {name: customer_info, offset: 58, size: 15, kind: alpha}
+      - {name: exchange_info, offset: 73, size: 32, kind: alpha}
+      - {name: display_quantity, offset: 105, size: 8, kind: uint}
+      - {name: client_category, offset: 113, size: 1, kind: uint}
+      - {name: reserved_1, offset: 114, size: 8, kind: alpha}
+
+  - name: order_accepted
+    type: A
+    description: Server to client; the order is in the book (or was filled on entry).
+    fields:
+      - {name: timestamp, offset: 1, size: 8, kind: uint, description: Nanoseconds since midnight.}
+      - {name: order_token, offset: 9, size: 14, kind: alpha}
+      - {name: order_book_id, offset: 23, size: 4, kind: uint}
+      - {name: side, offset: 27, size: 1, kind: alpha}
+      - {name: order_id, offset: 28, size: 8, kind: uint}
+      - {name: quantity, offset: 36, size: 8, kind: uint}
+      - {name: price, offset: 44, size: 4, kind: int}
+      - {name: time_in_force, offset: 48, size: 1, kind: uint}
+      - {name: open_close, offset: 49, size: 1, kind: uint}
+      - {name: client_account, offset: 50, size: 16, kind: alpha}
+      - {name: order_state, offset: 66, size: 1, kind: uint, description: "1 on book, 2 not on book."}
+      - {name: customer_info, offset: 67, size: 15, kind: alpha}
+      - {name: exchange_info, offset: 82, size: 32, kind: alpha}
+      - {name: pre_trade_quantity, offset: 114, size: 8, kind: uint}
+      - {name: display_quantity, offset: 122, size: 8, kind: uint}
+      - {name: client_category, offset: 130, size: 1, kind: uint}
+      - {name: reserved_1, offset: 131, size: 8, kind: alpha}
+
+  - name: order_rejected
+    type: J
+    description: Server to client; the order was not accepted.
+    fields:
+      - {name: timestamp, offset: 1, size: 8, kind: uint}
+      - {name: order_token, offset: 9, size: 14, kind: alpha}
+      - {name: reject_code, offset: 23, size: 4, kind: int}
+
+  - name: order_canceled
+    type: C
+    description: Server to client; the rest of the order left the book.
+    fields:
+      - {name: timestamp, offset: 1, size: 8, kind: uint}
+      - {name: order_token, offset: 9, size: 14, kind: alpha}
+      - {name: order_book_id, offset: 23, size: 4, kind: uint}
+      - {name: side, offset: 27, size: 1, kind: alpha}
+      - {name: order_id, offset: 28, size: 8, kind: uint}
+      - {name: reason, offset: 36, size: 1, kind: uint}
+
+  - name: order_executed
+    type: E
+    description: Server to client; part or all of the order traded.
+    fields:
+      - {name: timestamp, offset: 1, size: 8, kind: uint}
+      - {name: order_token, offset: 9, size: 14, kind: alpha}
+      - {name: order_book_id, offset: 23, size: 4, kind: uint}
+      - {name: traded_quantity, offset: 27, size: 8, kind: uint}
+      - {name: trade_price, offset: 35, size: 4, kind: int}
+      - name: execution_number
+        offset: 39
+        size: 8
+        kind: uint
+        description: With match_group_number, the 12-byte Match ID.
+      - {name: match_group_number, offset: 47, size: 4, kind: uint}
+      - {name: deal_source, offset: 51, size: 2, kind: uint}
+      - {name: match_attributes, offset: 53, size: 1, kind: uint}

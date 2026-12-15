@@ -36,7 +36,7 @@ from sw.hal.nic import RxFrame
 from sw.hal.t2t import Reason, T2t
 from sw.strategy.api import BboLifter, Book, Runner
 from tools.mock_titan.bots import MarketMaker, Noise, Players, Seller, Taker
-from tools.mock_titan.engine import DAY, Fill, InstrumentSpec
+from tools.mock_titan.engine import DAY, Event, Fill, InstrumentSpec
 from tools.mock_titan.exchange import Account, Exchange
 from tools.mock_titan.lab import T0, Lab
 
@@ -196,12 +196,24 @@ class SessionView:
 class BookView:
     order_book_id: int
     symbol: str
+    partition: int  # whose session trades it
     state: str
     host_bids: tuple[LevelRow, ...]
     host_asks: tuple[LevelRow, ...]
     exchange_bids: tuple[LevelRow, ...]
     exchange_asks: tuple[LevelRow, ...]
     match: bool  # every level, not only those shown
+
+
+@dataclass(frozen=True)
+class TradeView:
+    t_ns: int
+    order_book_id: int
+    price: int
+    quantity: int
+    match: int
+    buyer: str  # the owners on each side: an account, a bot or the other player
+    seller: str
 
 
 @dataclass(frozen=True)
@@ -229,6 +241,7 @@ class Snapshot:
     heartbeats: int
     sessions: tuple[SessionView, ...]
     books: tuple[BookView, ...]
+    trades: tuple[TradeView, ...]  # the latest, oldest first
     rules: tuple[RuleStats, ...]
     counters: tuple[tuple[str, int], ...]  # the trigger's outcome counters
     bots: tuple[BotView, ...]
@@ -295,12 +308,9 @@ class Runtime:
             self.players.set_mid(spec.order_book_id, c.mid)
         self.lab.before_step.append(self.players.step)
         self.exchange_fills: list[Fill] = []  # ours, as the exchange matched them
-        ours = {a.username for a in c.accounts}
-        self.lab.exchange.listeners.append(
-            lambda events: self.exchange_fills.extend(
-                e for e in events if isinstance(e, Fill) and e.owner in ours
-            )
-        )
+        self.trades: deque[TradeView] = deque(maxlen=100)
+        self._ours = {a.username for a in c.accounts}
+        self.lab.exchange.listeners.append(self._on_events)
         p = self.lab.profile
         self._feed = ipaddress.IPv4Address(p.feed_group).packed + p.feed_udp_port.to_bytes(2, "big")
         self._setting_up = True  # waits while setting up let the lab run
@@ -482,6 +492,22 @@ class Runtime:
             for frame in rx:
                 if not frame.bad:
                     self._route(frame)
+
+    def _on_events(self, events: list[Event]) -> None:
+        """Every event the exchange applies: our fills, and each trade once (from its two fills)."""
+        fills = [e for e in events if isinstance(e, Fill)]
+        self.exchange_fills.extend(f for f in fills if f.owner in self._ours)
+        sides: dict[int, dict[str, Fill]] = {}
+        for f in fills:
+            sides.setdefault(f.match_id, {})[f.side] = f
+        for match, pair in sides.items():
+            if "B" in pair and "S" in pair:
+                b, s = pair["B"], pair["S"]
+                self.trades.append(
+                    TradeView(
+                        b.time_ns, b.order_book_id, b.price, b.quantity, match, b.owner, s.owner
+                    )
+                )
 
     def _route(self, rx: RxFrame) -> None:
         frame = rx.data
@@ -665,6 +691,7 @@ class Runtime:
             heartbeats=self.heartbeats,
             sessions=tuple(self._session_view(i, s) for i, s in enumerate(self.sessions)),
             books=tuple(self._book_view(spec) for spec in c.instruments),
+            trades=tuple(self.trades),
             rules=tuple(self.controller.rule_stats()),
             counters=tuple((k.name, v) for k, v in sorted(self.counters.items())),
             bots=tuple(
@@ -707,7 +734,7 @@ class Runtime:
         }
         inst = self.market.instruments.get(obid)
         return BookView(
-            obid, spec.symbol, inst.state if inst else "",
+            obid, spec.symbol, spec.partition, inst.state if inst else "",
             tuple(sides["B"][0][:n]), tuple(sides["S"][0][:n]),
             tuple(sides["B"][1][:n]), tuple(sides["S"][1][:n]),
             all(h == e for h, e in sides.values()),

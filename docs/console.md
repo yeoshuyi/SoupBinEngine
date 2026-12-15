@@ -1,8 +1,73 @@
 # Console runtime
 
 The console shows the whole loop live and drives it: the exchange and its players, the order
-sessions, the books and the card's rules. `sw/apps/console/runtime.py` is the part that runs it.
-The web server and the panels are built on it.
+sessions, the books and the card's rules. `sw/apps/console/runtime.py` runs the loop, and
+`server.py` serves it to a browser.
+
+## Run
+
+```bash
+python -m sw.apps.console                         # mock mode, on this machine's Tailscale IPv4
+python -m sw.apps.console --host 127.0.0.1        # local only; reach it through an SSH tunnel
+python -m sw.apps.console --executor host --seed 7 --speed 2
+```
+
+It prints the address to open, with a random access token:
+
+```text
+console: http://100.73.23.111:8410/?token=Qm8w...
+```
+
+The page trades, so the server is careful about who reaches it:
+- **Token:** API calls and every POST carry it in an `X-Token` header. Only the page and the
+  event stream take it in the query string, since a link and `EventSource` cannot set headers.
+  The page moves the token out of the address bar as it loads.
+- **Host header:** a request whose Host is not the address the server listens on is refused, so
+  a page on another site cannot reach it through DNS rebinding. `--allow-host` adds a name, such
+  as the machine's MagicDNS name.
+- **Address:** by default it listens on the Tailscale IPv4 only. It will not listen on 0.0.0.0
+  without `--allow-any`: the traffic is plain HTTP.
+
+## The page
+
+The page has no outside resources: its style and script are inline. It follows the stream and
+shows:
+- a status bar that stays on top: the KILL button, KILL state and its typed clearing, disarm
+  all, the mode, which executor runs the rules, the model time, the watchdog and the heartbeat;
+- the sessions;
+- each order book from the host's copy and from the exchange, side by side, with the match flag
+  and a depth chart;
+- the latest trades, with who was on each side;
+- the rules, the trigger's outcome counters and the exchange's checks;
+- the simulator: each bot's switch and rate, a restart with a new seed or executor, an order
+  from the other player, an order of our own, and the strategy and heartbeat switches;
+- the console's log and the errors.
+
+## API
+
+GETs answer JSON. POSTs take a JSON object and answer `{"ok": true, "result": ...}`.
+
+| Request | Body | Does |
+|---|---|---|
+| `GET /api/snapshot` | | The latest snapshot |
+| `GET /api/stream` | | Server-sent events: a `snapshot` event, at most ten a second, with the snapshot's version as its id. A reconnect with `Last-Event-ID` gets only newer ones |
+| `POST /api/kill` | | KILL |
+| `POST /api/unkill` | `{"confirm": "CLEAR KILL"}` | Clears KILL |
+| `POST /api/disarm` | | Disarm all |
+| `POST /api/strategy`, `/api/heartbeat` | `{"on": bool}` | The switches |
+| `POST /api/bot` | `{"name", "enabled"?, "rate_hz"?}` | A bot |
+| `POST /api/player_order` | `{"order_book_id", "side", "quantity", "price", "time_in_force"?}` | An order from the other player |
+| `POST /api/order` | the same, with `"partition"` | An order of our own; the result is its token |
+| `POST /api/cancel` | `{"partition", "token"}` | Cancels one of ours |
+| `POST /api/rules` | `{"rules": <rule set JSON>}` | A fixed rule set ([format](t2tctl.md)) |
+| `POST /api/reset` | `{"seed", "executor": "model" \| "host"}` | A new runtime |
+
+Errors:
+- a missing or wrong token, or a foreign Host, gives 403;
+- a bad value gives 400;
+- an unknown path gives 404;
+- a command the runtime refuses gives 409 with its `error`. For a rule set, that includes its
+  `problems`.
 
 ## One owner thread
 
@@ -75,6 +140,9 @@ The strategy trades in `confirmed` mode. In a busy book, a speculative fire that
 is poisoned, and the poison limiter then holds the fires that would match.
 
 ## Tests
+
+`sw/apps/console/test_server.py` runs the server on localhost: the token rules, the Host check,
+the commands, rule sets, the stream and its resume, and where it listens.
 
 `sw/apps/console/test_runtime.py` runs the loop headless:
 - 60 s of model time with the bots on: tokens unique, the throttle never exceeded, every fill

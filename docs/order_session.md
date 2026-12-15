@@ -6,8 +6,11 @@ connection to the card so the card can trade on it. One `OrderSession` per parti
 
 ## Life of a session
 
-1. **Log in.** `login()` connects if needed and sends a login request for `next_sequence`, so a
-   session that logs in again gets back what it missed. A rejected login raises `SessionError`.
+1. **Log in.** `login()` connects if needed and asks for the server's session from
+   `next_sequence`, so a session that logs in again gets back what it missed. After a logout or a
+   lost connection, pass `login()` a new `TcpClient` (the same port is fine): the order table and
+   the counters carry over, so the replay updates the orders. A rejected login raises
+   `SessionError`.
 2. **Hand off.** Once logged in, `hand_off(flows, flow)` flushes what the host has in flight and
    gives the connection to a card flow. From then on the card owns SEQ:
    - **Orders** go through the card's stamp: the host sends each with its Order Token zeroed, and
@@ -15,8 +18,11 @@ connection to the card so the card can trade on it. One `OrderSession` per parti
    - **Heartbeats and cancels** go through the stamp too, without a token.
    - **Replies** still arrive on the host. The host reads them and keeps the card's ACK current.
 3. **Take back.** `take_back()` returns the connection to the host, which carries on from the
-   card's counter.
-4. **Log out**, or keep the session for the next run.
+   card's counter. If that counter differs from the session's prediction, the orders since the
+   hand-off may be filed under the wrong tokens, and `take_back()` raises.
+4. **Log out**, or keep the session for the next run. `logout()` needs the connection back on the
+   host, and closes it. The server says nothing after a logout: the cancels of orders left resting
+   come in the replay of the next login.
 
 The session sends a client heartbeat after a second without sending, on the host and on the card
 alike. `server_silent` turns true after 15 s without hearing from the server.
@@ -24,7 +30,9 @@ alike. `server_silent` turns true after 15 s without hearing from the server.
 ## Tokens
 
 Tokens are 14 decimal digits right after the OUCH message type. The session predicts the token the
-card will stamp, so it files each order under that token before the reply comes back. Each
+card will stamp, so it files each order under that token before the reply comes back. An order
+takes its token only once it is sent: a send that fails leaves the prediction in step with the
+card's counter. Each
 partition draws from its own range (`token_base`): with 10^12 per partition, tokens never repeat
 across partitions within a day.
 

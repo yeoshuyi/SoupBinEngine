@@ -94,6 +94,7 @@ class OrderSession:
     token_base: int = 1
     state: SessionState = SessionState.CLOSED
     next_sequence: int = 1  # of the next sequenced message from the server
+    session: str = ""  # the server's session name, asked for again on a new login
     next_token: int = 0
     orders: dict[str, Order] = field(default_factory=dict)
     fills: list[Fill] = field(default_factory=list)
@@ -114,14 +115,22 @@ class OrderSession:
 
     # Session
 
-    def login(self, timeout: float = 2.0) -> None:
-        """Connect if needed, log in, and replay what was missed since `next_sequence`."""
+    def login(self, timeout: float = 2.0, client: TcpClient | None = None) -> None:
+        """Connect if needed, log in, and replay what was missed since `next_sequence`.
+
+        After a logout, or a lost connection, pass a new `client` (same port is fine): the order
+        table, `next_sequence` and `next_token` carry over, so the replay updates the orders.
+        """
+        if client is not None:
+            self.client, self._reader = client, soupbintcp.PacketReader()
         if self.client.state is State.CLOSED:
             self.client.connect()
+        elif self.client.state is not State.ESTABLISHED:
+            raise SessionError("this connection is finished: log in with a new client")
         values: dict[str, Value] = {
             "username": self.username,
             "password": self.password,
-            "requested_session": "",
+            "requested_session": self.session,
             "requested_sequence_number": self.next_sequence,
         }
         self.state, self._reject = SessionState.LOGGING_IN, ""
@@ -130,19 +139,21 @@ class OrderSession:
         if self.state is not SessionState.OPEN:
             raise SessionError(f"login rejected ({self._reject})")
 
-    def logout(self) -> None:
+    def logout(self, timeout: float = 2.0) -> None:
+        """Log out and close the connection, reading the server's last replies (such as the
+        cancels of orders left resting)."""
         self._need_open()
+        if self.on_card:
+            raise SessionError("take the connection back from the card before logging out")
         self._send(soupbintcp.encode("logout_request"))
         self.state = SessionState.CLOSED
+        self.client.close(timeout)
+        self._read(self.client.take())
 
     def poll(self) -> None:
         """Read replies, and send a heartbeat after a second without sending."""
         self.client.poll()
-        data = self.client.take()
-        if data:
-            self._last_heard = self.now()
-            for packet in self._reader.feed(data):
-                self._packet(packet)
+        self._read(self.client.take())
         if self.state is SessionState.OPEN and self.now() - self._last_sent >= HEARTBEAT_S:
             self.heartbeats_sent += 1
             self._send(soupbintcp.encode("client_heartbeat"))
@@ -161,7 +172,13 @@ class OrderSession:
         self.client.give_to_fpga(flows, flow, TOKEN, self.next_token)
 
     def take_back(self) -> None:
-        self.next_token = self.client.take_back()
+        """Take the connection back; the card's counter is the truth for the next token.
+
+        A counter that differs from the prediction means the orders since the hand-off may be
+        filed under the wrong tokens, so it raises once the connection is back on the host."""
+        predicted, self.next_token = self.next_token, self.client.take_back()
+        if self.next_token != predicted:
+            raise SessionError(f"the card stamped up to {self.next_token}, not {predicted}")
 
     # Orders
 
@@ -190,9 +207,9 @@ class OrderSession:
         order = Order(
             token, order_book_id, side, quantity, price, time_in_force, by_card=self.on_card
         )
+        self._send(packet, stamp_token=True)  # first: a send that fails takes no token
         self.orders[token] = order
         self.next_token += 1
-        self._send(packet, stamp_token=True)
         return order
 
     def cancel(self, token: str) -> None:
@@ -225,9 +242,16 @@ class OrderSession:
                 raise SessionError(what)
             self.poll()
 
+    def _read(self, data: bytes) -> None:
+        if data:
+            self._last_heard = self.now()
+            for packet in self._reader.feed(data):
+                self._packet(packet)
+
     def _packet(self, p: Decoded) -> None:
         if p.name == "login_accepted":
             self.state = SessionState.OPEN
+            self.session = p.text("session").strip()
             self.next_sequence = p.number("sequence_number")
         elif p.name == "login_rejected":
             self.state, self._reject = SessionState.CLOSED, p.text("reject_reason_code")

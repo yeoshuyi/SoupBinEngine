@@ -70,8 +70,17 @@ def test_two_partitions_trade_through_the_card() -> None:
     tokens = [o.token for o in sent]
     assert len(set(tokens)) == len(tokens) and all(o.by_card for o in sent)
     assert tokens[:2] == [token_text(2), token_text(BASES[1])]
-    for o in sent:  # every predicted token was the one the card stamped
+    for o in sent:
         assert o.status in (OrderStatus.LIVE, OrderStatus.DONE), o
+    owners = {"CARD01": sessions[0], "CARD02": sessions[1]}
+    resting = [
+        (owners[who], token, r.order_id)
+        for (who, token), r in lab.exchange.engine.orders.items()
+        if who in owners
+    ]
+    assert len(resting) == 5  # the first order, and two day orders a partition on the card
+    for s, token, order_id in resting:  # filed under the token the card stamped
+        assert s.orders[token].order_id == order_id
     fills = [f for s in sessions for f in s.fills]
     assert len(fills) == 4 and {f.price for f in fills} == {1002}
     engine_tokens = {(owner, token) for owner, token in lab.exchange.engine.orders}
@@ -110,19 +119,65 @@ def test_cancel_on_the_card_take_back_and_log_in_again() -> None:
     third = s.enter(7, "S", 1, 1101)  # the host carries on from the card's counter
     settle(lab, [s])
     assert third.token == token_text(3) and third.status is OrderStatus.LIVE
-    seen = s.next_sequence
-    s.logout()
+    seen, replies = s.next_sequence, len(s.replies)
+    s.logout()  # the exchange cancels the two orders left resting, but says so only on a login
+    with pytest.raises(SessionError, match="new client"):
+        s.login()
+    s.login(client=session(lab, 0).client)  # a new connection from the same port
     settle(lab, [s])
-    again = session(lab, 0)  # a new connection from the same port
-    again.next_sequence, again.next_token = 1, s.next_token
-    again.login()
-    settle(lab, [again])
-    # The whole stream is replayed, then the cancels of the two orders left resting at logout.
-    names = [m.name for m in again.replies]
-    assert names[: len(s.replies)] == [m.name for m in s.replies]
-    assert names[len(s.replies) :] == ["order_canceled", "order_canceled"]
-    assert again.next_sequence == seen + 2
-    assert [m.number("reason") for m in again.replies[-2:]] == [CancelReason.SESSION_END] * 2
+    assert s.next_sequence == seen + 2 and len(s.replies) == replies + 2  # only what was missed
+    assert [o.cancel_reason for o in s.orders.values()] == [
+        CancelReason.USER,
+        CancelReason.SESSION_END,
+        CancelReason.SESSION_END,
+    ]
+    assert s.enter(7, "S", 1, 1100).token == token_text(4)
+    settle(lab, [s])
+    assert [o.token for o in s.live()] == [token_text(4)]
+
+
+def test_a_login_replays_what_the_session_missed() -> None:
+    lab, _ = lab_with_market_maker()
+    s = session(lab, 0)
+    s.login()
+    resting = s.enter(7, "S", 2, 1100)
+    settle(lab, [s])
+    lab.sessions.clear()  # the connection is lost, and meanwhile the day ends: all is canceled
+    lab.exchange.end_of_day(lab.t)
+    assert resting.status is OrderStatus.LIVE  # the session never heard
+    s.login(client=session(lab, 0).client)
+    settle(lab, [s])
+    assert (resting.status, resting.cancel_reason) == (OrderStatus.DONE, CancelReason.SESSION_END)
+
+
+def test_a_send_that_fails_takes_no_token() -> None:
+    lab, _ = lab_with_market_maker()
+    s = session(lab, 0)
+    s.login()
+    s.hand_off(lab.nic.flows(), 0)
+    real_send = lab.nic.send
+    lab.nic.send = lambda *a, **k: 0  # type: ignore[method-assign]
+    with pytest.raises(Exception, match="full"):
+        s.enter(7, "B", 1, 990)
+    lab.nic.send = real_send  # type: ignore[method-assign]
+    order = s.enter(7, "B", 1, 991)
+    settle(lab, [s])
+    assert order.token == token_text(1) and order.status is OrderStatus.LIVE
+    assert list(s.orders) == [token_text(1)]
+    s.take_back()  # the card's counter agrees
+
+
+def test_take_back_raises_if_the_card_stamped_other_tokens() -> None:
+    lab, _ = lab_with_market_maker()
+    s = session(lab, 0)
+    s.login()
+    s.hand_off(lab.nic.flows(), 0)
+    with pytest.raises(SessionError, match="take the connection back"):
+        s.logout()
+    s.next_token += 1  # a prediction gone wrong
+    with pytest.raises(SessionError, match="stamped up to 1, not 2"):
+        s.take_back()
+    assert s.next_token == 1 and not s.on_card
 
 
 def test_order_states_from_the_replies() -> None:

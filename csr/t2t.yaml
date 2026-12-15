@@ -1,0 +1,128 @@
+block: t2t
+description: >
+  Registers of the tick-to-trade block: the trigger on the feed port and its hot frames on the
+  order port (docs/t2t.md). Large tables sit behind one indirect port (tbl_addr, tbl_wdata,
+  tbl_rdata): the CAM of armed Order Book IDs, the rule rows, the order templates, the per-flow
+  frame headers and the event log. Writes go to the shadow bank; bank.swap makes it the active one
+  between frames. Credits and counters are live, not banked.
+address_bits: 8
+registers:
+  - name: id
+    offset: 0x00
+    description: Block, "T2T1".
+    fields:
+      - {name: value, bits: [31, 0], access: const, reset: 0x54325431}
+  - name: version
+    offset: 0x04
+    description: Register map version, 0xMMMMmmmm.
+    fields:
+      - {name: value, bits: [31, 0], access: const, reset: 0x00010000}
+  - name: geometry
+    offset: 0x08
+    description: Sizes this build was made with.
+    fields:
+      - {name: cam_entries, bits: [7, 0], access: const, param: true, reset: 64}
+      - {name: tpl_slots, bits: [15, 8], access: const, param: true, reset: 64}
+      - {name: flows, bits: [20, 16], access: const, param: true, reset: 16}
+      - {name: log_records, bits: [31, 24], access: const, reset: 128, description: Records in the log ring.}
+  - name: feed_port
+    offset: 0x0C
+    description: The port the trigger listens to (a build parameter).
+    fields:
+      - {name: value, bits: [0, 0], access: const, param: true, reset: 0}
+  - name: ctrl
+    offset: 0x10
+    description: Global gates. A trigger needs kill clear and arm_all set.
+    fields:
+      - {name: kill, bits: 0, access: rw, description: Suppress every trigger.}
+      - {name: arm_all, bits: 1, access: rw, description: Triggers may fire at all.}
+      - name: deadline_margin
+        bits: [15, 8]
+        access: rw
+        reset: 2
+        description: >
+          Cycles the ingress FCS verdict must come before the order's last beat; a trigger that
+          would miss it is suppressed.
+  - name: flow_mode
+    offset: 0x40
+    count: 16
+    stride: 0x04
+    description: Send mode per flow.
+    fields:
+      - name: confirmed
+        bits: 0
+        access: rw
+        description: >
+          0 fires at the last Order Book ID byte and poisons the order if a rule fails; 1 waits
+          for the message's rule fields, so only a bad ingress FCS can poison it.
+  - name: bank
+    offset: 0x14
+    description: The table banks.
+    fields:
+      - {name: swap, bits: 0, access: wo, description: Write 1 to make the shadow bank active.}
+      - {name: active, bits: 8, access: ro, description: The active bank.}
+  - name: tbl_addr
+    offset: 0x18
+    description: Where the table port reads and writes.
+    fields:
+      - {name: word, bits: [7, 0], access: rw, description: 32-bit word in the row.}
+      - {name: row, bits: [17, 8], access: rw}
+      - name: table
+        bits: [22, 20]
+        access: rw
+        description: 0 CAM, 1 rules, 2 templates, 3 flow headers, 4 log (read only).
+      - {name: autoinc, bits: 24, access: rw, description: Step word after each tbl_wdata write.}
+      - {name: from_active, bits: 25, access: rw, description: "Read the active bank, not the shadow."}
+  - name: tbl_wdata
+    offset: 0x1C
+    description: Writes the word at tbl_addr in the shadow bank.
+    fields:
+      - {name: value, bits: [31, 0], access: wo}
+  - name: tbl_rdata
+    offset: 0x20
+    description: The word at tbl_addr.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: credit_cmd
+    offset: 0x24
+    description: Sets or adds to a CAM entry's credits at once (adds saturate at 255).
+    fields:
+      - {name: entry, bits: [7, 0], access: wo}
+      - {name: value, bits: [15, 8], access: wo}
+      - {name: add, bits: 16, access: wo, description: "1 adds value, 0 sets it."}
+  - name: credit_sel
+    offset: 0x28
+    description: The CAM entry credit reads.
+    fields:
+      - {name: value, bits: [7, 0], access: rw}
+  - name: credit
+    offset: 0x2C
+    description: Credits of the entry credit_sel names; a committed order takes one.
+    fields:
+      - {name: value, bits: [7, 0], access: ro}
+  - name: log_head
+    offset: 0x30
+    description: Log records written, modulo twice the ring size.
+    fields:
+      - {name: value, bits: [8, 0], access: ro}
+  - name: log_tail
+    offset: 0x34
+    description: Log records the host has read, modulo twice the ring size.
+    fields:
+      - {name: value, bits: [8, 0], access: rw}
+  - name: mold_next_lo
+    offset: 0x38
+    description: The next MoldUDP64 sequence number the feed is expected to carry.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: mold_next_hi
+    offset: 0x3C
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: count
+    offset: 0x80
+    count: 16
+    stride: 0x04
+    description: Counters by reason (docs/t2t.md), running freely from reset.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}

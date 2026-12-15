@@ -25,7 +25,8 @@ SoupBinEngine turns an AS02MC04 (an AMD Kintex UltraScale+ XCKU3P with two SFP28
 tick-to-trade engine for the SGX Titan derivatives platform:
 
 - **In:** Titan ITCH market data (MoldUDP64 over UDP multicast) on SFP0, 10GBASE-R.
-- **Out:** Titan OUCH orders (SoupBinTCP over TCP) on SFP1, 10GBASE-R.
+- **Out:** Titan OUCH orders (SoupBinTCP over TCP) on the same port, SFP0. SFP1 is spare
+  ([port roles](docs/ports.md)).
 - **Hot path:** an order frame starts leaving the moment an armed Order Book ID is seen. Rule checks
   run while the frame is on the wire, and a failed check poisons it with a bad FCS, so the exchange
   drops it. Sequence numbers, order tokens and arming credits only advance on frames that commit.
@@ -49,7 +50,7 @@ flowchart LR
     risk --> txmac[TX MAC<br/>early start · poison]
     txmac --> txpcs[TX PCS<br/>scrambler · gearbox]
     txpcs --> gttx[GTY TX<br/>buffers bypassed]
-    gttx --> sfp1([SFP1<br/>orders])
+    gttx --> sfp0o([SFP0<br/>orders])
     classDef planned stroke-dasharray: 5 5
 ```
 
@@ -197,6 +198,7 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 | [nic.md](docs/nic.md) | The two-port NIC: datapath, host channels (JTAG, PCIe), address map, frame rings, resets, match table |
 | [host.md](docs/host.md) | Host software: the bus backends, the NIC driver, the mock card, the TAP bridge |
 | [flow.md](docs/flow.md) | The TCP flow hand-off: the flow table, ownership, the stamper, the order port |
+| [ports.md](docs/ports.md) | Port roles: the feed and the order sessions share SFP0; the lab profile |
 | [packet.md](docs/packet.md) | Packet helpers for the hot path: parser, framer, taps, checksums, ASCII counter, stamper, template emitter |
 | [registers.md](docs/registers.md) | Register map format, the generator and access from Python |
 | [protocols.md](docs/protocols.md) | Protocol layouts, generated offsets and field tables, codecs, the synthetic feed |

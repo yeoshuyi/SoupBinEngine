@@ -133,3 +133,35 @@ since an owner name is one set of positions and replies.
 
 Outside input (`set_mid`, manual orders, switching a bot) takes effect when it is called. To keep
 a run reproducible, call `step(now)` first, so the bot actions due before then have already run.
+
+## On frames: the network stack and the virtual cable
+
+`netstack.NetStack` lets the exchange run on Ethernet frames instead of sockets. It is one IPv4
+host with no I/O: `receive(frame)`, `take_frames()`, and `poll()` for retransmission.
+- It answers ARP for its own address, and learns peer MACs from the frames that arrive.
+- It sends UDP, such as the feed to its multicast group.
+- It runs TCP servers on the ports given to `listen`:
+  - it takes segments in order only, and answers one out of order with the current ACK;
+  - it retransmits go-back-N after `rto_ns`;
+  - it acknowledges the peer's FIN and sends its own on `close()`;
+  - it answers a segment for no connection with a reset;
+  - a SYN with a new ISN from a connected port means the peer restarted, so the old connection is
+    dropped and the SYN starts a new one;
+  - `accept()` hands over a connection once the handshake is complete.
+
+  It keeps no TIME_WAIT and puts no limit on retransmissions, which is enough for the lab.
+- A frame with a bad IPv4 or TCP checksum, or with options, is dropped and counted, as the kernel
+  would drop it.
+
+`sw.pktio.cable.Cable` joins it to a port of the NIC model. `pump()` moves frames both ways until
+both sides are quiet:
+- **Poisoned frames:** a frame the card poisoned is dropped, as the partner NIC drops a bad FCS,
+  and counted as that NIC's `rx_crc_errors`.
+- **Capture:** every frame, the dropped ones too, goes to the capture sinks with its direction and
+  time.
+- **Padding:** frames from the far end are padded to the 60-byte minimum, as its MAC would pad
+  them.
+
+With these, the whole lab runs in one process. The host's `TcpClient` connects through the card's
+port 0 and logs in to the exchange's order server. Meanwhile the exchange's feed reaches the card's
+hot path and the host's feed copy, whose book equals the engine's (`sw/pktio/test_cable.py`).

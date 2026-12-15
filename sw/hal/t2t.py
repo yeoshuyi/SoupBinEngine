@@ -66,6 +66,7 @@ class Reason(IntEnum):
 
 
 ALL_ENTRIES = 0xFF  # a log record's entry for an event that disarms every entry
+SEVERAL_ENTRIES = 0xFE  # ... for an event that disarms more than one, not all
 KILL_KEY = 0xC1EA
 
 

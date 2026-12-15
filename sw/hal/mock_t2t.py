@@ -36,6 +36,7 @@ from sw.hal.t2t import (
     HEADER_BYTES,
     KILL_KEY,
     ROW_WORDS,
+    SEVERAL_ENTRIES,
     TAPS,
     CamEntry,
     LogRecord,
@@ -95,10 +96,13 @@ class Bucket:
     def refill(self, now: int, period: int, burst: int) -> int:
         if self.level < 0 or period == 0:
             self.level, self.stamp = burst, now
-        else:
-            gained = (now - self.stamp) // period
-            self.level = min(burst, self.level + gained)
-            self.stamp = now if self.level == burst else self.stamp + gained * period
+        else:  # events come stamped in order, but not every look is later
+            gained = max(0, now - self.stamp) // period
+            self.level = min(burst, self.level + gained)  # a lower burst drops tokens at once
+            if self.level == burst:
+                self.stamp = max(self.stamp, now)
+            else:
+                self.stamp += gained * period
         return self.level
 
     def take(self, period: int) -> None:
@@ -144,6 +148,7 @@ class MockT2t:
         self.last_kick = now()
         self.expired = False
         self.locked = list(link())
+        self.lost = [False] * len(self.locked)  # lock lost since the last look, on watched ports
         self.buckets = [Bucket() for _ in range(MAX_FLOWS)]
         self.poisons = Bucket()
         self.poison_limited = False
@@ -224,6 +229,8 @@ class MockT2t:
                 self.killed = False
         elif reg.name == "hb" and value & 1:
             self.last_kick, self.expired = now, False
+        elif reg.name == "hb_timeout":  # a new timeout counts from its write
+            self.last_kick = now
         elif reg.name == "risk_status" and value & 1:
             self.poison_limited = False
         elif reg.name == "outstanding_cmd":
@@ -271,24 +278,37 @@ class MockT2t:
         """An auto-disarm event at cycle `at`: the entries' credits go (all, if None)."""
         for e in range(len(self.credits)) if entries is None else entries:
             self.credits[e] = 0
-        entry = ALL_ENTRIES if entries is None else entries[0] if len(entries) == 1 else 0xFE
+        if entries is None:
+            entry = ALL_ENTRIES
+        else:
+            entry = entries[0] if len(entries) == 1 else SEVERAL_ENTRIES
         self._count(reason)
         self._log(
             LogRecord(reason, entry, flow, False, msg_type, obid, sequence, at, 0, 0, 0, 0, 0, 0, 0)
         )
 
+    def link_changed(self, now: int) -> None:
+        """The NIC tells the block when a port's block lock changes, so a flap between two
+        looks is not missed."""
+        self._catch_up(now)
+
     def _catch_up(self, now: int) -> None:
-        """Events of the timers and the links up to cycle `now`."""
+        """Events of the timers and the links up to cycle `now`, under the settings that held
+        until now: a register write comes after this."""
         timeout = self._reg("hb_timeout")
         if timeout and not self.expired and now - self.last_kick >= timeout:
             self.expired = True
             self._disarm(Reason.WATCHDOG, self.last_kick + timeout)
+        period, burst = self._reg("bucket_period"), self._field("limits", "bucket_burst")
+        for bucket in self.buckets:
+            bucket.refill(now, period, burst)
+        self.poisons.refill(now, self._reg("poison_period"), self._field("limits", "poison_burst"))
         mask = self._field("limits", "disarm_ports")
         link = self._link()
-        lost = [p for p, ok in enumerate(link) if mask >> p & 1 and self.locked[p] and not ok]
+        for port, ok in enumerate(link):
+            if mask >> port & 1 and self.locked[port] and not ok:
+                self._disarm(Reason.DISARM_LINK, now, flow=port)
         self.locked = list(link)
-        if lost:
-            self._disarm(Reason.DISARM_LINK, now, flow=lost[0])
 
     def _entries(self, match: Callable[[CamEntry], bool]) -> list[int]:
         """Valid active CAM entries that match and are armed."""
@@ -351,8 +371,10 @@ class MockT2t:
     ) -> None:
         if frame[at] == ORDER_BOOK_STATE and at + STATE_OBID_AT + 4 <= len(frame):
             obid = int.from_bytes(frame[at + STATE_OBID_AT : at + STATE_OBID_AT + 4], "big")
+            rows = self.banks[self.active][Table.CAM]
             for e in self._entries(lambda c: c.order_book_id == obid):
-                self._disarm(Reason.DISARM_STATE, sof, [e], 0, frame[at], obid, seq)
+                flow = CamEntry.from_words(rows[e]).flow
+                self._disarm(Reason.DISARM_STATE, sof, [e], flow, frame[at], obid, seq)
             return
         tap = TAPS.get(frame[at])  # `frame` is cut at the message's end
         if tap is None:
@@ -386,6 +408,7 @@ class MockT2t:
         length = header[12]
         order_end = fire + TX_START + beat(PREAMBLE + length + FCS - 1)
         now = sof + fire
+        self._catch_up(now)  # the gates are checked at fire
 
         def outcome(reason: Reason, tcp_seq: int = 0) -> None:
             self._count(reason)

@@ -120,11 +120,14 @@ For each message of a feed frame on the feed port, the block does the following:
 ### Risk controls
 
 - **KILL** is sticky. A write of 0, or `clear` without the key, leaves it set.
-- **The watchdog.** With `hb_timeout` set, the card expects a `kick` at least that often. When
-  one is late, the watchdog expires at last kick + timeout. Every entry is disarmed, and the
+- **The watchdog.** With `hb_timeout` set, the card expects a `kick` at least that often. Writing
+  `hb_timeout` starts the count afresh, so turning the watchdog on late does not expire it. When
+  a kick is late, the watchdog expires at last kick + timeout. Every entry is disarmed, and the
   `WATCHDOG` gate stops triggers until the next kick. Re-arming (credits) is the host's job.
 - **Token buckets.** Each flow gets a token every `bucket_period` cycles, up to `bucket_burst`.
-  A hot frame takes one. Raising the burst adds no tokens; only time does.
+  A hot frame takes one. Raising the burst adds no tokens; only time does. At reset a flow
+  gets a token every 3,836,429 cycles (1/42 s) up to 8, so it sends at most 50 orders in any
+  second: the exchange's per-OUCH-ID throttle.
 - **The poison limiter** works the same way on poisoned frames (`poison_period`,
   `poison_burst`; one a second, burst 4, at reset).
 - **Outstanding orders.** The card cannot tell when the exchange is done with an order, so the
@@ -146,7 +149,12 @@ is always the host's.
 
 - An `O` message disarms whatever the new state is; the host re-arms if trading continues.
 - The session watch reads the SoupBinTCP packets from the start of each segment's payload.
-- In a record, entry 255 means every entry, and 254 several.
+- In a record, entry 255 means every entry, and 254 several. A `DISARM_LINK` record carries the
+  port in its flow field, one record per port lost.
+- A Mold duplicate or gap disarms and logs once per message, so a replayed packet of many
+  messages writes many records.
+- The NIC tells the block when a port's lock changes, so a flap between two frames still
+  disarms.
 
 The model brings its timers up to date whenever the host or a frame touches the block. Each
 event is stamped with the cycle it happened in: last kick + timeout for the watchdog.

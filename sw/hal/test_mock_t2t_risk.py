@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from sw.flow.packet import ACK, FIN, PSH, RST, Segment, build_segment
-from sw.hal.mock_t2t import GATES
+from sw.hal.mock_t2t import GATES, Bucket
 from sw.hal.t2t import ALL_ENTRIES, CamEntry, Reason, Rule, Table, word
 from sw.hal.test_mock_t2t import EXCHANGE_MAC, OBID, Card, P, add
 from sw.proto import itch, soupbintcp
@@ -109,8 +109,8 @@ def test_an_order_book_state_message_disarms_its_book() -> None:
     card.feed(state(OBID))
     assert (card.t2t.credit(0), card.t2t.credit(1)) == (0, 3)
     (record,) = card.t2t.read_log()
-    assert (record.reason, record.entry, record.order_book_id, record.msg_type) == (
-        Reason.DISARM_STATE, 0, OBID, ord("O"),
+    assert (record.reason, record.entry, record.flow, record.order_book_id, record.msg_type) == (
+        Reason.DISARM_STATE, 0, 0, OBID, ord("O"),
     )  # fmt: skip
     card.feed(state(OBID))  # nothing armed on it any more: no event
     assert card.t2t.read_log() == []
@@ -118,15 +118,15 @@ def test_an_order_book_state_message_disarms_its_book() -> None:
 
 def test_losing_lock_on_a_watched_port_disarms_everything() -> None:
     card = Card(credits=5)
-    card.model.block_lock[1] = False  # SFP1 is not in disarm_ports
+    card.model.set_lock(1, False)  # SFP1 is not in disarm_ports
     assert card.t2t.credit(0) == 5
-    card.model.block_lock[1] = True
-    card.model.block_lock[0] = False
+    card.model.set_lock(1, True)
+    card.model.set_lock(0, False)
     assert card.t2t.credit(0) == 0 and reasons(card) == [Reason.DISARM_LINK]
-    card.model.block_lock[0] = True
+    card.model.set_lock(0, True)
     card.t2t.set_credit(0, 5)
     card.t2t.regs.update("limits", disarm_ports=0b10)
-    card.model.block_lock[1] = False
+    card.model.set_lock(1, False)
     assert card.t2t.credit(0) == 0
 
 
@@ -205,3 +205,65 @@ def test_an_empty_poison_limiter_raises_its_flag_without_a_poison() -> None:
     card.feed(add())
     assert card.sent() == [] and reasons(card) == [Reason.POISON_RATE]
     assert card.t2t.regs.read_field("risk_status", "poison_limited")
+
+
+def test_a_link_flap_between_looks_still_disarms() -> None:
+    card = Card(credits=5)
+    card.model.block_lock[0] = False  # changed behind the model's back: no set_lock
+    card.feed(add())  # dropped on the down port, but the block saw the loss
+    card.model.block_lock[0] = True
+    card.feed(add())
+    assert card.sent() == [] and reasons(card) == [Reason.DISARM_LINK, Reason.NO_CREDIT]
+    card = Card(credits=5)
+    card.model.set_lock(0, False)
+    card.model.set_lock(0, True)  # no frame in between
+    assert card.t2t.credit(0) == 0
+
+
+def test_turning_the_watchdog_on_late_starts_it_then() -> None:
+    card = Card(credits=5)
+    card.model.cycles += 1_000_000
+    card.t2t.regs.write("hb_timeout", 50_000)
+    assert not card.t2t.watchdog_expired and card.t2t.credit(0) == 5
+    card.model.cycles += 49_999
+    assert not card.t2t.watchdog_expired
+    card.model.cycles += 1
+    assert card.t2t.watchdog_expired
+
+
+def test_raising_the_burst_after_idle_adds_no_tokens() -> None:
+    card = Card(credits=10)
+    card.t2t.regs.write("bucket_period", 1000)
+    card.t2t.regs.update("limits", bucket_burst=2)
+    card.model.cycles += 100_000  # full, at 2, the whole time
+    card.t2t.regs.update("limits", bucket_burst=8)
+    assert card.t2t.bucket_level(0) == 2
+    card.model.cycles += 3000
+    assert card.t2t.bucket_level(0) == 5
+    card.t2t.regs.update("limits", bucket_burst=1)  # lowering it drops tokens at once
+    assert card.t2t.bucket_level(0) == 1
+
+
+def test_at_reset_a_flow_sends_at_most_50_orders_a_second() -> None:
+    card = Card(credits=255)
+    second = 161_130_000
+    start = card.model.cycles
+    while card.model.cycles - start < second:
+        card.feed(add(), idle=100_000)
+    sent = [seg for seg, poisoned in card.sent() if not poisoned]
+    assert 45 <= len(sent) <= 50
+
+
+def test_an_order_book_state_message_names_each_entrys_flow() -> None:
+    card = Card(credits=5)
+    card.second_flow(OBID)  # entry 1, on flow 1, armed on the same book
+    card.feed(state(OBID))
+    assert [(r.entry, r.flow) for r in card.t2t.read_log()] == [(0, 0), (1, 1)]
+
+
+def test_a_bucket_ignores_a_look_from_before_its_stamp() -> None:
+    bucket = Bucket()
+    assert bucket.refill(1000, 100, 4) == 4
+    bucket.take(100)
+    assert bucket.refill(900, 100, 4) == 3
+    assert bucket.refill(1100, 100, 4) == 4

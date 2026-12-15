@@ -164,9 +164,11 @@ registers:
       - {name: value, bits: [31, 0], access: rw}
   - name: bucket_period
     offset: 0xD4
-    description: Each flow's token bucket gains a token every this many cycles; 0 turns it off.
+    description: >
+      Each flow's token bucket gains a token every this many cycles; 0 turns it off. At reset, a
+      token every 1/42 s, which with a burst of 8 keeps a flow at or under 50 orders in any second.
     fields:
-      - {name: value, bits: [31, 0], access: rw}
+      - {name: value, bits: [31, 0], access: rw, reset: 3836429}
   - name: limits
     offset: 0xD8
     description: Risk limits.

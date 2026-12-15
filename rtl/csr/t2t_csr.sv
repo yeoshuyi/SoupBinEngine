@@ -80,8 +80,9 @@
 //   0x0d0 hb_timeout: Watchdog timeout in cycles; 0 turns it off.
 //        rw    [31:0]  value = 0x0
 //   0x0d4 bucket_period: Each flow's token bucket gains a token every this many cycles; 0 turns it
-//        off.
-//        rw    [31:0]  value = 0x0
+//        off. At reset, a token every 1/42 s, which with a burst of 8 keeps a flow at or under 50
+//        orders in any second.
+//        rw    [31:0]  value = 0x3a8a0d
 //   0x0d8 limits: Risk limits.
 //        rw    [7:0]   bucket_burst = 0x8  Tokens a flow's bucket holds.
 //        rw    [15:8]  poison_burst = 0x4  Poisons the limiter allows at once.
@@ -616,7 +617,7 @@ module t2t_csr #(
             bucket_period <= (bucket_period & ~wmask[31:0]) | wbits[31:0];
         end
         if (rst) begin
-            bucket_period <= 32'h00000000;
+            bucket_period <= 32'h003a8a0d;
         end
     end
 

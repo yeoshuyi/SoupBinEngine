@@ -258,8 +258,8 @@ BLOCK = Block(
         Register(
             name="bucket_period",
             offset=0xD4,
-            fields=(Field(name="value", lsb=0, width=32, access=Access.RW),),
-            description="Each flow's token bucket gains a token every this many cycles; 0 turns it off.",
+            fields=(Field(name="value", lsb=0, width=32, access=Access.RW, reset=0x3A8A0D),),
+            description="Each flow's token bucket gains a token every this many cycles; 0 turns it off. At reset, a token every 1/42 s, which with a burst of 8 keeps a flow at or under 50 orders in any second.\n",
         ),
         Register(
             name="limits",

@@ -95,10 +95,18 @@ class MockNic(WordBus):
 
     # Line side
 
+    def set_lock(self, port: int, locked: bool) -> None:
+        """A port's block lock comes or goes (the link, as the card sees it)."""
+        self.block_lock[port] = locked
+        if self.t2t is not None:
+            self.t2t.link_changed(self.cycles)
+
     def arrive(self, port: int, frame: bytes, bad: bool = False) -> None:
         """A frame (without its FCS) received on the port's cage."""
         stamp = self.cycles
         self.cycles += -(-(len(frame) + _PREAMBLE_FCS_GAP) // 8)
+        if self.t2t is not None:
+            self.t2t.link_changed(stamp)  # in case the lock changed without set_lock
         if not self.block_lock[port]:
             return
         if self.t2t is not None and port == 0:  # the order port: the block watches its flows

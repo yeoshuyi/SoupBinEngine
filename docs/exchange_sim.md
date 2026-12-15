@@ -107,3 +107,23 @@ The same session runs over the virtual cable, over kernel sockets and in tests.
 
 The server's Order Replaced message shares Replace's type byte, so a replace is answered with a
 Canceled for the old token (reason "replaced") and an Accepted for the new one.
+
+## Players
+
+`bots.Players` runs other participants inside the exchange, so the card has someone to trade
+against. Each bot trades under its own name, at its own rate, from its own seed. Each can be
+switched on and off at any time:
+
+| Bot | Does |
+|---|---|
+| `MarketMaker` | Quotes a bid and an ask `spread` ticks around a mid that drifts a tick at a time. It re-quotes a side as soon as that side trades away, and moves both when the mid moves. |
+| `Taker` | Sends immediate-or-cancel orders that hit the best bid or lift the best offer. |
+| `Noise` | Adds day orders up to `reach` ticks from the mid, and cancels its own at random. |
+
+A bot's actions are due at times drawn from its seed: exponential gaps at its rate, from the start
+time given to `Players`. `step(now)` runs every action due by `now`, in time order, at the time it
+was due. So a seeded run gives the same orders, and the same market data byte for byte, however
+often `step` is called.
+
+`set_mid` moves where the bots centre their orders on an instrument. `enter` and `cancel` are
+orders typed by a person, under the owner `MANUAL`.

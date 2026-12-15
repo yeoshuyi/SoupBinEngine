@@ -186,7 +186,7 @@ def test_the_card_lifts_offers_until_its_credits_run_out() -> None:
     sell_three(lab, players)
     ctl.drain()
     (stats,) = ctl.rule_stats()
-    assert (stats["committed"], stats["credits"], stats["stopped"]) == (2, 0, {"NO_CREDIT": 1})
+    assert (stats.committed, stats.credits, stats.stopped) == (2, 0, (("NO_CREDIT", 1),))
     position = lab.exchange.engine.positions["CARD01"][7]
     assert (position.quantity, position.cash) == (2, -2 * 1001)  # both lifted the 1001 offers
     assert len(lab.exchange.engine.tokens["CARD01"]) == 2
@@ -218,7 +218,7 @@ def test_kill_and_rearm_after_the_book_returns_to_continuous() -> None:
     ctl.kill()
     sell_three(lab, players)
     ctl.drain()
-    assert ctl.rule_stats()[0]["committed"] == 0 and ctl.t2t.killed
+    assert ctl.rule_stats()[0].committed == 0 and ctl.t2t.killed
     ctl.unkill()
     ctl.disarm_all()
     market = MarketBook()
@@ -350,7 +350,7 @@ def test_the_host_executor_trades_the_same_rules_through_the_session() -> None:
     assert host.sent == 2 and len(session.orders) == 2
     assert lab.exchange.engine.positions["CARD01"][7].quantity == 2
     host.controller.drain()
-    assert host.controller.rule_stats()[0]["committed"] == 2
+    assert host.controller.rule_stats()[0].committed == 2
 
 
 def test_the_host_executor_never_sends_a_poisoned_order() -> None:

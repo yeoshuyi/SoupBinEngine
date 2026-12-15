@@ -78,7 +78,8 @@ The controller also covers:
   disarms a book's entries on every Order Book State message, and a rule with `rearm` gets its
   credits back when the book is continuous again.
 - **The log:** `drain` reads it, tallies each rule's outcomes and keeps the disarm events;
-  `rule_stats` reports per rule.
+  `rule_stats` reports per rule (`RuleStats`: credits left, triggers, commits, poisoned, and
+  the gates that held the rest).
 
 ## Executors
 

@@ -1,0 +1,84 @@
+# Console runtime
+
+The console shows the whole loop live and drives it: the exchange and its players, the order
+sessions, the books and the card's rules. `sw/apps/console/runtime.py` is the part that runs it.
+The web server and the panels are built on it.
+
+## One owner thread
+
+`Runtime` builds the loop and steps it a millisecond of model time at a time. One step:
+1. runs the commands that came in;
+2. steps the lab: the bots, the exchange, the virtual cable and the card model;
+3. reads the port's receive ring once and routes each frame:
+   - the feed goes to the host executor (if it runs the rules), then to the host's books;
+   - each order session's segments go to its own TCP client, and ARP to all of them;
+4. polls the sessions and passes fills to the strategy;
+5. kicks the trigger's watchdog when a heartbeat is due;
+6. drains the trigger's log into the outcome counters.
+
+Only the owner thread touches the loop. Two sessions share port 0, and a client reading the ring
+would take the other's frames, so each client gets a share of the port (`PortIo`) that the
+runtime fills.
+
+`run(seconds)` steps in the caller's thread, which then owns the runtime (the tests do this).
+`start(speed)` steps in a thread of its own, paced to `speed` times real time, and `stop()` ends
+it.
+
+## Commands
+
+Other threads `submit` a command and get a `Ticket`; `wait()` returns its result once the owner
+thread has run it, or raises what it raised. Each command is logged in the snapshot's `actions`,
+refused ones too.
+
+| Command | Does |
+|---|---|
+| `Kill` | Sets the trigger's sticky KILL. No fire leaves after the step it runs in. |
+| `Unkill(confirm)` | Clears KILL; `confirm` must be the typed text `CLEAR KILL`. |
+| `DisarmAll` | Takes every rule's credits. |
+| `ApplyRules(rules)` | A fixed rule set in place of the strategy. A set that fails validation changes nothing: the result is its problems. A set without a watchdog gets the runtime's. |
+| `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. |
+| `SetBot(name, enabled, rate_hz)` | Switches a bot, or changes its rate. |
+| `PlayerOrder(...)` | A manual order from the other player, entered at the exchange. |
+| `SessionOrder(partition, ...)`, `SessionCancel` | An order of our own through a partition's session, through the card when it owns the connection. |
+| `SetHeartbeat(on)` | Stops or restarts the heartbeat, to see the watchdog work. |
+
+## Snapshots
+
+`snapshot()` is the latest immutable view, published every `snapshot_every` steps;
+`wait_snapshot(after)` waits for a newer one. A snapshot holds:
+- the mode, the executor, KILL, the watchdog and the heartbeat count;
+- each session's state, whether the card owns it, and its orders and fills;
+- each book from the host's copy of the feed and from the exchange, and whether every level
+  matches;
+- each rule's credits and outcomes, the trigger's outcome counters, the bots and the exchange's
+  checks (duplicate tokens, throttle breaches, malformed messages);
+- the console's actions and the errors the sessions raised.
+
+`to_dict()` gives it as plain data, for JSON.
+
+## Modes and executors
+
+| Mode | Exchange | Card |
+|---|---|---|
+| `mock` | The lab exchange, in process | The NIC model; the rules run on its trigger (`model`) or on the host executor (`host`) |
+| `netns` | The exchange behind a TAP cable in a network namespace (#116) | As in mock |
+| `hw` | The exchange on the X520 | The card over PCIe: its trigger (`card`) or the host executor (#118) |
+
+The runtime is the host heartbeat: it kicks the watchdog every `heartbeat_ms` (100 ms) and sets
+it to `watchdog_ms` (500 ms). A runtime that stalls stops the triggers.
+
+The card model's clock follows the model time, so its watchdog and token buckets run in model
+time.
+
+The strategy trades in `confirmed` mode. In a busy book, a speculative fire that fails its rule
+is poisoned, and the poison limiter then holds the fires that would match.
+
+## Tests
+
+`sw/apps/console/test_runtime.py` runs the loop headless:
+- 60 s of model time with the bots on: tokens unique, the throttle never exceeded, every fill
+  matched to the exchange's and to a committed fire, and the host's books equal to the exchange's;
+- the same with the host executor;
+- KILL stopping every fire within one step, with both executors, and the typed confirmation;
+- the watchdog without a heartbeat;
+- fixed rule sets, and commands from another thread while the runtime runs.

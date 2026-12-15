@@ -52,6 +52,9 @@ def test_the_lifter_recentres_on_the_bbo_and_spends_its_budget() -> None:
     assert moved is not None and (moved.rules[0].price_max, moved.rules[0].credits) == (1001, 3)
     assert lifter.on_update(top_update(), market_with(0, 2)) is not None
     assert lifter.rules().rules == ()  # a limit at or under 0 trades nothing
+    confirmed = BboLifter([Book(7, mode="confirmed")])
+    rules = confirmed.on_update(top_update(), market_with(998, 1002))
+    assert rules is not None and rules.rules[0].mode == "confirmed"
 
 
 @dataclass

@@ -140,7 +140,7 @@ class MockT2t:
         if reg.name == "bank" and value & 1:
             self.active ^= 1
         elif reg.name == "tbl_addr":  # the strobe loads the cursor
-            self.cursor = value & 0x37FFFFF
+            self.cursor = value & 0x373FFFF  # tbl_addr's fields only
         elif reg.name == "tbl_status" and value & 1:
             self.range_error = False
         elif reg.name == "tbl_wdata":

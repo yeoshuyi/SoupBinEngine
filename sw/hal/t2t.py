@@ -229,16 +229,24 @@ class T2t:
         """Into the shadow bank; swap() makes it live."""
         if len(words) != ROW_WORDS[table] or table is Table.LOG:
             raise T2tError(f"table {table.name} takes {ROW_WORDS[table]} words a row")
-        if not 0 <= row < self.rows(table):
-            raise T2tError(f"table {table.name} has {self.rows(table)} rows")
+        self._check_row(table, row)
+        self._clear_range_error()  # the flag is sticky: only this row's writes may set it
         self.regs.write("tbl_addr", word("tbl_addr", row=row, table=table, autoinc=1))
         for w in words:
             self.regs.write("tbl_wdata", w)
         if self.regs.read_field("tbl_status", "range_error"):
-            self.regs.write("tbl_status", word("tbl_status", range_error=1))
+            self._clear_range_error()
             raise T2tError(f"table {table.name} row {row}: the card refused the write")
 
+    def _check_row(self, table: Table, row: int) -> None:
+        if not 0 <= row < self.rows(table):
+            raise T2tError(f"table {table.name} has {self.rows(table)} rows")
+
+    def _clear_range_error(self) -> None:
+        self.regs.write("tbl_status", word("tbl_status", range_error=1))
+
     def read_row(self, table: Table, row: int, active: bool = False) -> list[int]:
+        self._check_row(table, row)
         out = []
         for i in range(ROW_WORDS[table]):
             at = word("tbl_addr", word=i, row=row, table=table, from_active=int(active))

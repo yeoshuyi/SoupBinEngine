@@ -181,6 +181,12 @@ def test_registers_tables_banks_and_credits() -> None:
     t.regs.write("tbl_addr", word("tbl_addr", table=Table.LOG, row=0))
     t.regs.write("tbl_wdata", 9)  # the log is read only
     assert t.regs.read_field("tbl_status", "range_error")
+    t.write_row(Table.CAM, 0, [5, 6])  # a stray access before it doesn't fail a good row
+    assert t.read_row(Table.CAM, 0) == [5, 6]
+    with pytest.raises(T2tError):
+        t.read_row(Table.CAM, t.rows(Table.CAM))
+    t.regs.write("tbl_addr", 0x3FFFFFF)
+    assert t.regs.read("tbl_cursor") == 0x373FFFF
     plain = MockNic(flows=1)
     with pytest.raises(BusError):
         T2t(plain)

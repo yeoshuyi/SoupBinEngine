@@ -398,3 +398,23 @@ def test_keep_spent_follows_a_rule_to_another_entry() -> None:
     moved = RuleSet((replace(LIFT, credits=5, price_max=999),))  # now at entry 0
     ctl.apply(compile_image(moved, framers(session)), keep_spent=True)
     assert [t.credit(0), t.credit(1)] == [2, 0]
+
+
+def test_applying_the_same_watchdog_again_does_not_restart_it() -> None:
+    lab, _, session, ctl = lab_with_card()
+    rules = RuleSet((LIFT,), Globals(arm_all=True, hb_timeout=1000))
+    ctl.apply(compile_image(rules, framers(session)))
+    block = lab.card.t2t
+    assert block is not None
+    started = block.last_kick
+    lab.card.cycles += 600
+    ctl.apply(
+        compile_image(RuleSet((replace(LIFT, price_max=999),), rules.globals), framers(session))
+    )
+    assert block.last_kick == started  # unchanged: not written again
+    lab.card.cycles += 600
+    assert ctl.t2t.watchdog_expired
+    ctl.apply(
+        compile_image(RuleSet((LIFT,), Globals(arm_all=True, hb_timeout=5000)), framers(session))
+    )
+    assert block.last_kick == lab.card.cycles  # a new timeout counts from its write

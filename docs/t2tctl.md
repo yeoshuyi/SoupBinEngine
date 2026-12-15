@@ -67,7 +67,9 @@ has spent. The card's credit is read just before the entry is disarmed, so order
 count. Credits are then a budget per rule name, not per version of the rule.
 
 `apply` refuses an image larger than the block and builds every register word before its first
-write, so a value that does not fit changes nothing.
+write, so a value that does not fit changes nothing. It writes only the global registers whose
+value changes: a write of `hb_timeout` restarts the watchdog's count, so re-applying the same
+watchdog with each new limit would hide a heartbeat that has stopped.
 
 The controller also covers:
 - **KILL:** `kill`, `unkill`.

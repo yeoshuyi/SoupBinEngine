@@ -79,7 +79,8 @@ class Controller:
             if i not in kept:
                 t.set_credit(i, max(0, credits - spent.get(i, 0)))
         for name, value in writes:
-            t.regs.write(name, value)
+            if t.regs.read(name) != value:  # a hb_timeout write restarts the watchdog's count
+                t.regs.write(name, value)
         self.image = image
 
     # Arming

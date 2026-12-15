@@ -108,11 +108,14 @@ def test_a_host_that_falls_behind_sees_drops_counted() -> None:
 def test_the_feed_can_arrive_on_port_1() -> None:
     card = MockNic()
     nic = Nic(card)
+    nic.set_match(1, 2, Entry(Key(Fields(), Fields()), sinks=0, mirror=False))  # left over
     apply_port_roles(nic, Profile(feed_port=1))
     frame = feed_frames()[0]
     card.arrive(0, frame)
     card.arrive(1, frame)
+    card.arrive(1, arp())
     assert card.hot == [[], [frame]]
+    assert [f.data for f in FramePort(nic, 1).receive()] == [frame, arp()]
 
 
 def test_profiles_round_trip_through_json(tmp_path: Path) -> None:
@@ -136,6 +139,13 @@ def test_profiles_round_trip_through_json(tmp_path: Path) -> None:
         {"session_ports": [4000], "local_ports": [1, 2]},
         {"feed_udp_port": 0},
         {"feed_port": 2},
+        {"exchange_ip": "10.10.0.255"},
+        {"card_ip": "10.10.0.0", "exchange_ip": "10.10.0.1"},
+        {"session_ports": [], "local_ports": []},
+        {"session_ports": 4000},
+        {"feed_udp_port": "31001"},
+        {"card_ip": "nowhere"},
+        {"card_mac": "zz:00:00:00:00:01"},
         {"order_port": 1},
         {"colour": "blue"},
     ],

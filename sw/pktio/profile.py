@@ -39,11 +39,29 @@ class Profile:
     order_port: int = 0  # the card port the order sessions use
 
     def __post_init__(self) -> None:
-        if len(self.card_mac) != 6 or self.card_mac[0] & 1:
+        try:
+            self._check()
+        except (TypeError, ValueError) as e:
+            raise e if isinstance(e, ProfileError) else ProfileError(str(e)) from e
+
+    def _check(self) -> None:
+        for key in ("session_ports", "local_ports"):
+            object.__setattr__(self, key, tuple(getattr(self, key)))
+        ints = (self.prefix_len, self.feed_udp_port, self.feed_port, self.order_port)
+        if not all(type(v) is int for v in (*ints, *self.session_ports, *self.local_ports)):
+            raise ProfileError("ports and prefix_len must be integers")
+        if not isinstance(self.card_mac, bytes) or len(self.card_mac) != 6 or self.card_mac[0] & 1:
             raise ProfileError("card_mac must be a 6-byte unicast address")
         net = ipaddress.IPv4Network(f"{self.card_ip}/{self.prefix_len}", strict=False)
-        if ipaddress.IPv4Address(self.exchange_ip) not in net or self.exchange_ip == self.card_ip:
-            raise ProfileError(f"the exchange {self.exchange_ip} is not another host on {net}")
+        hosts = {net.network_address, net.broadcast_address}
+        card, exchange = (
+            ipaddress.IPv4Address(self.card_ip),
+            ipaddress.IPv4Address(self.exchange_ip),
+        )
+        if card in hosts:
+            raise ProfileError(f"the card's address {card} is not a host address on {net}")
+        if exchange not in net or exchange in hosts or exchange == card:
+            raise ProfileError(f"the exchange {exchange} is not another host on {net}")
         if not ipaddress.IPv4Address(self.feed_group).is_multicast:
             raise ProfileError(f"feed group {self.feed_group} is not multicast")
         ports = (self.feed_udp_port, *self.session_ports, *self.local_ports)
@@ -78,11 +96,11 @@ class Profile:
             raise ProfileError(f"unknown profile keys: {sorted(unknown)}")
         args = dict(d)
         if "card_mac" in args:
-            args["card_mac"] = bytes.fromhex(str(args["card_mac"]).replace(":", ""))
-        for key in ("session_ports", "local_ports"):
-            if key in args:
-                args[key] = tuple(args[key])
-        return cls(**args)
+            try:
+                args["card_mac"] = bytes.fromhex(str(args["card_mac"]).replace(":", ""))
+            except ValueError as e:
+                raise ProfileError(f"card_mac: {e}") from e
+        return cls(**args)  # __post_init__ turns the port lists into tuples
 
     @classmethod
     def load(cls, path: Path) -> Profile:

@@ -58,8 +58,8 @@ On port 0, the feed copy and the session traffic share one host receive ring of 
 host falls behind during a feed burst, the ring fills and the card drops what comes next, session
 segments included. The port's `rx_drops` counter counts them. This doesn't break the session,
 because the exchange retransmits a segment that isn't acknowledged. It doesn't affect the hot path
-either: the feed reaches the hot path whether or not the host keeps up. The console shows the
-drops. If they turn out to matter on hardware, a second ring for the slow path would separate the
+either: the feed reaches the hot path whether or not the host keeps up. `Nic.counters(port).rx_drops`
+reads the count. If they turn out to matter on hardware, a second ring for the slow path would separate the
 two.
 
 ## The partner NIC

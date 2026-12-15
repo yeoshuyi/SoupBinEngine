@@ -22,8 +22,13 @@ class Controller:
         self.stats: dict[int, Counter[Reason]] = {}  # per CAM entry, from the log
         self.events: list[LogRecord] = []  # disarm events, from the log
 
-    def apply(self, image: Image) -> None:
+    def apply(self, image: Image, keep_spent: bool = False) -> None:
         """Make `image` live in one bank swap.
+
+        With `keep_spent`, a changed rule that has the name of one in the live image starts
+        with its credits less what that rule has already spent: a strategy moving a limit does
+        not hand back orders the card sent. The card's credit is read just before the entry is
+        disarmed, so orders still in flight count as spent.
 
         Credits sit beside the banks, so an entry whose rows change is disarmed before the swap
         and gets its new credits after it; an entry whose rows, credits and mode stay the same
@@ -44,6 +49,13 @@ class Controller:
             and old.entries[i] == e
             and (old.ruleset.rules[i].credits, old.ruleset.rules[i].mode) == (r.credits, r.mode)
         }
+        spent: dict[int, int] = {}
+        if keep_spent and old is not None:
+            before = {r.name: (j, r.credits) for j, r in enumerate(old.ruleset.rules)}
+            for i, r in enumerate(image.ruleset.rules):
+                if i not in kept and r.name in before:
+                    j, configured = before[r.name]
+                    spent[i] = max(0, configured - t.credit(j))
         for i in range(t.cam_entries):
             if i not in kept:
                 t.set_credit(i, 0)
@@ -60,7 +72,7 @@ class Controller:
         t.swap()
         for i, credits in enumerate(image.credits):
             if i not in kept:
-                t.set_credit(i, credits)
+                t.set_credit(i, max(0, credits - spent.get(i, 0)))
         for name, value in writes:
             t.regs.write(name, value)
         self.image = image

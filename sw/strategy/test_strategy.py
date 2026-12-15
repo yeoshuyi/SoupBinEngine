@@ -7,8 +7,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from sw.apps.t2tctl.control import Controller
-from sw.apps.t2tctl.image import Card
-from sw.apps.t2tsession.session import TOKEN, Fill, OrderSession, OrderStatus
+from sw.apps.t2tctl.image import Card, compile_image
+from sw.apps.t2tctl.ruleset import Globals, Order, Rule, RuleSet
+from sw.apps.t2tsession.session import HOST_TOKENS, TOKEN, Fill, OrderSession, OrderStatus
 from sw.book.market import Instrument, MarketBook, Update
 from sw.book.order_book import Level
 from sw.flow.tcp import Endpoint, TcpClient
@@ -193,15 +194,21 @@ def test_the_runner_rearms_and_refuses_bad_rule_sets() -> None:
     ]
 
 
-def test_a_host_order_after_card_fires_gets_the_next_token() -> None:
+def host_token(n: int = 0) -> str:
+    return f"{1 + HOST_TOKENS + n:014d}"
+
+
+def test_host_orders_on_the_card_take_their_own_tokens() -> None:
     lp = loop(orders=1)
     lp.players.enter(lp.lab.t, 7, "S", 1, 999)
     lp.step(100)
     (fired,) = [o for o in lp.session.orders.values() if o.by_trigger]
-    manual = lp.session.enter(7, "B", 1, 900)  # through the card's stamp, after its own order
+    manual = lp.session.enter(7, "B", 1, 900)  # through the card, with the session's token
+    assert manual.token == host_token(0) and fired.token == f"{1:014d}"
     lp.step(100)
-    assert int(manual.token) == int(fired.token) + 1 and manual.status is OrderStatus.LIVE
-    lp.session.take_back()  # the card's counter agrees with the session
+    assert manual.status is OrderStatus.LIVE and not manual.by_trigger
+    lp.session.take_back()
+    assert lp.session.next_token == 2  # the trigger's one order moved the counter
 
 
 def test_a_trigger_order_between_a_host_order_and_its_send_is_told_apart() -> None:
@@ -216,25 +223,38 @@ def test_a_trigger_order_between_a_host_order_and_its_send_is_told_apart() -> No
 
     lp.session.client.send_order = fire_first  # type: ignore[method-assign]
     manual = lp.session.enter(7, "B", 1, 900)
-    assert manual.token == ""  # not known until the exchange accepts it
     lp.step(100)
     (fired,) = [o for o in lp.session.orders.values() if o.by_trigger]
     assert (fired.token, fired.price, fired.status) == (f"{1:014d}", 1000, OrderStatus.DONE)
-    assert (manual.token, manual.price, manual.status) == (f"{2:014d}", 900, OrderStatus.LIVE)
-    assert not manual.by_trigger and lp.session.orders[manual.token] is manual
+    assert (manual.token, manual.price, manual.status) == (host_token(0), 900, OrderStatus.LIVE)
 
 
-def test_a_lost_host_order_and_rejects_on_the_card() -> None:
+def test_a_rejected_trigger_order_beside_a_host_order() -> None:
     lp = loop(orders=0)
+    bad = Rule("bad", 7, Order("B", 0, 1000, 3), types="A", sides="S")  # quantity 0: rejected
+    ctl = lp.runner.controller
+    ctl.apply(compile_image(RuleSet((bad,), Globals(arm_all=True)), lp.runner.framers))
     real_send = lp.session.client.send_order
-    lp.session.client.send_order = lambda payload, with_token=True: None  # type: ignore[method-assign]
-    lost = lp.session.enter(7, "B", 1, 900)  # cut short: never on the line
-    lp.session.client.send_order = real_send  # type: ignore[method-assign]
-    second = lp.session.enter(7, "B", 2, 901)
+
+    def fire_first(payload: bytes, with_token: bool = True) -> None:
+        lp.players.enter(lp.lab.t, 7, "S", 1, 999)
+        while ctl.t2t.credit(0):
+            lp.lab.step()
+        real_send(payload, with_token)
+
+    lp.session.client.send_order = fire_first  # type: ignore[method-assign]
+    manual = lp.session.enter(7, "B", 1, 900)
     lp.step(100)
-    assert lost.status is OrderStatus.UNSENT and (second.token, second.status) == (
-        f"{1:014d}", OrderStatus.LIVE,
-    )  # fmt: skip
-    rejected = lp.session.enter(12345, "B", 1, 900)  # a book the exchange does not know
-    lp.step(100)
-    assert rejected.status is OrderStatus.REJECTED and rejected.token == f"{2:014d}"
+    (fired,) = [o for o in lp.session.orders.values() if o.by_trigger]
+    assert (fired.token, fired.status) == (f"{1:014d}", OrderStatus.REJECTED)
+    assert (manual.token, manual.status) == (host_token(0), OrderStatus.LIVE)
+
+
+def test_both_sides_of_a_self_trade_are_filed() -> None:
+    lp = loop(orders=0)
+    buy = lp.session.enter(7, "B", 1, 999)  # rests over the market maker's bid
+    lp.step(50)
+    sell = lp.session.enter(7, "S", 1, 999)  # trades against the account's own bid
+    lp.step(50)
+    assert (buy.filled, sell.filled) == (1, 1) and len(lp.session.fills) == 2
+    assert lp.lab.exchange.engine.positions["CARD01"][7].quantity == 0

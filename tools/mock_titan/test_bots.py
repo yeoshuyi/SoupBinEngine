@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from sw.book.market import MarketBook
-from tools.mock_titan.bots import MANUAL, Bot, MarketMaker, Noise, Players, Taker
+from tools.mock_titan.bots import MANUAL, Bot, MarketMaker, Noise, Players, Seller, Taker
 from tools.mock_titan.engine import IOC, Accepted, Fill, InstrumentSpec
 from tools.mock_titan.exchange import Account, Exchange
 from tools.mock_titan.publisher import NS_PER_SECOND
@@ -165,3 +165,31 @@ def test_bad_sizes_and_owner_names_are_refused() -> None:
     ex = Exchange(SPECS, [Account("CARD01", "pw", 0)])
     with pytest.raises(ValueError):
         Players(ex, [Taker("CARD01", SPECS)], T0)
+
+
+def test_the_seller_offers_inside_the_spread_and_rests() -> None:
+    ex = Exchange(SPECS[:1], [])
+    ex.start(T0)
+    seller = Seller("SELL", SPECS[:1], rate_hz=10, seed=3)
+    players = Players(ex, [MarketMaker("MM", SPECS[:1], rate_hz=50, drift=0), seller], T0)
+    players.set_mid(7, 1000)
+    run(players, 0.02, MS)
+    assert seller.stats.orders == 0  # waits for a two-sided market
+    run(players, 2.0, MS)
+    offers = [o for o in ex.engine.live_orders("SELL")]
+    assert seller.stats.orders > 0 and offers and {o.price for o in offers} == {999}
+    assert seller.stats.fills == 0  # it never crosses the bid
+    with pytest.raises(ValueError):
+        Seller("S", SPECS, max_lots=0)
+
+
+def test_the_seller_waits_when_the_spread_has_no_room() -> None:
+    ex = Exchange(SPECS[:1], [])
+    ex.start(T0)
+    seller = Seller("SELL", SPECS[:1], rate_hz=10, seed=3)
+    players = Players(ex, [seller], T0)
+    players.enter(T0, 7, "B", 5, 999)  # a round lot
+    players.enter(T0, 7, "S", 5, 1000)  # a one-tick spread
+    run(players, 2.0, MS)
+    assert ex.engine.books[7].best("B") == 999
+    assert seller.stats.actions > 0 and seller.stats.orders == 0

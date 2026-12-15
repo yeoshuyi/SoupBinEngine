@@ -58,3 +58,46 @@ The events come in two kinds:
 The test that matters: `sw/book`, the host's book, rebuilt from the published packets, equals the
 engine's book, level by level, after every event of a random run of entries, IOC orders, cancels
 and replaces.
+
+## Order sessions
+
+`exchange.Exchange` puts the engine and the publisher together with SoupBinTCP/OUCH order
+sessions. Every order goes through `Exchange.apply`, whether it comes from a session or from a
+player inside the exchange. The book events go to the market data. Each participant event becomes
+an OUCH message in its owner's sequenced stream:
+
+| Event | OUCH reply |
+|---|---|
+| `Accepted` | Accepted (`A`): `order_state` 1 if the order rested, 2 if it traded away or was IOC |
+| `Rejected` | Rejected (`J`) with the `RejectCode` |
+| `Fill` | Executed (`E`): `match_attributes` 1 for the aggressor |
+| `Canceled` | Canceled (`C`) with the `CancelReason` |
+
+`ServerSession` is one TCP connection's server side, with no I/O:
+- `receive(now, bytes)` takes what the client sent, in pieces of any size;
+- `poll(now)` runs the timers;
+- `take()` returns what to send.
+
+The same session runs over the virtual cable, over kernel sockets and in tests.
+
+- **Login:** an account (`Account`: username, password, partition) logs in on its own partition's
+  port only, and once at a time.
+  - A wrong name, password or partition is rejected with `A`. An unknown session, or an account
+    already logged in, is rejected with `S`.
+  - A requested sequence number of 1 to the stream's end replays the stream from there. 0, or one
+    past the end, starts with the next message.
+- **Heartbeats:** the server sends one after a second without sending anything. A client that has
+  been silent for more than 15 seconds is disconnected.
+- **Cancel on disconnect:** when a session ends by logout, timeout or a bad packet, the owner's
+  orders are canceled. The cancels are in its stream for the next login.
+- **Checks made on the client** (`Exchange.stats`):
+  - an Order Token that repeats within the day is rejected and counted;
+  - more than `throttle` orders, cancels and replaces in any one second is a breach. The message is
+    rejected, or, for a cancel, dropped, and the breach is counted;
+  - a packet that doesn't parse, or arrives before login, is counted, and before login it ends the
+    session.
+- **End of day:** `end_of_day` sends SoupBinTCP's end of session, closes every session, and cancels
+  every order left.
+
+The server's Order Replaced message shares Replace's type byte, so a replace is answered with a
+Canceled for the old token (reason "replaced") and an Accepted for the new one.

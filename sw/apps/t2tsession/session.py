@@ -55,6 +55,7 @@ class OrderStatus(Enum):
     LIVE = "live"  # accepted and on the book
     DONE = "done"  # accepted, then filled or canceled, or never rested
     REJECTED = "rejected"
+    UNSENT = "unsent"  # sent through the card but never on the line (cut short)
 
 
 @dataclass
@@ -106,6 +107,9 @@ class OrderSession:
     _last_heard: float = 0.0
     _reject: str = ""
     _card_tokens: list[list[int]] = field(default_factory=list)  # [first, end) per hand-off
+    _waiting: list[Order] = field(default_factory=list)  # host orders on the card, no token yet
+    _host_sent: int = 0  # host orders sent through the card since the hand-off
+    _matches: set[int] = field(default_factory=set)  # execution numbers already filed
 
     def __post_init__(self) -> None:
         if not self.next_token:
@@ -175,29 +179,34 @@ class OrderSession:
         self.client.flush()
         self.client.give_to_fpga(flows, flow, TOKEN, self.next_token)
         self._card_tokens.append([self.next_token, -1])  # open until the take-back
+        self._host_sent = 0
 
     def take_back(self) -> None:
-        """Take the connection back; the card's counter is the truth for the next token.
+        """Take the connection back; the card's counter is the next token.
 
-        The card's own orders (its trigger) move the counter on, but a counter behind the
-        session's prediction means orders were filed under tokens the card never stamped, so
-        it raises once the connection is back on the host."""
-        predicted, self.next_token = self.next_token, self.client.take_back()
-        if self._card_tokens:
-            self._card_tokens[-1][1] = self.next_token
-        if self.next_token < predicted:
-            raise SessionError(f"the card stamped up to {self.next_token}, not {predicted}")
+        The card stamped one token per order it sent, the trigger's and the host's. Fewer
+        tokens than host orders means some of them never went out (a frame cut short on the
+        line), so it raises once the connection is back on the host."""
+        first, self.next_token = self._card_tokens[-1][0], self.client.take_back()
+        self._card_tokens[-1][1] = self.next_token
+        if self.next_token - first < self._host_sent:
+            stamped = self.next_token - first
+            raise SessionError(
+                f"the card stamped {stamped} orders; the host sent {self._host_sent}"
+            )
 
     # Orders
 
     def enter(
         self, order_book_id: int, side: str, quantity: int, price: int, time_in_force: int = 0
     ) -> Order:
-        """Send an order; through the card's stamp while the card owns the connection."""
+        """Send an order; through the card's stamp while the card owns the connection.
+
+        On the card, the trigger may send orders of its own at any moment, so the token is not
+        known until the exchange accepts the order: until then `token` is empty."""
         self._need_open()
-        if self.on_card:  # the card's trigger may have used tokens since the last order
-            self.next_token = self.client.card_token()
-        token = token_text(self.next_token)
+        on_card = self.on_card
+        token = "" if on_card else token_text(self.next_token)
         values: dict[str, Value] = {
             "order_token": token,
             "order_book_id": order_book_id,
@@ -217,13 +226,14 @@ class OrderSession:
         order = Order(
             token, order_book_id, side, quantity, price, time_in_force, by_card=self.on_card
         )
-        on_card = self.on_card
-        if on_card:  # a send that fails never reached the card, so its counter didn't move
+        if on_card:  # a send that fails never reached the card
             self._send(packet, stamp_token=True)
+            self._waiting.append(order)
+            self._host_sent += 1
+            return order
         self.orders[token] = order
         self.next_token += 1
-        if not on_card:  # on the host even a send that raises is queued and retransmitted
-            self._send(packet)
+        self._send(packet)  # on the host even a send that raises is queued and retransmitted
         return order
 
     def cancel(self, token: str) -> None:
@@ -244,21 +254,39 @@ class OrderSession:
         live = self.client.card_token() if self.on_card else -1
         return any(first <= value < (end if end >= 0 else live) for first, end in self._card_tokens)
 
-    def _adopt(self, m: Decoded) -> Order | None:
-        """File an order the card's trigger sent, from the exchange's first word on it."""
+    def _file_card_token(self, m: Decoded) -> Order | None:
+        """The order behind the first reply for a token the card stamped.
+
+        The exchange answers in the order the card stamped, so each such token is the oldest
+        host order still waiting, if its Accepted matches it, or else the trigger's. A host
+        order passed over that way never went out. A Rejected carries only the token: it goes
+        to the oldest waiting host order if there is one."""
         token = m.text("order_token")
         if not self._card_sent(token):
             return None
+        order: Order | None = None
         if m.name == "order_accepted":
-            order = Order(
-                token, m.number("order_book_id"), m.text("side"), m.number("quantity"),
-                m.number("price"), m.number("time_in_force"), by_card=True, by_trigger=True,
+            fields = (
+                m.number("order_book_id"), m.text("side"), m.number("quantity"),
+                m.number("price"), m.number("time_in_force"),
             )  # fmt: skip
+            for k, waiting in enumerate(self._waiting):
+                if (waiting.order_book_id, waiting.side, waiting.quantity, waiting.price,
+                        waiting.time_in_force) == fields:  # fmt: skip
+                    for lost in self._waiting[:k]:
+                        lost.status = OrderStatus.UNSENT
+                    order, self._waiting = waiting, self._waiting[k + 1 :]
+                    break
+            else:
+                order = Order(token, *fields, by_card=True, by_trigger=True)
         elif m.name == "order_rejected":
-            order = Order(token, 0, "", 0, 0, 0, by_card=True, by_trigger=True)
-        else:
-            return None
-        self.orders[token] = order
+            if self._waiting:
+                order = self._waiting.pop(0)
+            else:
+                order = Order(token, 0, "", 0, 0, 0, by_card=True, by_trigger=True)
+        if order is not None:
+            order.token = token
+            self.orders[token] = order
         return order
 
     def _need_open(self) -> None:
@@ -304,7 +332,7 @@ class OrderSession:
         self.replies.append(m)
         order = self.orders.get(m.text("order_token"))
         if order is None:
-            order = self._adopt(m)
+            order = self._file_card_token(m)
         if order is None:
             return  # an order from an earlier run of this account, replayed
         if m.name == "order_accepted":
@@ -313,6 +341,9 @@ class OrderSession:
         elif m.name == "order_rejected":
             order.status, order.reject_code = OrderStatus.REJECTED, m.number("reject_code")
         elif m.name == "order_executed":
+            if m.number("execution_number") in self._matches:
+                return  # replayed after a login that asked for messages already read
+            self._matches.add(m.number("execution_number"))
             quantity = m.number("traded_quantity")
             order.filled += quantity
             self.fills.append(

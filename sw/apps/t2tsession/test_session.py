@@ -188,17 +188,18 @@ def test_an_order_whose_send_raises_on_the_host_is_still_filed() -> None:
         s.login(client=session(lab, 0).client)
 
 
-def test_take_back_raises_if_the_card_stamped_other_tokens() -> None:
+def test_take_back_raises_if_a_host_order_never_went_out() -> None:
     lab, _ = lab_with_market_maker()
     s = session(lab, 0)
     s.login()
     s.hand_off(lab.nic.flows(), 0)
     with pytest.raises(SessionError, match="take the connection back"):
         s.logout()
-    s.next_token += 1  # a prediction gone wrong
-    with pytest.raises(SessionError, match="stamped up to 1, not 2"):
+    s.client.send_order = lambda payload, with_token=True: None  # type: ignore[method-assign]
+    cut = s.enter(7, "B", 1, 990)  # cut short on the line: the card's counter never moved
+    with pytest.raises(SessionError, match="stamped 0 orders; the host sent 1"):
         s.take_back()
-    assert s.next_token == 1 and not s.on_card
+    assert s.next_token == 1 and not s.on_card and cut.token == ""
 
 
 def test_order_states_from_the_replies() -> None:

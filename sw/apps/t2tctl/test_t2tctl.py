@@ -387,3 +387,14 @@ def test_keep_spent_carries_a_rules_spending_across_a_change() -> None:
     assert t.credit(0) == 6  # a new rule starts afresh
     ctl.apply(compile_image(moved, framers(session)))
     assert t.credit(0) == 5  # without keep_spent, the configured credits
+
+
+def test_keep_spent_follows_a_rule_to_another_entry() -> None:
+    _, _, session, ctl = lab_with_card()
+    t = ctl.t2t
+    other = replace(LIFT, name="other", order_book_id=9, credits=4)
+    ctl.apply(compile_image(RuleSet((other, replace(LIFT, credits=5))), framers(session)))
+    t.set_credit(1, 2)  # LIFT, at entry 1, spent three
+    moved = RuleSet((replace(LIFT, credits=5, price_max=999),))  # now at entry 0
+    ctl.apply(compile_image(moved, framers(session)), keep_spent=True)
+    assert [t.credit(0), t.credit(1)] == [2, 0]

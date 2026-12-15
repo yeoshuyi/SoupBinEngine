@@ -27,8 +27,9 @@ class Controller:
 
         With `keep_spent`, a changed rule that has the name of one in the live image starts
         with its credits less what that rule has already spent: a strategy moving a limit does
-        not hand back orders the card sent. The card's credit is read just before the entry is
-        disarmed, so orders still in flight count as spent.
+        not hand back orders the card sent. Each entry's credit is read just before it is
+        disarmed, so orders in flight count as spent. Only an order fired between those two
+        accesses escapes the count.
 
         Credits sit beside the banks, so an entry whose rows change is disarmed before the swap
         and gets its new credits after it; an entry whose rows, credits and mode stay the same
@@ -49,16 +50,20 @@ class Controller:
             and old.entries[i] == e
             and (old.ruleset.rules[i].credits, old.ruleset.rules[i].mode) == (r.credits, r.mode)
         }
+        left: dict[int, int] = {}  # credits an entry had as it was disarmed
+        for i in range(t.cam_entries):
+            if i not in kept:
+                if keep_spent:
+                    left[i] = t.credit(i)  # read and disarmed back to back
+                t.set_credit(i, 0)
         spent: dict[int, int] = {}
         if keep_spent and old is not None:
             before = {r.name: (j, r.credits) for j, r in enumerate(old.ruleset.rules)}
             for i, r in enumerate(image.ruleset.rules):
                 if i not in kept and r.name in before:
                     j, configured = before[r.name]
-                    spent[i] = max(0, configured - t.credit(j))
-        for i in range(t.cam_entries):
-            if i not in kept:
-                t.set_credit(i, 0)
+                    now = left[j] if j in left else t.credit(j)
+                    spent[i] = max(0, configured - now)
         for i in range(t.cam_entries):
             e = image.entries[i] if i < len(image.entries) else None
             t.write_row(Table.CAM, i, e.cam if e else [0, 0])

@@ -13,15 +13,16 @@ class Strategy(Protocol):
     def on_fill(self, fill: Fill, order_book_id: int) -> RuleSet | None: ...
 ```
 
-- `on_update` gets every update of the host's book (`sw.book.MarketBook`, built from the copy of
+- `on_update` gets every update of the host's book (`sw.book.market.MarketBook`, built from the copy of
   the feed the card mirrors to the host).
 - `on_fill` gets every fill of the card's orders, from the order session.
 
 Either can return a new `RuleSet`, or None to keep the current one.
 
 `Runner` connects a strategy to a `Controller`:
-- It validates each rule set against the card. A refused set is kept in `refused` with the
-  reasons, and nothing changes.
+- It validates each rule set against the card as it is at the moment: a function gives the
+  `Card`, since the flows the card owns change with hand-offs. A refused set is kept in
+  `refused` with the reasons, and the card carries on with the last set applied.
 - It applies the rest with `keep_spent`, so moving a limit never hands back credits the card
   has spent.
 - It passes the updates on to the controller, so rules marked `rearm` get their credits back
@@ -32,7 +33,8 @@ Either can return a new `RuleSet`, or None to keep the current one.
 For each book it trades, the lifter arms one rule. The rule buys any new offer (an ITCH Add
 Order on the sell side) at or under the BBO mid less an edge, with an IOC order at that limit. It
 re-centres when the top of the book moves. A book's `orders` budget is the rule's credits, so
-the card stops after that many orders, however often the limit moves.
+the card stops after sending that many orders, however often the limit moves. The rule re-arms
+when the book returns to continuous trading, which starts a new budget.
 
 ## The loop in mock mode
 

@@ -18,9 +18,9 @@ connection to the card so the card can trade on it. One `OrderSession` per parti
    - **Heartbeats and cancels** go through the stamp too, without a token.
    - **Replies** still arrive on the host. The host reads them and keeps the card's ACK current.
 3. **Take back.** `take_back()` returns the connection to the host, which carries on from the
-   card's counter. The card's own orders (its trigger) move the counter on. A counter behind the
-   session's prediction, though, means orders were filed under tokens the card never stamped,
-   and `take_back()` raises.
+   card's counter. The card stamps one token per order it sends, the trigger's and the host's.
+   Fewer tokens than host orders means some never went out (a frame cut short on the line), and
+   `take_back()` raises.
 4. **Log out**, or keep the session for the next run. `logout()` needs the connection back on the
    host, and closes it. The server says nothing after a logout: the cancels of orders left resting
    come in the replay of the next login.
@@ -32,9 +32,9 @@ alike. `server_silent` turns true after 15 s without hearing from the server.
 
 Tokens are 14 decimal digits right after the OUCH message type. The session predicts the token the
 card will stamp, so it files each order under that token before the reply comes back. While the
-card owns the connection, the session first reads the card's counter, which the trigger may have
-moved on, and an order takes its token only once it is sent: a send that fails never reached the
-card, so the prediction stays in step with the counter. On the host, a send
+card owns the connection, though, the trigger may send orders of its own at any moment, even
+between the host reading the counter and its frame going out. So the session does not predict:
+an order entered on the card has an empty `token` until the exchange accepts it. On the host, a send
 that raises is still queued and retransmitted by TCP, so the order is filed all the same. Each
 partition draws from its own range (`token_base`): with 10^12 per partition, tokens never repeat
 across partitions within a day.
@@ -50,10 +50,23 @@ The session keeps a table of the orders it sent, updated from the replies:
 | `order_executed` | a `Fill`; `DONE` once the whole quantity has traded |
 | `order_canceled` | `DONE`, with the reason (user, replaced, not filled, session end) |
 
-The card's trigger sends orders the host never filed. Their tokens come from the card's counter
-while it owned the connection, so the session knows the ranges. An Accepted (or Rejected) reply
-for a token in one of them files the order, marked `by_trigger`, and its fills follow as for any
-other order. That includes replies that arrive after the take-back.
+The tokens the card stamped while it owned the connection form a range the session knows. The
+exchange answers in the order the card stamped, so the first reply for a token in that range
+belongs to one of two orders:
+- **The oldest host order still waiting**, if the Accepted matches it: book, side, quantity,
+  price and time in force. A waiting host order passed over this way never went out, and becomes
+  `UNSENT`.
+- **Otherwise the trigger's order**, filed from the Accepted and marked `by_trigger`.
+
+Either way, its fills follow as for any other order, including replies that arrive after the
+take-back. Two cases are worth knowing:
+- A Rejected reply carries only the token. It goes to the oldest waiting host order if there is
+  one, and otherwise to the trigger.
+- A trigger order identical to a waiting host order may be told apart the wrong way round. That
+  is harmless to the books, but the `by_trigger` marks may be swapped.
+
+Fills are filed once per execution number, so a login that asks for messages already read does
+not count a fill twice.
 
 Every OUCH reply is also kept in order in `replies`. Replies for other tokens the session did not
 send in this run, replayed after a login, are kept there but change no order.

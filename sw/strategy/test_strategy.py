@@ -62,6 +62,7 @@ class Loop:
     session: OrderSession
     market: MarketBook
     runner: Runner
+    lifter: BboLifter
     fills_seen: int = 0
     updates: list[Update] = field(default_factory=list)
 
@@ -110,8 +111,9 @@ def loop(orders: int, earlier: bool = False) -> Loop:
     lifter = BboLifter([Book(7, orders=orders)])
     controller = Controller(T2t(lab.card))
     framers = {0: lambda packet: client.stamped_frame(packet, TOKEN)}
-    runner = Runner(lifter, controller, framers, Card(flows_up=frozenset({0})))
-    looped = Loop(lab, players, session, market, runner)
+    card = Card.of(controller.t2t, frozenset({0}), market.instruments)
+    runner = Runner(lifter, controller, framers, lambda: card)
+    looped = Loop(lab, players, session, market, runner, lifter)
     session.login()
     session.hand_off(lab.nic.flows(), 0)
     looped.step(300)  # the directory, the states and the market maker's quotes
@@ -133,7 +135,8 @@ def test_the_full_loop_in_mock_mode() -> None:
     card_orders = [o for o in lp.session.orders.values() if o.by_trigger]
     assert len(card_orders) == 2 and all(o.status is OrderStatus.DONE for o in card_orders)
     assert [(f.quantity, f.price) for f in lp.session.fills] == [(1, 999), (1, 999)]
-    assert t2t.credit(0) == 0 and lp.runner.strategy.filled == {7: 2}  # type: ignore[attr-defined]
+    assert t2t.credit(0) == 0 and lp.lifter.filled == {7: 2}
+    assert lp.lab.exchange.stats.throttle_breaches == 0
     tokens = lp.lab.exchange.engine.tokens["CARD01"]
     assert len(tokens) == 2 and {o.token for o in card_orders} == tokens
     assert lp.lab.exchange.engine.positions["CARD01"][7].quantity == 2
@@ -154,8 +157,9 @@ def test_replayed_orders_of_an_earlier_run_are_not_taken_for_the_cards() -> None
     lp.step(100)
     lp.session.take_back()
     lp.session.logout()
-    lp.session.next_sequence = 1  # as after a restart: the whole day again
+    lp.session.next_sequence = 1  # a login that asks for the whole day again
     lp.session.login(client=new_client(lp.lab))
+    assert len(lp.session.fills) == 1  # the replayed execution is not filed twice
     old = f"{10**9:014d}"
     accepted = [m for m in lp.session.replies if m.name == "order_accepted"]
     assert [m.text("order_token") for m in accepted].count(old) == 2  # once per login
@@ -181,7 +185,7 @@ def test_the_runner_rearms_and_refuses_bad_rule_sets() -> None:
     lp.runner.on_update(Update("state", 7, 0, 0), lp.market)  # back to continuous: re-armed
     assert ctl.t2t.credit(0) == 2
     lifter = BboLifter([Book(7, flow=1)])  # flow 1 is not up on the card
-    runner = Runner(lifter, ctl, lp.runner.framers, Card(flows_up=frozenset({0})))
+    runner = Runner(lifter, ctl, lp.runner.framers, lambda: Card(flows_up=frozenset({0})))
     runner.on_update(top_update(), market_with(998, 1002))
     ((_, problems),) = runner.refused
     assert runner.applied == 0 and [str(p) for p in problems] == [
@@ -198,3 +202,39 @@ def test_a_host_order_after_card_fires_gets_the_next_token() -> None:
     lp.step(100)
     assert int(manual.token) == int(fired.token) + 1 and manual.status is OrderStatus.LIVE
     lp.session.take_back()  # the card's counter agrees with the session
+
+
+def test_a_trigger_order_between_a_host_order_and_its_send_is_told_apart() -> None:
+    lp = loop(orders=1)
+    real_send = lp.session.client.send_order
+
+    def fire_first(payload: bytes, with_token: bool = True) -> None:
+        lp.players.enter(lp.lab.t, 7, "S", 1, 999)  # the trigger fires on this before ...
+        while lp.runner.controller.t2t.credit(0):
+            lp.lab.step()
+        real_send(payload, with_token)  # ... the host's frame goes out
+
+    lp.session.client.send_order = fire_first  # type: ignore[method-assign]
+    manual = lp.session.enter(7, "B", 1, 900)
+    assert manual.token == ""  # not known until the exchange accepts it
+    lp.step(100)
+    (fired,) = [o for o in lp.session.orders.values() if o.by_trigger]
+    assert (fired.token, fired.price, fired.status) == (f"{1:014d}", 1000, OrderStatus.DONE)
+    assert (manual.token, manual.price, manual.status) == (f"{2:014d}", 900, OrderStatus.LIVE)
+    assert not manual.by_trigger and lp.session.orders[manual.token] is manual
+
+
+def test_a_lost_host_order_and_rejects_on_the_card() -> None:
+    lp = loop(orders=0)
+    real_send = lp.session.client.send_order
+    lp.session.client.send_order = lambda payload, with_token=True: None  # type: ignore[method-assign]
+    lost = lp.session.enter(7, "B", 1, 900)  # cut short: never on the line
+    lp.session.client.send_order = real_send  # type: ignore[method-assign]
+    second = lp.session.enter(7, "B", 2, 901)
+    lp.step(100)
+    assert lost.status is OrderStatus.UNSENT and (second.token, second.status) == (
+        f"{1:014d}", OrderStatus.LIVE,
+    )  # fmt: skip
+    rejected = lp.session.enter(12345, "B", 1, 900)  # a book the exchange does not know
+    lp.step(100)
+    assert rejected.status is OrderStatus.REJECTED and rejected.token == f"{2:014d}"

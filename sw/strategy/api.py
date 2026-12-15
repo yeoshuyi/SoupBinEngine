@@ -8,7 +8,7 @@ strategy only moves the limits, so its speed is not on the hot path.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
@@ -39,15 +39,16 @@ class Book:
     flow: int = 0
     edge: int = 0  # buy offers at least this far under the BBO mid
     quantity: int = 1
-    orders: int = 1  # orders it may fill in all; each fill uses one
+    orders: int = 1  # orders the card may send per trading phase; each sent uses one
 
 
 @dataclass
 class BboLifter:
     """Buy any new offer at or under the BBO mid less an edge, re-centred as the BBO moves.
 
-    A rule's credits are the book's whole budget; the runner applies with `keep_spent`, so a
-    re-centred rule carries on with what the card has left."""
+    A rule's credits are the book's budget; the runner applies with `keep_spent`, so a
+    re-centred rule carries on with what the card has left. The rule re-arms when the book
+    returns to continuous trading, which starts a new budget."""
 
     books: list[Book]
     globals: Globals = field(default_factory=lambda: Globals(arm_all=True))
@@ -91,12 +92,16 @@ class BboLifter:
 
 @dataclass
 class Runner:
-    """Feeds a strategy and puts its rule sets on the block: refused ones are kept, with why."""
+    """Feeds a strategy and puts its rule sets on the block.
+
+    `card` says what the card can take at the moment (the flows it owns change with hand-offs).
+    A refused rule set is kept in `refused` with the reasons, and the card carries on with the
+    last one applied."""
 
     strategy: Strategy
     controller: Controller
     framers: Mapping[int, Framer]
-    card: Card
+    card: Callable[[], Card]
     applied: int = 0
     refused: list[tuple[RuleSet, list[Problem]]] = field(default_factory=list)
 
@@ -110,7 +115,7 @@ class Runner:
     def _put(self, rules: RuleSet | None) -> None:
         if rules is None:
             return
-        problems = validate(rules, self.card)
+        problems = validate(rules, self.card())
         if problems:
             self.refused.append((rules, problems))
             return

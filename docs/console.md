@@ -37,7 +37,7 @@ refused ones too.
 | `Unkill(confirm)` | Clears KILL; `confirm` must be the typed text `CLEAR KILL`. |
 | `DisarmAll` | Takes every rule's credits. |
 | `ApplyRules(rules)` | A fixed rule set in place of the strategy. A set that fails validation changes nothing: the result is its problems. A set without a watchdog gets the runtime's; one with a watchdog no longer than the heartbeat period is refused. |
-| `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. Off disarms every rule, so nothing trades at a limit the strategy no longer moves. On puts its rules back at once, from the current books and with a new budget, in place of any fixed set. |
+| `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. Off disarms every rule, so nothing trades at a limit the strategy no longer moves. On puts its rules back at once, from the current books and with a new budget, in place of any fixed set; a book not in continuous trading stays disarmed until it is. If the rules are refused (a flow down, no two-sided book), the strategy stays off, the rules on the block stay as they were, and the command fails with the reasons. |
 | `SetBot(name, enabled, rate_hz)` | Switches a bot, or changes its rate. A refused command changes nothing. |
 | `PlayerOrder(...)` | A manual order from the other player, entered at the exchange. |
 | `SessionOrder(partition, ...)`, `SessionCancel` | An order of our own through a partition's session, through the card when it owns the connection. |

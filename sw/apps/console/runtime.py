@@ -24,7 +24,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 
-from sw.apps.t2tctl.control import Controller, RuleStats
+from sw.apps.t2tctl.control import CONTINUOUS, Controller, RuleStats
 from sw.apps.t2tctl.host import HostExecutor
 from sw.apps.t2tctl.image import Card, Problem, compile_image, validate
 from sw.apps.t2tctl.ruleset import Globals, RuleSet
@@ -416,9 +416,10 @@ class Runtime:
         self._thread.start()
 
     def stop(self) -> None:
-        if self._thread is not None:
+        thread = self._thread  # read once: a failing loop clears it from its own thread
+        if thread is not None:
             self._stop.set()
-            self._thread.join()
+            thread.join()
             self._thread = None
 
     def _loop(self, speed: float) -> None:
@@ -591,16 +592,29 @@ class Runtime:
         """Off disarms every rule, so nothing trades at a limit the strategy no longer moves.
         On puts its rules back from the current books, with a new budget."""
         if on and not self.strategy_on:
-            self.strategy_on = True
+            applied = self.runner.applied
             self.lifter.limits.clear()  # every book's limit is new
             for spec in self.config.instruments:
                 top = Update("add", spec.order_book_id, 0, 0, top_changed=True)
                 self.runner.on_update(top, self.market)
-            self.controller.rearm()
+            if self.runner.applied == applied:  # refused, or no book to trade: nothing changed
+                why = self.runner.refused[-1][1] if self.runner.refused else []
+                reasons = "; ".join(p.message for p in why) or "no book has a two-sided market"
+                raise ConsoleError(f"the strategy's rules were refused: {reasons}")
+            self.strategy_on = True
+            image = self.controller.image
+            assert image is not None
+            for i, rule in enumerate(image.ruleset.rules):  # a new budget, only where it trades
+                live = self._continuous(rule.order_book_id)
+                self.controller.t2t.set_credit(i, rule.credits if live else 0)
         elif not on:
             self.strategy_on = False
             self.controller.disarm_all()
         self._log(f"strategy {'on' if on else 'off'}")
+
+    def _continuous(self, order_book_id: int) -> bool:
+        inst = self.market.instruments.get(order_book_id)
+        return inst is not None and inst.state == CONTINUOUS
 
     def _session(self, partition: int) -> OrderSession:
         if not 0 <= partition < len(self.sessions):

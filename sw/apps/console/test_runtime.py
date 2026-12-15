@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
+from dataclasses import replace
 
 import pytest
 
@@ -24,6 +25,7 @@ from sw.apps.console.runtime import (
     SetStrategy,
     Unkill,
 )
+from sw.apps.t2tctl.image import Card
 from sw.apps.t2tctl.ruleset import Globals, Order, Rule, RuleSet
 from sw.hal.t2t import Reason
 from tools.mock_titan.engine import IOC
@@ -266,3 +268,34 @@ def test_modes_and_executors_it_cannot_run() -> None:
         Runtime(Config(mode=Mode.HW))
     with pytest.raises(ConsoleError, match="hw mode"):
         Runtime(Config(executor=ExecutorKind.CARD))
+
+
+def test_the_strategy_stays_off_if_its_rules_are_refused() -> None:
+    rt = quiet()
+    fixed = Rule("fixed", 7, Order("B", 1, 1, IOC), types="A", sides="S", price_max=1, credits=2)
+    rt.submit(ApplyRules(RuleSet((fixed,), Globals(arm_all=True))))
+    rt.step()
+    rt.controller.t2t.set_credit(0, 1)  # one spent
+    real = rt.runner.card
+    rt.runner.card = lambda: Card.of(rt.controller.t2t, frozenset(), rt.market.instruments)
+    ticket = rt.submit(SetStrategy(True))  # every flow down: the lifter's set is refused
+    rt.step()
+    with pytest.raises(ConsoleError, match="not up on the card"):
+        ticket.wait()
+    assert not rt.strategy_on
+    assert [(r.name, r.credits) for r in rt.controller.rule_stats()] == [("fixed", 1)]  # as it was
+    rt.runner.card = real
+    rt.submit(SetStrategy(True))
+    rt.step()
+    assert rt.strategy_on and cheap_offers(rt, 1) == 1
+
+
+def test_turning_the_strategy_on_arms_only_books_that_trade() -> None:
+    rt = quiet()
+    rt.submit(SetStrategy(False))
+    rt.step()
+    rt.market.instruments[9] = replace(rt.market.instruments[9], state="HALTED")
+    rt.submit(SetStrategy(True))
+    rt.step()
+    credits = {r.name: r.credits for r in rt.controller.rule_stats()}
+    assert credits == {"lift-7": rt.config.orders_per_book, "lift-9": 0}

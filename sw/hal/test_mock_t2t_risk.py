@@ -251,7 +251,7 @@ def test_at_reset_a_flow_sends_at_most_50_orders_a_second() -> None:
     while card.model.cycles - start < second:
         card.feed(add(), idle=100_000)
     sent = [seg for seg, poisoned in card.sent() if not poisoned]
-    assert 45 <= len(sent) <= 50
+    assert len(sent) in (49, 50)  # a full burst of 8, then 41 or 42 more
 
 
 def test_an_order_book_state_message_names_each_entrys_flow() -> None:

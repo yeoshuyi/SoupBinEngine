@@ -148,7 +148,6 @@ class MockT2t:
         self.last_kick = now()
         self.expired = False
         self.locked = list(link())
-        self.lost = [False] * len(self.locked)  # lock lost since the last look, on watched ports
         self.buckets = [Bucket() for _ in range(MAX_FLOWS)]
         self.poisons = Bucket()
         self.poison_limited = False

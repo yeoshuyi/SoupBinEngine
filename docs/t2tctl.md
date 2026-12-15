@@ -61,6 +61,11 @@ sit beside the banks, though, so:
   re-applying a rule set after a trade does not hand the spent credits back. Changing a rule's
   `credits` (to 0, to disarm it) or its `mode` sets its credits afresh.
 
+`apply(image, keep_spent=True)` is for a strategy that moves its limits as the market moves. A
+changed rule with the name of one in the live image starts with its credits less what that rule
+has spent. The card's credit is read just before the entry is disarmed, so orders still in flight
+count. Credits are then a budget per rule name, not per version of the rule.
+
 `apply` refuses an image larger than the block and builds every register word before its first
 write, so a value that does not fit changes nothing.
 

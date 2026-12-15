@@ -368,3 +368,33 @@ def test_the_host_executor_never_sends_a_poisoned_order() -> None:
     sell_three(lab, players, poll)
     assert host.sent == 0 and session.orders == {}
     assert host.block.counts[Reason.POISON_RULE] == 3
+
+
+def test_keep_spent_carries_a_rules_spending_across_a_change() -> None:
+    _, _, session, ctl = lab_with_card()
+    t = ctl.t2t
+    ctl.apply(compile_image(RuleSet((replace(LIFT, credits=5),)), framers(session)))
+    t.set_credit(0, 3)  # two orders sent
+    moved = RuleSet((replace(LIFT, credits=5, price_max=999),))
+    ctl.apply(compile_image(moved, framers(session)), keep_spent=True)
+    assert t.credit(0) == 3
+    t.set_credit(0, 0)  # all five spent
+    more = RuleSet((replace(LIFT, credits=6, price_max=998),))
+    ctl.apply(compile_image(more, framers(session)), keep_spent=True)
+    assert t.credit(0) == 1  # a budget of 6, 5 of it spent
+    renamed = RuleSet((replace(LIFT, name="new", credits=6, price_max=997),))
+    ctl.apply(compile_image(renamed, framers(session)), keep_spent=True)
+    assert t.credit(0) == 6  # a new rule starts afresh
+    ctl.apply(compile_image(moved, framers(session)))
+    assert t.credit(0) == 5  # without keep_spent, the configured credits
+
+
+def test_keep_spent_follows_a_rule_to_another_entry() -> None:
+    _, _, session, ctl = lab_with_card()
+    t = ctl.t2t
+    other = replace(LIFT, name="other", order_book_id=9, credits=4)
+    ctl.apply(compile_image(RuleSet((other, replace(LIFT, credits=5))), framers(session)))
+    t.set_credit(1, 2)  # LIFT, at entry 1, spent three
+    moved = RuleSet((replace(LIFT, credits=5, price_max=999),))  # now at entry 0
+    ctl.apply(compile_image(moved, framers(session)), keep_spent=True)
+    assert [t.credit(0), t.credit(1)] == [2, 0]

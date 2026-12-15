@@ -6,13 +6,14 @@ from __future__ import annotations
 import pytest
 
 from sw.apps.t2tsession.session import (
+    HOST_TOKENS,
     OrderSession,
     OrderStatus,
     SessionError,
     SessionState,
     token_text,
 )
-from sw.flow.tcp import Endpoint, TcpClient
+from sw.flow.tcp import Endpoint, TcpClient, TcpError
 from tools.mock_titan.bots import MarketMaker, Players
 from tools.mock_titan.engine import IOC, CancelReason, InstrumentSpec
 from tools.mock_titan.exchange import Account, Exchange
@@ -21,6 +22,11 @@ from tools.mock_titan.lab import T0, Lab
 SPECS = [InstrumentSpec(7, "SIMA", partition=0), InstrumentSpec(9, "SIMB", partition=1)]
 ACCOUNTS = [Account("CARD01", "pw", 0), Account("CARD02", "pw", 1)]
 BASES = (1, 10**12)  # each partition's token range
+
+
+def host_token(partition: int, n: int = 0) -> str:
+    """The n-th token of a host order sent while the card owns the connection."""
+    return token_text(BASES[partition] + HOST_TOKENS + n)
 
 
 def lab_with_market_maker() -> tuple[Lab, Players]:
@@ -69,7 +75,7 @@ def test_two_partitions_trade_through_the_card() -> None:
     settle(lab, sessions)
     tokens = [o.token for o in sent]
     assert len(set(tokens)) == len(tokens) and all(o.by_card for o in sent)
-    assert tokens[:2] == [token_text(2), token_text(BASES[1])]
+    assert tokens[:2] == [host_token(0), host_token(1)]  # the card's counter is the trigger's
     for o in sent:
         assert o.status in (OrderStatus.LIVE, OrderStatus.DONE), o
     owners = {"CARD01": sessions[0], "CARD02": sessions[1]}
@@ -84,7 +90,7 @@ def test_two_partitions_trade_through_the_card() -> None:
     fills = [f for s in sessions for f in s.fills]
     assert len(fills) == 4 and {f.price for f in fills} == {1002}
     engine_tokens = {(owner, token) for owner, token in lab.exchange.engine.orders}
-    assert ("CARD01", token_text(2)) in engine_tokens
+    assert ("CARD01", host_token(0)) in engine_tokens
     assert lab.exchange.stats.duplicate_tokens == 0 and lab.exchange.stats.malformed == 0
     assert lab.cable.stats.rx_crc_errors == 0
 
@@ -115,10 +121,10 @@ def test_cancel_on_the_card_take_back_and_log_in_again() -> None:
     assert resting.status is OrderStatus.DONE and resting.cancel_reason == CancelReason.USER
     s.enter(7, "S", 1, 1100)
     s.take_back()
-    assert s.next_token == 3 and not s.on_card
+    assert s.next_token == 1 and not s.on_card  # no trigger orders: the counter never moved
     third = s.enter(7, "S", 1, 1101)  # the host carries on from the card's counter
     settle(lab, [s])
-    assert third.token == token_text(3) and third.status is OrderStatus.LIVE
+    assert third.token == token_text(1) and third.status is OrderStatus.LIVE
     seen, replies = s.next_sequence, len(s.replies)
     s.logout()  # the exchange cancels the two orders left resting, but says so only on a login
     with pytest.raises(SessionError, match="new client"):
@@ -131,9 +137,9 @@ def test_cancel_on_the_card_take_back_and_log_in_again() -> None:
         CancelReason.SESSION_END,
         CancelReason.SESSION_END,
     ]
-    assert s.enter(7, "S", 1, 1100).token == token_text(4)
+    assert s.enter(7, "S", 1, 1100).token == token_text(2)
     settle(lab, [s])
-    assert [o.token for o in s.live()] == [token_text(4)]
+    assert [o.token for o in s.live()] == [token_text(2)]
 
 
 def test_a_login_replays_what_the_session_missed() -> None:
@@ -162,9 +168,10 @@ def test_a_send_that_fails_takes_no_token() -> None:
     lab.nic.send = real_send  # type: ignore[method-assign]
     order = s.enter(7, "B", 1, 991)
     settle(lab, [s])
-    assert order.token == token_text(1) and order.status is OrderStatus.LIVE
-    assert list(s.orders) == [token_text(1)]
-    s.take_back()  # the card's counter agrees
+    assert order.token == host_token(0) and order.status is OrderStatus.LIVE
+    assert list(s.orders) == [host_token(0)]
+    s.take_back()
+    assert s.next_token == 1  # host orders on the card never touch the counter
 
 
 def test_an_order_whose_send_raises_on_the_host_is_still_filed() -> None:
@@ -188,17 +195,12 @@ def test_an_order_whose_send_raises_on_the_host_is_still_filed() -> None:
         s.login(client=session(lab, 0).client)
 
 
-def test_take_back_raises_if_the_card_stamped_other_tokens() -> None:
+def test_take_back_needs_a_hand_off() -> None:
     lab, _ = lab_with_market_maker()
     s = session(lab, 0)
     s.login()
-    s.hand_off(lab.nic.flows(), 0)
-    with pytest.raises(SessionError, match="take the connection back"):
-        s.logout()
-    s.next_token += 1  # a prediction gone wrong
-    with pytest.raises(SessionError, match="stamped up to 1, not 2"):
+    with pytest.raises(TcpError, match="doesn't own"):
         s.take_back()
-    assert s.next_token == 1 and not s.on_card
 
 
 def test_order_states_from_the_replies() -> None:
@@ -228,3 +230,38 @@ def test_a_bad_password_is_refused() -> None:
         s.login()
     with pytest.raises(SessionError):
         s.enter(9, "B", 1, 1)
+
+
+def test_a_host_order_cut_short_on_the_card_is_found_by_the_next_reply() -> None:
+    lab, _ = lab_with_market_maker()
+    s = session(lab, 0)
+    s.login()
+    s.hand_off(lab.nic.flows(), 0)
+    real = s.client.send_order
+    s.client.send_order = lambda payload, with_token=True: None  # type: ignore[method-assign]
+    lost = s.enter(7, "B", 1, 900)  # a hot frame cut it short: it never went out
+    s.client.send_order = real  # type: ignore[method-assign]
+    later = s.enter(7, "B", 1, 901)
+    settle(lab, [s])
+    assert (lost.token, lost.status) == (host_token(0), OrderStatus.UNSENT)
+    assert (later.token, later.status) == (host_token(0, 1), OrderStatus.LIVE)
+    assert [o.token for o in s.live()] == [later.token]
+
+
+def test_a_cut_order_left_last_is_found_after_the_next_hand_off() -> None:
+    lab, _ = lab_with_market_maker()
+    s = session(lab, 0)
+    s.login()
+    s.hand_off(lab.nic.flows(), 0)
+    real = s.client.send_order
+    s.client.send_order = lambda payload, with_token=True: None  # type: ignore[method-assign]
+    lost = s.enter(7, "B", 1, 900)
+    s.client.send_order = real  # type: ignore[method-assign]
+    settle(lab, [s])
+    s.take_back()
+    assert lost.status is OrderStatus.SENT  # nothing has told yet
+    s.hand_off(lab.nic.flows(), 0)
+    later = s.enter(7, "B", 1, 901)
+    settle(lab, [s])
+    assert (lost.status, later.status) == (OrderStatus.UNSENT, OrderStatus.LIVE)
+    assert [o.token for o in s.live()] == [later.token]

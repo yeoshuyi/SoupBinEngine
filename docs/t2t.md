@@ -9,7 +9,7 @@ this model.
 ## Where it sits
 
 The block has its own 128 KB window of the card's address map, at `0x120000`, after the NIC's
-register window and its eight ring windows. Its 256-byte register block repeats through the
+register window and its eight ring windows. Its 512-byte register block repeats through the
 window. `sw.hal.t2t.T2t` drives it over any bus. `MockNic(flows=N, t2t=True)` puts the model
 there.
 
@@ -18,14 +18,19 @@ there.
 | Register | What it holds |
 |---|---|
 | `id`, `version`, `geometry`, `feed_port` | "T2T1", the map version, the table sizes and log size, and the port the trigger listens to (build parameters) |
-| `ctrl` | `kill` (no trigger at all), `arm_all` (triggers may fire), `deadline_margin` (cycles) |
+| `ctrl` | `arm_all` (triggers may fire), `deadline_margin` (cycles) |
+| `kill` | sticky KILL: `set`; `clear` only with `key` 0xC1EA in the same write; `killed` reads it |
+| `hb`, `hb_timeout` | the host heartbeat: `kick`, `expired`; the watchdog timeout in cycles (0 off) |
+| `bucket_period`, `limits`, `poison_period` | the token buckets and the poison limiter: a token every period cycles (0 off) up to the burst; `max_outstanding` (0 no cap); `disarm_ports` |
+| `risk_status` | `poison_limited`, sticky (write 1 to clear) |
+| `outstanding_cmd`, `outstanding[16]`, `bucket_level[16]` | the host reports a flow's orders done; each flow's outstanding orders and bucket tokens |
 | `flow_mode[16]` | per flow: `confirmed` 0 is speculative, 1 is confirmed |
 | `bank` | `swap` makes the shadow bank active; `active` reads which bank is live |
 | `tbl_addr`, `tbl_wdata`, `tbl_rdata`, `tbl_cursor`, `tbl_status` | the table port (below) |
 | `credit_cmd`, `credit_sel`, `credit` | set or add to an entry's credits at once; read them |
 | `log_head`, `log_tail` | the event log ring: records written, records read (modulo 256) |
 | `mold_next_lo/hi` | the next MoldUDP64 sequence number the feed should carry |
-| `count[16]` | counters by reason (below) |
+| `count[32]` | counters by reason (below) |
 
 ## Tables
 
@@ -74,23 +79,32 @@ decides whether an order goes, never what it says.
 For each message of a feed frame on the feed port, the block does the following:
 
 1. **MoldUDP64.** It skips a message whose sequence number it has already seen
-   (`MOLD_DUPLICATE`). It counts a jump ahead as a gap (`MOLD_GAP`) and carries on from there.
-   A heartbeat ahead of the expected number counts as a gap too.
+   (`MOLD_DUPLICATE`). A jump ahead is a gap (`MOLD_GAP`), and it carries on from there. A
+   heartbeat ahead of the expected number is a gap too. Either one disarms every entry (below).
+   An Order Book State (`O`) message disarms the entries armed on its book.
 2. **Tap.** It reads the Order Book ID of an `A`, `E`, `C`, `D` or `P` message, and compares it
    with the active CAM. The lowest valid entry with that ID whose rule takes the message type is
    the match. Other messages, and books not in the CAM, are not triggers.
-3. **Gates**, in this order. The first that stops the trigger is counted and logged:
+3. **The risk gate.** The first gate that applies stops the trigger, in this order (`GATES` in
+   the model; the contract for the RTL's `risk_gate`):
 
    | Reason | Stops it when |
    |---|---|
-   | `KILL` | `ctrl.kill` is set |
+   | `KILL` | the card is killed |
+   | `WATCHDOG` | the host heartbeat expired and no kick has come since |
    | `DISARMED` | `ctrl.arm_all` is clear |
    | `NO_CREDIT` | the entry has no credits |
    | `NOT_OWNED` | the entry's flow is not the card's |
    | `BAD_TEMPLATE` | the flow's header row is empty |
+   | `OUTSTANDING` | the flow has `max_outstanding` committed orders not yet reported done |
+   | `BUCKET` | the flow's token bucket is empty |
+   | `POISON_RATE` | the poison limiter is empty (this also raises `poison_limited`) |
    | `RULE_MISS` | confirmed mode only: a rule fails |
    | `BUSY` | the order port is still sending a hot frame, of any flow (one MAC sends one frame at a time) |
    | `DEADLINE` | the ingress FCS verdict would come later than the order's last beat minus `deadline_margin` |
+
+   Hard stops come first, then the entry's arming, the flow, the rate limits, the rules, and the
+   line's timing last.
 
 4. **Send.** The order goes out (`FIRED`). On its last beat, it commits if the rules passed and
    the ingress frame's FCS is good (`COMMITTED`). A committed order advances the flow (SEQ, IP
@@ -99,7 +113,43 @@ For each message of a feed frame on the feed port, the block does the following:
    - `POISON_FCS`: the ingress FCS was bad;
    - `BAD_TEMPLATE`: the frame does not belong to its flow, so the stamper poisons it.
 
-   A poisoned order changes nothing: no SEQ, no token, no credit.
+   A committed order also takes a token from its flow's bucket and counts as outstanding until
+   the host reports it done (`T2t.report_done`). A poisoned order changes nothing (no SEQ, no
+   token, no credit) except that it takes a bucket token and a poison token.
+
+### Risk controls
+
+- **KILL** is sticky. A write of 0, or `clear` without the key, leaves it set.
+- **The watchdog.** With `hb_timeout` set, the card expects a `kick` at least that often. When
+  one is late, the watchdog expires at last kick + timeout. Every entry is disarmed, and the
+  `WATCHDOG` gate stops triggers until the next kick. Re-arming (credits) is the host's job.
+- **Token buckets.** Each flow gets a token every `bucket_period` cycles, up to `bucket_burst`.
+  A hot frame takes one. Raising the burst adds no tokens; only time does.
+- **The poison limiter** works the same way on poisoned frames (`poison_period`,
+  `poison_burst`; one a second, burst 4, at reset).
+- **Outstanding orders.** The card cannot tell when the exchange is done with an order, so the
+  host reports it (filled, canceled or rejected) through `outstanding_cmd`.
+
+### Auto-disarm
+
+These events take the credits of the entries they cover. Each is counted and logged; re-arming
+is always the host's.
+
+| Event | Reason | Entries |
+|---|---|---|
+| a MoldUDP64 sequence number already seen (out of order) | `MOLD_DUPLICATE` | all |
+| a jump ahead in sequence, by a message or a heartbeat | `MOLD_GAP` | all |
+| an Order Book State (`O`) message for an armed book | `DISARM_STATE` | that book's armed entries, one record each |
+| block lock lost on a port in `disarm_ports` (port 0 at reset) | `DISARM_LINK` | all |
+| RST or FIN, or a SoupBinTCP End of Session (`Z`), from the exchange on a card-owned flow | `DISARM_SESSION` | that flow's armed entries |
+| the watchdog expiring | `WATCHDOG` | all |
+
+- An `O` message disarms whatever the new state is; the host re-arms if trading continues.
+- The session watch reads the SoupBinTCP packets from the start of each segment's payload.
+- In a record, entry 255 means every entry, and 254 several.
+
+The model brings its timers up to date whenever the host or a frame touches the block. Each
+event is stamped with the cycle it happened in: last kick + timeout for the watchdog.
 
 ### Rules
 
@@ -144,19 +194,18 @@ a given order length and margin.
 
 ## Counters and the log
 
-`count[i]` counts reason `i`:
+`count[i]` counts reason `i` (`sw.hal.t2t.Reason`):
 
-| i | Reason | i | Reason |
-|---|---|---|---|
-| 0 | `FIRED` | 7 | `KILL` |
-| 1 | `COMMITTED` | 8 | `DISARMED` |
-| 2 | `POISON_RULE` | 9 | `RULE_MISS` |
-| 3 | `POISON_FCS` | 10 | `NOT_OWNED` |
-| 4 | `DEADLINE` | 11 | `BAD_TEMPLATE` |
-| 5 | `BUSY` | 12 | `MOLD_DUPLICATE` |
-| 6 | `NO_CREDIT` | 13 | `MOLD_GAP` |
-
-Counters 14 and 15 are spare.
+| i | Reason | i | Reason | i | Reason |
+|---|---|---|---|---|---|
+| 0 | `FIRED` | 8 | `DISARMED` | 16 | `OUTSTANDING` |
+| 1 | `COMMITTED` | 9 | `RULE_MISS` | 17 | `POISON_RATE` |
+| 2 | `POISON_RULE` | 10 | `NOT_OWNED` | 18 | `DISARM_STATE` |
+| 3 | `POISON_FCS` | 11 | `BAD_TEMPLATE` | 19 | `DISARM_LINK` |
+| 4 | `DEADLINE` | 12 | `MOLD_DUPLICATE` | 20 | `DISARM_SESSION` |
+| 5 | `BUSY` | 13 | `MOLD_GAP` | 21 | `LOG_DROP` |
+| 6 | `NO_CREDIT` | 14 | `WATCHDOG` | | |
+| 7 | `KILL` | 15 | `BUCKET` | | |
 
 Every trigger, sent or stopped, writes a 64-byte record to the log ring (`sw.hal.t2t.LogRecord`).
 A record holds:
@@ -167,18 +216,11 @@ A record holds:
 - the message's price and quantity;
 - the SEQ the order carried, and the credits left.
 
-When the ring is full, new records are dropped, not written over older ones. `T2t.read_log()`
+Disarm events write a record too, with the event's cycle as its start. When the ring is full,
+new records are dropped, not written over older ones, and counted as `LOG_DROP`. `T2t.read_log()`
 reads the records written since the last call and moves `log_tail`.
 
-## Not yet in the model
+## Not in the model
 
-The risk gate comes next, with these parts:
-- sticky KILL;
-- the host heartbeat watchdog;
-- a per-flow token bucket;
-- a limit on orders outstanding;
-- the poison-rate limiter;
-- auto-disarm on `O`, link loss, Mold gaps and session ends.
-
-The gate's precedence is part of that work. The model sends a hot frame at once and does not
-model it cutting short a host frame on the line, so `preemptions` stays 0.
+The model sends a hot frame at once and does not model it cutting short a host frame on the
+line, so `preemptions` stays 0.

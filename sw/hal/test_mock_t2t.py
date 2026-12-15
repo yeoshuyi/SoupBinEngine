@@ -277,9 +277,10 @@ def test_gates_and_what_does_not_trigger() -> None:
     card = Card(credits=5, rule=Rule(type_mask=1 << TAPS[ord("A")].bit))
     card.feed(executed_with_price(100), add(obid=OBID + 1))  # type not taken; other book
     assert card.sent() == [] and sum(card.t2t.counters().values()) == 0
-    card.t2t.regs.update("ctrl", kill=1)
+    card.t2t.kill()
     card.feed(add())
-    card.t2t.regs.update("ctrl", kill=0, arm_all=0)
+    card.t2t.unkill()
+    card.t2t.regs.update("ctrl", arm_all=0)
     card.feed(add())
     card.t2t.regs.update("ctrl", arm_all=1)
     card.flows.take_back(0)
@@ -332,16 +333,22 @@ def test_the_fcs_deadline() -> None:
     assert len(late.sent()) == 1
 
 
-def test_moldudp64_duplicates_and_gaps() -> None:
+def test_moldudp64_duplicates_and_gaps_disarm_everything() -> None:
     card = Card(credits=5)
     card.feed(add(), sequence=1)
-    card.feed(add(), sequence=1)  # the same packet again: no second order
+    card.feed(add(), sequence=1)  # the same sequence again: out of order, so disarm
     assert len(card.sent()) == 1 and card.t2t.counters()[Reason.MOLD_DUPLICATE] == 1
-    card.feed(add(), sequence=5)  # 2..4 went missing
-    assert len(card.sent()) == 1 and card.t2t.counters()[Reason.MOLD_GAP] == 1
-    assert card.t2t.mold_next() == 6
+    assert card.t2t.credit(0) == 0
+    card.t2t.set_credit(0, 5)  # re-arming is the host's
+    card.feed(add(), sequence=5)  # 2..4 went missing: disarm, then this message finds no credit
+    assert card.sent() == [] and card.t2t.counters()[Reason.MOLD_GAP] == 1
+    assert card.t2t.mold_next() == 6 and card.t2t.counters()[Reason.NO_CREDIT] == 1
     card.feed(sequence=9)  # a heartbeat ahead: a gap too
     assert card.t2t.mold_next() == 9 and card.t2t.counters()[Reason.MOLD_GAP] == 2
+    reasons = [r.reason for r in card.t2t.read_log()]
+    assert reasons == [
+        Reason.COMMITTED, Reason.MOLD_DUPLICATE, Reason.MOLD_GAP, Reason.NO_CREDIT, Reason.MOLD_GAP,
+    ]  # fmt: skip
 
 
 def test_the_shadow_bank_changes_nothing_until_the_swap() -> None:

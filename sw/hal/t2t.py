@@ -53,8 +53,20 @@ class Reason(IntEnum):
     RULE_MISS = 9  # confirmed: a rule failed, nothing went out
     NOT_OWNED = 10  # the card does not own the entry's flow
     BAD_TEMPLATE = 11  # no header row, or a frame not of its flow (the stamper poisons it)
-    MOLD_DUPLICATE = 12  # a message already seen
-    MOLD_GAP = 13  # messages went missing before this one
+    MOLD_DUPLICATE = 12  # a sequence number already seen: out of order, disarms all entries
+    MOLD_GAP = 13  # messages went missing before this one: disarms all entries
+    WATCHDOG = 14  # the host heartbeat stopped: disarms all entries, then stops triggers
+    BUCKET = 15  # the flow's token bucket is empty
+    OUTSTANDING = 16  # the flow has max_outstanding orders not yet reported done
+    POISON_RATE = 17  # the poison limiter is empty
+    DISARM_STATE = 18  # an Order Book State message for an armed book: disarms its entries
+    DISARM_LINK = 19  # a port in disarm_ports lost block lock: disarms all entries
+    DISARM_SESSION = 20  # RST, FIN or SoupBinTCP End of Session on an owned flow: its entries
+    LOG_DROP = 21  # a log record found the ring full
+
+
+ALL_ENTRIES = 0xFF  # a log record's entry for an event that disarms every entry
+KILL_KEY = 0xC1EA
 
 
 # Message types the trigger taps: their bit in a rule's type mask, and where their fields lie
@@ -268,6 +280,35 @@ class T2t:
     def credit(self, entry: int) -> int:
         self.regs.write("credit_sel", entry)
         return self.regs.read("credit")
+
+    def kill(self) -> None:
+        self.regs.write("kill", word("kill", set=1))
+
+    def unkill(self) -> None:
+        self.regs.write("kill", word("kill", clear=1, key=KILL_KEY))
+
+    @property
+    def killed(self) -> bool:
+        return bool(self.regs.read_field("kill", "killed"))
+
+    def kick(self) -> None:
+        """The host heartbeat: the watchdog starts again, and triggers resume if it expired."""
+        self.regs.write("hb", word("hb", kick=1))
+
+    @property
+    def watchdog_expired(self) -> bool:
+        return bool(self.regs.read_field("hb", "expired"))
+
+    def report_done(self, flow: int, orders: int) -> None:
+        """Orders of a flow the exchange has finished with, so they no longer count as
+        outstanding."""
+        self.regs.write("outstanding_cmd", word("outstanding_cmd", flow=flow, done=orders))
+
+    def outstanding(self, flow: int) -> int:
+        return self.regs.read("outstanding", index=flow)
+
+    def bucket_level(self, flow: int) -> int:
+        return self.regs.read("bucket_level", index=flow)
 
     def counters(self) -> dict[Reason, int]:
         return {r: self.regs.read("count", index=r) for r in Reason}

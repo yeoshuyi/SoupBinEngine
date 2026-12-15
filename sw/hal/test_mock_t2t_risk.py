@@ -1,0 +1,207 @@
+"""Tests of the tick-to-trade block's model, risk half: KILL, the watchdog, rate limits, the
+outstanding cap, auto-disarm and the gate's order."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from sw.flow.packet import ACK, FIN, PSH, RST, Segment, build_segment
+from sw.hal.mock_t2t import GATES
+from sw.hal.t2t import ALL_ENTRIES, CamEntry, Reason, Rule, Table, word
+from sw.hal.test_mock_t2t import EXCHANGE_MAC, OBID, Card, P, add
+from sw.proto import itch, soupbintcp
+from sw.proto.model import Value
+
+
+def reasons(card: Card) -> list[Reason]:
+    return [r.reason for r in card.t2t.read_log()]
+
+
+def test_kill_is_sticky() -> None:
+    card = Card(credits=5)
+    card.t2t.kill()
+    card.t2t.regs.write("kill", 0)  # a stray write
+    card.t2t.regs.write("kill", word("kill", clear=1))  # clear without the key
+    card.feed(add())
+    assert card.t2t.killed and card.sent() == [] and reasons(card) == [Reason.KILL]
+    card.t2t.unkill()
+    card.feed(add())
+    assert not card.t2t.killed and len(card.sent()) == 1
+
+
+def test_the_watchdog_disarms_and_stops_triggers_until_kicked() -> None:
+    card = Card(credits=5)
+    card.t2t.regs.write("hb_timeout", 50_000)
+    card.t2t.kick()
+    kicked = card.model.cycles
+    card.feed(add(), idle=40_000)
+    assert len(card.sent()) == 1
+    card.model.cycles = kicked + 60_000
+    assert card.t2t.watchdog_expired and card.t2t.credit(0) == 0
+    (record,) = card.t2t.read_log()[1:]
+    assert (record.reason, record.entry, record.sof) == (
+        Reason.WATCHDOG, ALL_ENTRIES, kicked + 50_000,
+    )  # fmt: skip
+    card.t2t.set_credit(0, 5)  # re-armed, but no heartbeat yet
+    card.feed(add())
+    assert card.sent() == [] and reasons(card) == [Reason.WATCHDOG]
+    card.t2t.kick()
+    card.feed(add())
+    assert len(card.sent()) == 1 and not card.t2t.watchdog_expired
+
+
+def test_each_flow_has_a_token_bucket() -> None:
+    card = Card(credits=10)
+    card.t2t.regs.write("bucket_period", 100_000)
+    card.t2t.regs.update("limits", bucket_burst=2)
+    for _ in range(3):
+        card.feed(add(), idle=1_000)
+    assert len(card.sent()) == 2 and reasons(card)[-1] == Reason.BUCKET
+    assert card.t2t.bucket_level(0) == 0
+    card.model.cycles += 100_000  # one token back
+    assert card.t2t.bucket_level(0) == 1
+    card.feed(add())
+    assert len(card.sent()) == 1
+
+
+def test_the_outstanding_cap_and_the_host_reporting_done() -> None:
+    card = Card(credits=10)
+    card.t2t.regs.update("limits", max_outstanding=2)
+    for _ in range(3):
+        card.feed(add())
+    assert len(card.sent()) == 2 and card.t2t.outstanding(0) == 2
+    assert reasons(card)[-1] == Reason.OUTSTANDING
+    card.t2t.report_done(0, 1)
+    card.feed(add())
+    assert len(card.sent()) == 1 and card.t2t.outstanding(0) == 2
+    card.t2t.report_done(0, 9)  # never below 0
+    assert card.t2t.outstanding(0) == 0
+
+
+def test_the_poison_limiter() -> None:
+    card = Card(credits=10, rule=Rule(price_max=0))  # speculative: every order is poisoned
+    card.t2t.regs.update("limits", poison_burst=2)
+    for _ in range(3):
+        card.feed(add())
+    sent = card.sent()
+    assert len(sent) == 2 and all(poisoned for _, poisoned in sent)
+    assert reasons(card) == [Reason.POISON_RULE, Reason.POISON_RULE, Reason.POISON_RATE]
+    assert card.t2t.regs.read_field("risk_status", "poison_limited")
+    card.t2t.regs.write("risk_status", word("risk_status", poison_limited=1))
+    assert not card.t2t.regs.read_field("risk_status", "poison_limited")
+    card.model.cycles += 161_130_000  # a second: a token back
+    card.feed(add())
+    assert len(card.sent()) == 1
+
+
+def state(obid: int) -> bytes:
+    values: dict[str, Value] = {"timestamp_ns": 1, "order_book_id": obid, "state_name": "CLOSED"}
+    return itch.encode("order_book_state", values)
+
+
+def test_an_order_book_state_message_disarms_its_book() -> None:
+    card = Card(credits=5)
+    card.load(OBID, Rule(), swap=False)
+    card.t2t.write_row(Table.CAM, 1, CamEntry(OBID + 1, 0, 3).words())
+    card.t2t.write_row(Table.RULES, 1, Rule().words())
+    card.t2t.swap()
+    card.t2t.set_credit(1, 3)
+    card.feed(state(OBID))
+    assert (card.t2t.credit(0), card.t2t.credit(1)) == (0, 3)
+    (record,) = card.t2t.read_log()
+    assert (record.reason, record.entry, record.order_book_id, record.msg_type) == (
+        Reason.DISARM_STATE, 0, OBID, ord("O"),
+    )  # fmt: skip
+    card.feed(state(OBID))  # nothing armed on it any more: no event
+    assert card.t2t.read_log() == []
+
+
+def test_losing_lock_on_a_watched_port_disarms_everything() -> None:
+    card = Card(credits=5)
+    card.model.block_lock[1] = False  # SFP1 is not in disarm_ports
+    assert card.t2t.credit(0) == 5
+    card.model.block_lock[1] = True
+    card.model.block_lock[0] = False
+    assert card.t2t.credit(0) == 0 and reasons(card) == [Reason.DISARM_LINK]
+    card.model.block_lock[0] = True
+    card.t2t.set_credit(0, 5)
+    card.t2t.regs.update("limits", disarm_ports=0b10)
+    card.model.block_lock[1] = False
+    assert card.t2t.credit(0) == 0
+
+
+def inbound(flags: int, payload: bytes = b"", flow: int = 0) -> bytes:
+    """A segment from the exchange to the card's flow."""
+    segment = Segment(
+        EXCHANGE_MAC, P.card_mac, P.exchange_ip, P.card_ip, P.session_ports[flow],
+        P.local_ports[flow], 5000, 1000, flags, payload,
+    )  # fmt: skip
+    return build_segment(segment)
+
+
+def test_the_end_of_an_owned_session_disarms_its_entries() -> None:
+    for frame in (
+        inbound(RST),
+        inbound(FIN | ACK),
+        inbound(
+            PSH | ACK, soupbintcp.encode("server_heartbeat") + soupbintcp.encode("end_of_session")
+        ),
+    ):
+        card = Card(credits=5)
+        card.second_flow(OBID + 1)
+        card.model.arrive(0, frame)
+        assert (card.t2t.credit(0), card.t2t.credit(1)) == (0, 5)
+        (record,) = card.t2t.read_log()
+        assert (record.reason, record.entry, record.flow) == (Reason.DISARM_SESSION, 0, 0)
+    card = Card(credits=5)
+    card.model.arrive(0, inbound(PSH | ACK, soupbintcp.encode("server_heartbeat")))
+    card.model.arrive(0, inbound(RST, flow=1))  # flow 1 is not the card's
+    assert card.t2t.credit(0) == 5 and card.t2t.read_log() == []
+
+
+def test_the_gate_order() -> None:
+    card = Card(credits=1, rule=Rule(price_max=0), confirmed=True)
+    card.t2t.regs.update("ctrl", arm_all=0)
+    card.feed(add(price=0))  # one commit first, so the outstanding cap can bite
+    card.t2t.regs.update("ctrl", arm_all=1)
+    card.feed(add(price=0))
+    card.sent()
+    card.t2t.read_log()
+    card.t2t.regs.write("hb_timeout", 10)
+    card.model.cycles += 100  # the watchdog expires: credits go
+    card.t2t.regs.write("hb_timeout", 1 << 30)  # and stays expired until a kick
+    card.t2t.kill()
+    card.t2t.regs.update("ctrl", arm_all=0)
+    card.t2t.regs.update("limits", max_outstanding=1, bucket_burst=0, poison_burst=0)
+    card.t2t.regs.write("bucket_period", 1 << 30)
+    steps: list[Callable[[], object]] = [
+        card.t2t.unkill,
+        card.t2t.kick,
+        lambda: card.t2t.regs.update("ctrl", arm_all=1),
+        lambda: card.t2t.set_credit(0, 5),
+        lambda: card.t2t.report_done(0, 1),
+        lambda: card.t2t.regs.write("bucket_period", 0),  # more burst would add no tokens
+        lambda: card.t2t.regs.write("poison_period", 0),
+    ]
+    seen = []
+    for step in [lambda: None, *steps]:  # each step lifts the gate that stopped the last try
+        step()
+        card.feed(add(price=1))
+        seen += [r.reason for r in card.t2t.read_log() if r.entry != ALL_ENTRIES]  # no events
+    order = [g for g in GATES if g not in (Reason.NOT_OWNED, Reason.BAD_TEMPLATE)]
+    assert seen == order[: len(seen)] and seen[-1] == Reason.RULE_MISS
+
+
+def test_a_full_log_ring_counts_its_drops() -> None:
+    card = Card(credits=0)
+    for _ in range(130):
+        card.feed(add())
+    assert card.t2t.counters()[Reason.LOG_DROP] == 2
+
+
+def test_an_empty_poison_limiter_raises_its_flag_without_a_poison() -> None:
+    card = Card(credits=5)
+    card.t2t.regs.update("limits", poison_burst=0)
+    card.feed(add())
+    assert card.sent() == [] and reasons(card) == [Reason.POISON_RATE]
+    assert card.t2t.regs.read_field("risk_status", "poison_limited")

@@ -142,6 +142,16 @@ class MockFlowTable:
         f = self.flows[flow]
         return f if f.enable and f.fpga else None
 
+    def inbound(self, frame: bytes) -> int | None:
+        """The card-owned flow a received IPv4/TCP frame belongs to (peer to us), if any."""
+        if len(frame) < PAYLOAD_AT or frame[12:14] != b"\x08\x00" or frame[23] != 6:
+            return None
+        key = frame[30:34] + frame[26:30] + frame[36:38] + frame[34:36]  # as the flow holds it
+        for i, f in enumerate(self.flows):
+            if f.enable and f.fpga and f.key() == key:
+                return i
+        return None
+
     def send(
         self, frame: bytes, stamp: bool, ctr: bool, flow: int, poison: bool
     ) -> tuple[bytes, bool]:

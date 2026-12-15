@@ -21,12 +21,15 @@ console: http://100.73.23.111:8410/?token=Qm8w...
 The page trades, so the server is careful about who reaches it:
 - **Token:** API calls and every POST carry it in an `X-Token` header. Only the page and the
   event stream take it in the query string, since a link and `EventSource` cannot set headers.
-  The page moves the token out of the address bar as it loads.
+  The page moves the token out of the address bar as it loads, and keeps it for the tab, so a
+  reload works.
 - **Host header:** a request whose Host is not the address the server listens on is refused, so
   a page on another site cannot reach it through DNS rebinding. `--allow-host` adds a name, such
   as the machine's MagicDNS name.
-- **Address:** by default it listens on the Tailscale IPv4 only. It will not listen on 0.0.0.0
-  without `--allow-any`: the traffic is plain HTTP.
+- **Address:** by default it listens on the Tailscale IPv4 only. It will not listen on every
+  address (0.0.0.0, `::`, or any other spelling of them) without `--allow-any`, since the traffic
+  is plain HTTP. With it, give `--allow-host` for the name the page is opened by, because no
+  browser sends 0.0.0.0 as its Host.
 
 ## The page
 
@@ -60,14 +63,15 @@ GETs answer JSON. POSTs take a JSON object and answer `{"ok": true, "result": ..
 | `POST /api/order` | the same, with `"partition"` | An order of our own; the result is its token |
 | `POST /api/cancel` | `{"partition", "token"}` | Cancels one of ours |
 | `POST /api/rules` | `{"rules": <rule set JSON>}` | A fixed rule set ([format](t2tctl.md)) |
-| `POST /api/reset` | `{"seed", "executor": "model" \| "host"}` | A new runtime |
+| `POST /api/reset` | `{"seed", "executor": "model" \| "host"}` | A new runtime. The old one carries on if the new one cannot be built, and a restart is refused while KILL is set. Snapshot versions carry on from the old runtime's, so the stream follows across it |
 
 Errors:
 - a missing or wrong token, or a foreign Host, gives 403;
 - a bad value gives 400;
 - an unknown path gives 404;
 - a command the runtime refuses gives 409 with its `error`. For a rule set, that includes its
-  `problems`.
+  `problems`;
+- anything else gives 500, and its traceback goes to the server's log.
 
 ## One owner thread
 
@@ -141,8 +145,12 @@ is poisoned, and the poison limiter then holds the fires that would match.
 
 ## Tests
 
-`sw/apps/console/test_server.py` runs the server on localhost: the token rules, the Host check,
-the commands, rule sets, the stream and its resume, and where it listens.
+`sw/apps/console/test_server.py` runs the server on localhost. It covers:
+- the token rules and the Host check;
+- the commands, rule sets and restarts, refused ones included;
+- the stream: its resume, its keep-alives, a restart, and shutdown ending it;
+- a log without the token;
+- where it listens.
 
 `sw/apps/console/test_runtime.py` runs the loop headless:
 - 60 s of model time with the bots on: tokens unique, the throttle never exceeded, every fill

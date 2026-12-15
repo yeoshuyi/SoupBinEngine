@@ -88,7 +88,8 @@ PAGE = """<!DOCTYPE html>
 </div>
 <script>
 "use strict";
-const token = new URLSearchParams(location.search).get("token") || "";
+const token = new URLSearchParams(location.search).get("token") || sessionStorage.getItem("token") || "";
+sessionStorage.setItem("token", token);  // a reload in this tab keeps working
 history.replaceState(null, "", location.pathname);  // keep the token out of the history and the address bar
 const $ = id => document.getElementById(id);
 let last = null;
@@ -154,19 +155,7 @@ function draw(snap) {
   const ct = $("counters"); ct.replaceChildren();
   for (const [k, v] of snap.counters) { const tr = ct.insertRow(); cell(tr, k, "mono"); cell(tr, v, "num"); }
 
-  const bt = $("bots"); bt.replaceChildren();
-  header(bt, ["bot", "kind", "on", "rate (Hz)", "actions", "orders", "fills", "traded"]);
-  for (const b of snap.bots) {
-    const tr = bt.insertRow();
-    cell(tr, b.name, "mono"); cell(tr, b.kind);
-    const on = document.createElement("input"); on.type = "checkbox"; on.checked = b.enabled;
-    on.onchange = () => post("/api/bot", {name: b.name, enabled: on.checked});
-    tr.insertCell().appendChild(on);
-    const rate = document.createElement("input"); rate.type = "number"; rate.min = "0.1"; rate.step = "0.1"; rate.value = b.rate_hz;
-    rate.onchange = () => post("/api/bot", {name: b.name, rate_hz: Number(rate.value)});
-    tr.insertCell().appendChild(rate);
-    for (const v of [b.actions, b.orders, b.fills, b.traded]) cell(tr, v, "num");
-  }
+  drawBots(snap.bots);
 
   const et = $("exchange"); et.replaceChildren();
   for (const [k, v] of snap.exchange) {
@@ -178,6 +167,35 @@ function draw(snap) {
   $("actions").replaceChildren(...snap.actions.slice().reverse().map(([t, text]) => {
     const d = document.createElement("div"); d.textContent = `${seconds(t)}  ${text}`; return d; }));
   $("errors").replaceChildren(...snap.errors.map(text => { const d = document.createElement("div"); d.textContent = text; return d; }));
+}
+
+// The bot rows are built once and updated in place: rebuilt on every snapshot, a box being typed
+// in would be replaced under the cursor.
+const botRows = new Map();
+function drawBots(bots) {
+  const bt = $("bots");
+  if (botRows.size !== bots.length || !bots.every(b => botRows.has(b.name))) {
+    bt.replaceChildren(); botRows.clear();
+    header(bt, ["bot", "kind", "on", "rate (Hz)", "actions", "orders", "fills", "traded"]);
+    for (const b of bots) {
+      const tr = bt.insertRow();
+      cell(tr, b.name, "mono"); cell(tr, b.kind);
+      const on = document.createElement("input"); on.type = "checkbox";
+      on.onchange = () => post("/api/bot", {name: b.name, enabled: on.checked});
+      tr.insertCell().appendChild(on);
+      const rate = document.createElement("input"); rate.type = "number"; rate.min = "0.01"; rate.max = "1000"; rate.step = "any";
+      rate.onchange = () => post("/api/bot", {name: b.name, rate_hz: Number(rate.value)});
+      tr.insertCell().appendChild(rate);
+      const counts = [cell(tr, "", "num"), cell(tr, "", "num"), cell(tr, "", "num"), cell(tr, "", "num")];
+      botRows.set(b.name, {on, rate, counts});
+    }
+  }
+  for (const b of bots) {
+    const row = botRows.get(b.name);
+    if (document.activeElement !== row.on) row.on.checked = b.enabled;
+    if (document.activeElement !== row.rate) row.rate.value = b.rate_hz;
+    [b.actions, b.orders, b.fills, b.traded].forEach((v, i) => { row.counts[i].textContent = v; });
+  }
 }
 
 function bookPanel(b) {

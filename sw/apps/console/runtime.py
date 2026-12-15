@@ -276,7 +276,9 @@ class _Share:
 
 
 class Runtime:
-    def __init__(self, config: Config | None = None) -> None:
+    def __init__(self, config: Config | None = None, versions_from: int = 0) -> None:
+        """`versions_from`: the last snapshot version of a runtime this one replaces, so a
+        stream that follows both never sees the versions go back."""
         self.config = c = config or Config()
         if c.mode is Mode.NETNS:
             raise ConsoleError("netns mode runs the exchange behind a TAP cable (#116)")
@@ -373,7 +375,7 @@ class Runtime:
         self._lock = threading.Lock()
         self._published = threading.Condition()
         self._snapshot: Snapshot | None = None
-        self._version = 0
+        self._version = versions_from
         self._steps = 0
         self._next_beat = self.lab.t
         self._thread: threading.Thread | None = None
@@ -431,6 +433,16 @@ class Runtime:
             self._stop.set()
             thread.join()
             self._thread = None
+            self._refuse_waiting()
+
+    def _refuse_waiting(self) -> None:
+        """Nothing runs the commands still queued, or any that come: fail them now."""
+        with self._lock:
+            self._failed = True
+            waiting, self._commands = list(self._commands), deque()
+        for ticket in waiting:
+            ticket.error = ConsoleError("the runtime stopped")
+            ticket.done.set()
 
     def _loop(self, speed: float) -> None:
         wall0, t0 = time.monotonic(), self.lab.t
@@ -442,12 +454,7 @@ class Runtime:
                     time.sleep(ahead)
         except Exception as e:  # the loop is dead: say so, and fail what is still waiting
             self._error(f"the runtime stopped: {type(e).__name__}: {e}")
-            with self._lock:
-                self._failed = True
-                waiting, self._commands = list(self._commands), deque()
-            for ticket in waiting:
-                ticket.error = ConsoleError("the runtime stopped")
-                ticket.done.set()
+            self._refuse_waiting()
             self._thread = None
             self._publish()
 

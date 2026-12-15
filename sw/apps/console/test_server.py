@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import threading
+import time
 from collections.abc import Iterator
 
 import pytest
@@ -81,8 +83,17 @@ def test_api_calls_take_the_token_in_the_header_only(server: Server) -> None:
 
 
 def test_a_foreign_host_header_is_refused(server: Server) -> None:
-    for path in ("/api/snapshot", f"/?token={TOKEN}", f"/api/stream?token={TOKEN}"):
-        assert status_of(server, path, host="attacker.example") == 403
+    port = server.server_address[1]
+    for host in ("attacker.example", f"127.0.0.1:{port + 1}", "127.0.0.1.attacker.example"):
+        for path in ("/api/snapshot", f"/?token={TOKEN}", f"/api/stream?token={TOKEN}"):
+            assert status_of(server, path, host=host) == 403, (host, path)
+    assert status_of(server, f"/?token={TOKEN}", host=f"127.0.0.1:{port}") == 200
+    assert status_of(server, f"/?token={TOKEN}", host="127.0.0.1") == 200
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.putrequest("GET", f"/?token={TOKEN}", skip_host=True)  # no Host at all
+    conn.endheaders()
+    assert conn.getresponse().status == 403
+    conn.close()
     assert call(server, "POST", "/api/kill", {}, host="attacker.example")[0] == 403
     assert not runtime(server).controller.t2t.killed
 
@@ -119,7 +130,16 @@ def test_simulator_controls(server: Server) -> None:
     assert call(server, "POST", "/api/reset", {"seed": 9, "executor": "host"})[0] == 200
     assert runtime(server) is not first and runtime(server).config.seed == 9
     assert runtime(server).config.executor.value == "host"
+
+
+def test_a_refused_restart_leaves_the_console_running(server: Server) -> None:
+    before = runtime(server)
     assert call(server, "POST", "/api/reset", {"seed": 9, "executor": "card"})[0] == 409
+    assert runtime(server) is before and server.console.config.executor.value == "model"
+    assert call(server, "POST", "/api/kill", {})[0] == 200  # it still takes commands
+    status, answer = call(server, "POST", "/api/reset", {"seed": 9, "executor": "model"})
+    assert status == 409 and "KILL" in str(answer)  # a restart must not clear KILL
+    assert runtime(server) is before and before.controller.t2t.killed
 
 
 def test_rule_sets_from_the_page(server: Server) -> None:
@@ -213,3 +233,76 @@ def test_a_quiet_stream_keeps_alive_without_repeating_itself(server: Server) -> 
     assert line == ": keep-alive", line
     conn.close()
     assert first == runtime(server).snapshot().version
+
+
+def open_stream(
+    srv: Server, last: int | None = None
+) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+    port = srv.server_address[1]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    headers = {"Host": f"127.0.0.1:{port}"}
+    if last is not None:
+        headers["Last-Event-ID"] = str(last)
+    conn.request("GET", f"/api/stream?token={TOKEN}", headers=headers)
+    return conn, conn.getresponse()
+
+
+def test_the_stream_carries_on_across_a_restart(server: Server) -> None:
+    conn, r = open_stream(server)
+    seen, _ = read_event(r)
+    assert call(server, "POST", "/api/reset", {"seed": 4, "executor": "model"})[0] == 200
+    started = time.monotonic()
+    after, snap = read_event(r)  # the new runtime's versions go on from the old one's
+    assert after > seen and time.monotonic() - started < 2.0
+    assert snap["version"] == after
+    conn.close()
+
+
+def test_a_bad_last_event_id_starts_from_the_beginning(server: Server) -> None:
+    port = server.server_address[1]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request(
+        "GET", f"/api/stream?token={TOKEN}",
+        headers={"Host": f"127.0.0.1:{port}", "Last-Event-ID": "abc"},
+    )  # fmt: skip
+    first, _ = read_event(conn.getresponse())
+    assert first > 0
+    conn.close()
+
+
+def test_shutdown_ends_open_streams_and_the_log_keeps_the_token_out(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    console = Console(Config(seed=3), speed=10)
+    srv = make_server(console, "127.0.0.1", 0, TOKEN)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        conn, r = open_stream(srv)
+        read_event(r)
+        srv.shutdown()
+        started = time.monotonic()
+        while r.readline():  # the server ends the stream
+            assert time.monotonic() - started < 3.0
+        conn.close()
+    finally:
+        srv.server_close()
+        console.close()
+    err = capfd.readouterr().err
+    assert "/api/stream" in err and TOKEN not in err
+
+
+def test_a_garbled_request_is_logged_without_a_traceback(
+    server: Server, capfd: pytest.CaptureFixture[str]
+) -> None:
+    with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5) as s:
+        s.sendall(b"GARBAGE\r\n\r\n")
+        s.recv(1024)
+    time.sleep(0.2)
+    assert "Traceback" not in capfd.readouterr().err
+
+
+def test_every_spelling_of_every_address_is_refused() -> None:
+    for host in ("0", "0.0.0.0", "::"):
+        with pytest.raises(ConsoleError, match="allow-any"):
+            prepare(["--host", host])

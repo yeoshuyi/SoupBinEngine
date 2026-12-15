@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import ipaddress
 import json
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -30,6 +33,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from sw.apps.t2tctl.ruleset import RuleSet
+from sw.apps.t2tsession.session import SessionError
+from sw.flow.tcp import TcpError
+from sw.hal.t2t import T2tError
 
 from .page import PAGE
 from .runtime import (
@@ -168,14 +174,20 @@ class Console:
         self.runtime.start(self.speed)
 
     def reset(self, seed: int, executor: ExecutorKind) -> None:
+        """A new runtime in place of the running one, which carries on if the new one cannot be
+        built. Refused while KILL is set: a restart must not clear it without the confirmation."""
         with self.lock:
-            self.runtime.stop()
-            self.config = Config(
+            old = self.runtime
+            if old.snapshot().killed:
+                raise ConsoleError("clear KILL before a restart")
+            config = Config(
                 mode=self.config.mode, executor=executor, seed=seed,
                 instruments=self.config.instruments, accounts=self.config.accounts,
             )  # fmt: skip
-            self.runtime = Runtime(self.config)
-            self.runtime.start(self.speed)
+            new = Runtime(config, versions_from=old.snapshot().version)
+            old.stop()
+            self.config, self.runtime = config, new
+            new.start(self.speed)
 
     def close(self) -> None:
         self.runtime.stop()
@@ -253,10 +265,11 @@ def make_server(
                 self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             except (BadRequest, json.JSONDecodeError) as e:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
-            except ConsoleError as e:
+            except (ConsoleError, SessionError, TcpError, T2tError) as e:  # refused
                 self._json(HTTPStatus.CONFLICT, {"error": str(e)})
-            except Exception as e:  # the session or the driver refused it
-                self._json(HTTPStatus.CONFLICT, {"error": f"{type(e).__name__}: {e}"})
+            except Exception as e:
+                traceback.print_exc()
+                self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"{type(e).__name__}: {e}"})
 
         def _stream(self) -> None:
             """Server-sent events: one `snapshot` event per new snapshot, its version as the id.
@@ -267,7 +280,8 @@ def make_server(
             self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.close_connection = True
-            seen = int(self.headers.get("Last-Event-ID") or 0)
+            last = self.headers.get("Last-Event-ID") or ""
+            seen = int(last) if last.isdigit() else 0
             try:
                 while not server.closing.is_set():
                     snap = console.runtime.wait_snapshot(seen, STREAM_WAIT)
@@ -305,7 +319,8 @@ def make_server(
 
         def log_message(self, format: str, *args: object) -> None:
             # The default line has the query string, which can carry the token.
-            sys.stderr.write(f"{self.address_string()} {self.command} {urlsplit(self.path).path}\n")
+            path = urlsplit(getattr(self, "path", "")).path  # none if the request line was bad
+            sys.stderr.write(f"{self.address_string()} {getattr(self, 'command', '-')} {path}\n")
 
         def _json(self, code: HTTPStatus, body: dict[str, object]) -> None:
             self._send(code, "application/json", json.dumps(body).encode())
@@ -317,7 +332,11 @@ def make_server(
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none';"
+                " form-action 'none'",
+            )
             self.end_headers()
             self.wfile.write(data)
 
@@ -347,12 +366,17 @@ def prepare(
     )
     parser.add_argument("--host", help="address to listen on (default: the Tailscale IPv4)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--token", help="access token (default: a new random one)")
+    parser.add_argument(
+        "--token", help="access token (default: a new random one; a given one shows in ps)"
+    )
     parser.add_argument(
         "--allow-host", action="append", default=[],
         help="another Host name the page may be opened by, e.g. the MagicDNS name",
     )  # fmt: skip
-    parser.add_argument("--allow-any", action="store_true", help="allow listening on 0.0.0.0")
+    parser.add_argument(
+        "--allow-any", action="store_true",
+        help="allow listening on 0.0.0.0; give --allow-host for the name the page is opened by",
+    )  # fmt: skip
     parser.add_argument("--executor", choices=["model", "host"], default="model")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--speed", type=float, default=1.0, help="model time per real time")
@@ -360,7 +384,7 @@ def prepare(
     host = args.host or pick_host()
     if host is None:
         raise ConsoleError("Tailscale is not up; give --host (127.0.0.1 with an SSH tunnel)")
-    if host in ("0.0.0.0", "::") and not args.allow_any:
+    if _every_address(host) and not args.allow_any:
         raise ConsoleError("refusing to listen on every address without --allow-any")
     console = Console(Config(executor=ExecutorKind(args.executor), seed=args.seed), args.speed)
     token = args.token or secrets.token_urlsafe(16)
@@ -370,6 +394,15 @@ def prepare(
         console.close()
         raise
     return server, f"http://{host}:{server.server_address[1]}/?token={token}"
+
+
+def _every_address(host: str) -> bool:
+    """Whether `host` means every address, however it is spelt ("0", "0.0.0.0", "::")."""
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False  # it will not bind either
+    return any(ipaddress.ip_address(info[4][0]).is_unspecified for info in infos)
 
 
 def main(argv: list[str] | None = None) -> int:

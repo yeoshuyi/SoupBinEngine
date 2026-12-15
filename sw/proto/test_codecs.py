@@ -106,6 +106,107 @@ def test_ouch_enter_order() -> None:
     assert ouch.decode(ouch.encode("cancel_order", {"order_token": "T1"})).name == "cancel_order"
 
 
+TS = 34_200_000_000_123  # 09:30 and a bit, in nanoseconds
+REPLIES: list[tuple[str, int, dict[str, Value]]] = [
+    (
+        "replace_order",
+        122,
+        {
+            "existing_order_token": "T000000000001",
+            "replacement_order_token": "T000000000002",
+            "quantity": 9,
+            "price": -250,
+            "open_close": 0,
+            "client_account": "ACC",
+            "customer_info": "",
+            "exchange_info": "",
+            "display_quantity": 0,
+            "client_category": 1,
+            "reserved_1": "",
+        },
+    ),
+    (
+        "order_accepted",
+        139,
+        {
+            "timestamp": TS,
+            "order_token": "T000000000001",
+            "order_book_id": 7,
+            "side": "B",
+            "order_id": 0x0102030405060708,
+            "quantity": 5,
+            "price": 12345,
+            "time_in_force": 0,
+            "open_close": 0,
+            "client_account": "ACC",
+            "order_state": 1,
+            "customer_info": "",
+            "exchange_info": "",
+            "pre_trade_quantity": 5,
+            "display_quantity": 0,
+            "client_category": 1,
+            "reserved_1": "",
+        },
+    ),
+    ("order_rejected", 27, {"timestamp": TS, "order_token": "T9", "reject_code": -4}),
+    (
+        "order_canceled",
+        37,
+        {
+            "timestamp": TS,
+            "order_token": "T1",
+            "order_book_id": 7,
+            "side": "S",
+            "order_id": 3,
+            "reason": 1,
+        },
+    ),
+    (
+        "order_executed",
+        54,
+        {
+            "timestamp": TS,
+            "order_token": "T1",
+            "order_book_id": 7,
+            "traded_quantity": 2,
+            "trade_price": 12340,
+            "execution_number": 77,
+            "match_group_number": 5,
+            "deal_source": 1,
+            "match_attributes": 0,
+        },
+    ),
+]
+
+
+@pytest.mark.parametrize(("name", "length", "values"), REPLIES, ids=[r[0] for r in REPLIES])
+def test_ouch_replace_and_server_messages(name: str, length: int, values: dict[str, Value]) -> None:
+    raw = ouch.encode(name, values)
+    assert len(raw) == length
+    assert ouch.decode(raw).name == name and ouch.decode(raw).values == values
+    if "timestamp" in values:
+        assert (
+            raw[1:9] == TS.to_bytes(8, "big")
+            and raw[9:11] == str(values["order_token"])[:2].encode()
+        )
+
+
+def test_ouch_type_bytes() -> None:
+    assert {m.name: m.type for m in ouch.PROTOCOL.messages if m.type} == {
+        "enter_order": "O",
+        "cancel_order": "X",
+        "replace_order": "U",
+        "order_accepted": "A",
+        "order_rejected": "J",
+        "order_canceled": "C",
+        "order_executed": "E",
+    }
+    executed = ouch.encode("order_executed", dict(REPLIES[-1][2]))
+    assert executed[23:27] == (7).to_bytes(4, "big") and executed[35:39] == (12340).to_bytes(
+        4, "big"
+    )
+
+
 def test_soupbin_packets_and_stream_reassembly() -> None:
     login = soupbintcp.encode(
         "login_request",

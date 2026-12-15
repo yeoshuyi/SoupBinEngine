@@ -2,8 +2,9 @@
 // do not edit (run `make gen`).
 //
 // SGX Titan order entry (OUCH, Genium INET data types), carried in SoupBinTCP data packets. The
-// FPGA sends Enter Order; the host also cancels. Replace and the server's responses are added once
-// the layouts are checked against the specification.
+// FPGA sends Enter Order; the host also cancels and replaces. The server answers with Accepted,
+// Rejected, Canceled and Executed. Its Order Replaced message shares Replace's type byte and is
+// left out: this table is keyed by type. All layouts are the Genium INET baseline until checked.
 // Status: unverified; to be checked against SGX Titan OUCH Protocol Specification (layouts are the
 // Genium INET baseline until checked).
 // Offsets are bytes from the start of a message (a typed message has its type byte
@@ -49,5 +50,118 @@ package sgx_titan_ouch_pkg;
     localparam int unsigned CANCEL_ORDER_LEN              = 15;
     localparam int unsigned CANCEL_ORDER_ORDER_TOKEN_OFF  = 1;
     localparam int unsigned CANCEL_ORDER_ORDER_TOKEN_SIZE = 14;
+
+    // replace_order (type 'U'): Replaces an order's quantity and price under a new token.
+    localparam logic [7:0]  REPLACE_ORDER_TYPE                         = 8'h55;
+    localparam int unsigned REPLACE_ORDER_LEN                          = 122;
+    localparam int unsigned REPLACE_ORDER_EXISTING_ORDER_TOKEN_OFF     = 1;
+    localparam int unsigned REPLACE_ORDER_EXISTING_ORDER_TOKEN_SIZE    = 14;
+    localparam int unsigned REPLACE_ORDER_REPLACEMENT_ORDER_TOKEN_OFF  = 15;
+    localparam int unsigned REPLACE_ORDER_REPLACEMENT_ORDER_TOKEN_SIZE = 14;
+    localparam int unsigned REPLACE_ORDER_QUANTITY_OFF                 = 29;
+    localparam int unsigned REPLACE_ORDER_QUANTITY_SIZE                = 8;
+    localparam int unsigned REPLACE_ORDER_PRICE_OFF                    = 37;
+    localparam int unsigned REPLACE_ORDER_PRICE_SIZE                   = 4;
+    localparam int unsigned REPLACE_ORDER_OPEN_CLOSE_OFF               = 41;
+    localparam int unsigned REPLACE_ORDER_OPEN_CLOSE_SIZE              = 1;
+    localparam int unsigned REPLACE_ORDER_CLIENT_ACCOUNT_OFF           = 42;
+    localparam int unsigned REPLACE_ORDER_CLIENT_ACCOUNT_SIZE          = 16;
+    localparam int unsigned REPLACE_ORDER_CUSTOMER_INFO_OFF            = 58;
+    localparam int unsigned REPLACE_ORDER_CUSTOMER_INFO_SIZE           = 15;
+    localparam int unsigned REPLACE_ORDER_EXCHANGE_INFO_OFF            = 73;
+    localparam int unsigned REPLACE_ORDER_EXCHANGE_INFO_SIZE           = 32;
+    localparam int unsigned REPLACE_ORDER_DISPLAY_QUANTITY_OFF         = 105;
+    localparam int unsigned REPLACE_ORDER_DISPLAY_QUANTITY_SIZE        = 8;
+    localparam int unsigned REPLACE_ORDER_CLIENT_CATEGORY_OFF          = 113;
+    localparam int unsigned REPLACE_ORDER_CLIENT_CATEGORY_SIZE         = 1;
+    localparam int unsigned REPLACE_ORDER_RESERVED_1_OFF               = 114;
+    localparam int unsigned REPLACE_ORDER_RESERVED_1_SIZE              = 8;
+
+    // order_accepted (type 'A'): Server to client; the order is in the book (or was filled on
+    // entry).
+    localparam logic [7:0]  ORDER_ACCEPTED_TYPE                    = 8'h41;
+    localparam int unsigned ORDER_ACCEPTED_LEN                     = 139;
+    localparam int unsigned ORDER_ACCEPTED_TIMESTAMP_OFF           = 1;
+    localparam int unsigned ORDER_ACCEPTED_TIMESTAMP_SIZE          = 8;
+    localparam int unsigned ORDER_ACCEPTED_ORDER_TOKEN_OFF         = 9;
+    localparam int unsigned ORDER_ACCEPTED_ORDER_TOKEN_SIZE        = 14;
+    localparam int unsigned ORDER_ACCEPTED_ORDER_BOOK_ID_OFF       = 23;
+    localparam int unsigned ORDER_ACCEPTED_ORDER_BOOK_ID_SIZE      = 4;
+    localparam int unsigned ORDER_ACCEPTED_SIDE_OFF                = 27;
+    localparam int unsigned ORDER_ACCEPTED_SIDE_SIZE               = 1;
+    localparam int unsigned ORDER_ACCEPTED_ORDER_ID_OFF            = 28;
+    localparam int unsigned ORDER_ACCEPTED_ORDER_ID_SIZE           = 8;
+    localparam int unsigned ORDER_ACCEPTED_QUANTITY_OFF            = 36;
+    localparam int unsigned ORDER_ACCEPTED_QUANTITY_SIZE           = 8;
+    localparam int unsigned ORDER_ACCEPTED_PRICE_OFF               = 44;
+    localparam int unsigned ORDER_ACCEPTED_PRICE_SIZE              = 4;
+    localparam int unsigned ORDER_ACCEPTED_TIME_IN_FORCE_OFF       = 48;
+    localparam int unsigned ORDER_ACCEPTED_TIME_IN_FORCE_SIZE      = 1;
+    localparam int unsigned ORDER_ACCEPTED_OPEN_CLOSE_OFF          = 49;
+    localparam int unsigned ORDER_ACCEPTED_OPEN_CLOSE_SIZE         = 1;
+    localparam int unsigned ORDER_ACCEPTED_CLIENT_ACCOUNT_OFF      = 50;
+    localparam int unsigned ORDER_ACCEPTED_CLIENT_ACCOUNT_SIZE     = 16;
+    localparam int unsigned ORDER_ACCEPTED_ORDER_STATE_OFF         = 66;
+    localparam int unsigned ORDER_ACCEPTED_ORDER_STATE_SIZE        = 1;
+    localparam int unsigned ORDER_ACCEPTED_CUSTOMER_INFO_OFF       = 67;
+    localparam int unsigned ORDER_ACCEPTED_CUSTOMER_INFO_SIZE      = 15;
+    localparam int unsigned ORDER_ACCEPTED_EXCHANGE_INFO_OFF       = 82;
+    localparam int unsigned ORDER_ACCEPTED_EXCHANGE_INFO_SIZE      = 32;
+    localparam int unsigned ORDER_ACCEPTED_PRE_TRADE_QUANTITY_OFF  = 114;
+    localparam int unsigned ORDER_ACCEPTED_PRE_TRADE_QUANTITY_SIZE = 8;
+    localparam int unsigned ORDER_ACCEPTED_DISPLAY_QUANTITY_OFF    = 122;
+    localparam int unsigned ORDER_ACCEPTED_DISPLAY_QUANTITY_SIZE   = 8;
+    localparam int unsigned ORDER_ACCEPTED_CLIENT_CATEGORY_OFF     = 130;
+    localparam int unsigned ORDER_ACCEPTED_CLIENT_CATEGORY_SIZE    = 1;
+    localparam int unsigned ORDER_ACCEPTED_RESERVED_1_OFF          = 131;
+    localparam int unsigned ORDER_ACCEPTED_RESERVED_1_SIZE         = 8;
+
+    // order_rejected (type 'J'): Server to client; the order was not accepted.
+    localparam logic [7:0]  ORDER_REJECTED_TYPE             = 8'h4a;
+    localparam int unsigned ORDER_REJECTED_LEN              = 27;
+    localparam int unsigned ORDER_REJECTED_TIMESTAMP_OFF    = 1;
+    localparam int unsigned ORDER_REJECTED_TIMESTAMP_SIZE   = 8;
+    localparam int unsigned ORDER_REJECTED_ORDER_TOKEN_OFF  = 9;
+    localparam int unsigned ORDER_REJECTED_ORDER_TOKEN_SIZE = 14;
+    localparam int unsigned ORDER_REJECTED_REJECT_CODE_OFF  = 23;
+    localparam int unsigned ORDER_REJECTED_REJECT_CODE_SIZE = 4;
+
+    // order_canceled (type 'C'): Server to client; the rest of the order left the book.
+    localparam logic [7:0]  ORDER_CANCELED_TYPE               = 8'h43;
+    localparam int unsigned ORDER_CANCELED_LEN                = 37;
+    localparam int unsigned ORDER_CANCELED_TIMESTAMP_OFF      = 1;
+    localparam int unsigned ORDER_CANCELED_TIMESTAMP_SIZE     = 8;
+    localparam int unsigned ORDER_CANCELED_ORDER_TOKEN_OFF    = 9;
+    localparam int unsigned ORDER_CANCELED_ORDER_TOKEN_SIZE   = 14;
+    localparam int unsigned ORDER_CANCELED_ORDER_BOOK_ID_OFF  = 23;
+    localparam int unsigned ORDER_CANCELED_ORDER_BOOK_ID_SIZE = 4;
+    localparam int unsigned ORDER_CANCELED_SIDE_OFF           = 27;
+    localparam int unsigned ORDER_CANCELED_SIDE_SIZE          = 1;
+    localparam int unsigned ORDER_CANCELED_ORDER_ID_OFF       = 28;
+    localparam int unsigned ORDER_CANCELED_ORDER_ID_SIZE      = 8;
+    localparam int unsigned ORDER_CANCELED_REASON_OFF         = 36;
+    localparam int unsigned ORDER_CANCELED_REASON_SIZE        = 1;
+
+    // order_executed (type 'E'): Server to client; part or all of the order traded.
+    localparam logic [7:0]  ORDER_EXECUTED_TYPE                    = 8'h45;
+    localparam int unsigned ORDER_EXECUTED_LEN                     = 54;
+    localparam int unsigned ORDER_EXECUTED_TIMESTAMP_OFF           = 1;
+    localparam int unsigned ORDER_EXECUTED_TIMESTAMP_SIZE          = 8;
+    localparam int unsigned ORDER_EXECUTED_ORDER_TOKEN_OFF         = 9;
+    localparam int unsigned ORDER_EXECUTED_ORDER_TOKEN_SIZE        = 14;
+    localparam int unsigned ORDER_EXECUTED_ORDER_BOOK_ID_OFF       = 23;
+    localparam int unsigned ORDER_EXECUTED_ORDER_BOOK_ID_SIZE      = 4;
+    localparam int unsigned ORDER_EXECUTED_TRADED_QUANTITY_OFF     = 27;
+    localparam int unsigned ORDER_EXECUTED_TRADED_QUANTITY_SIZE    = 8;
+    localparam int unsigned ORDER_EXECUTED_TRADE_PRICE_OFF         = 35;
+    localparam int unsigned ORDER_EXECUTED_TRADE_PRICE_SIZE        = 4;
+    localparam int unsigned ORDER_EXECUTED_EXECUTION_NUMBER_OFF    = 39;
+    localparam int unsigned ORDER_EXECUTED_EXECUTION_NUMBER_SIZE   = 8;
+    localparam int unsigned ORDER_EXECUTED_MATCH_GROUP_NUMBER_OFF  = 47;
+    localparam int unsigned ORDER_EXECUTED_MATCH_GROUP_NUMBER_SIZE = 4;
+    localparam int unsigned ORDER_EXECUTED_DEAL_SOURCE_OFF         = 51;
+    localparam int unsigned ORDER_EXECUTED_DEAL_SOURCE_SIZE        = 2;
+    localparam int unsigned ORDER_EXECUTED_MATCH_ATTRIBUTES_OFF    = 53;
+    localparam int unsigned ORDER_EXECUTED_MATCH_ATTRIBUTES_SIZE   = 1;
 
 endpackage

@@ -5,7 +5,8 @@ network stack, for running the whole lab in one process.
 - **From the card:** the frames the port transmitted are delivered to the far end. A poisoned
   frame went out with a bad FCS, so the far end's NIC drops it; it is counted as that NIC's
   `rx_crc_errors` and not delivered.
-- **To the card:** the far end's frames arrive on the port.
+- **To the card:** the far end's frames arrive on the port, padded to the 60-byte minimum as its
+  MAC would pad them.
 
 Every frame, the dropped ones too, is copied to the capture sinks with its direction and the time.
 """
@@ -20,6 +21,7 @@ from typing import Protocol
 from sw.hal.mock_nic import MockNic
 
 MAX_ROUNDS = 1000  # a far end that always answers would otherwise keep pump() busy forever
+MIN_FRAME = 60  # without the FCS: a MAC pads anything shorter
 
 
 class Direction(Enum):
@@ -77,6 +79,7 @@ class Cable:
                     self.far.receive(s.data)
             back = self.far.take_frames()
             for frame in back:
+                frame = frame.ljust(MIN_FRAME, b"\x00")
                 self._capture(Direction.TO_CARD, frame)
                 self.stats.to_card += 1
                 self.card.arrive(self.port, frame)

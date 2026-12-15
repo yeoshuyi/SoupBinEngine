@@ -129,20 +129,20 @@ class Connection:
             self.state = TcpState.CLOSED
             return
         if s.flags & SYN:  # the peer did not hear our SYN-ACK: say it again
-            if self.state is TcpState.SYN_RCVD and s.seq == (self.rcv_nxt - 1) % SEQ_MOD:
+            if self.state is TcpState.SYN_RCVD:
                 self._emit(self.isn, SYN | ACK)
-            return
+            return  # a SYN with a new ISN never gets here: NetStack replaces the connection
         if s.flags & ACK:
             self._acked(s.ack)
-        if s.length:
-            if s.seq == self.rcv_nxt:
+        if s.length or s.seq != self.rcv_nxt:  # data, or a segment outside the window
+            if s.length and s.seq == self.rcv_nxt:
                 self.received += s.payload
                 self.rcv_nxt = (self.rcv_nxt + s.length) % SEQ_MOD
                 if s.flags & FIN:
                     self.peer_fin = True
-            else:
+            elif s.length:
                 self.stack.stats.out_of_order += 1
-            self._emit(self.snd_nxt, ACK)
+            self._emit(self.snd_nxt, ACK)  # unacceptable or not: say where we are, as RFC 793 asks
         if self.peer_fin and self.our_fin and self.snd_una == self.snd_nxt:
             self.state = TcpState.CLOSED
 
@@ -153,6 +153,7 @@ class Connection:
         self._unacked = [u for u in self._unacked if seq_lt(ack, u.end)]
         if self.state is TcpState.SYN_RCVD:
             self.state = TcpState.ESTABLISHED
+            self.stack._accepted.append(self)
 
     def _poll(self, now_ns: int) -> None:
         if self._unacked and now_ns - self._unacked[0].sent_at >= self.stack.rto_ns:
@@ -186,7 +187,7 @@ class NetStack:
         self.listening.add(port)
 
     def accept(self) -> list[Connection]:
-        """Connections set up since the last call."""
+        """Connections established since the last call."""
         out, self._accepted = self._accepted, []
         return out
 
@@ -239,8 +240,8 @@ class NetStack:
                 reply = Arp(ARP_REPLY, self.mac, self.ip, arp.sender_mac, arp.sender_ip)
                 self._out.append(build_arp(reply))
             return
-        if frame[0] & 1:
-            return  # multicast or broadcast: not for this host's TCP
+        if frame[0] & 1 or frame[:6] != self.mac:
+            return  # multicast, broadcast or another host's: not for this host's TCP
         try:
             s = parse_segment(frame)
         except udp.FrameError:
@@ -254,6 +255,17 @@ class NetStack:
             return
         self.stats.segments_in += 1
         c = self.connections.get((s.src_ip, s.src_port, s.dst_port))
+        if (
+            c is not None
+            and s.flags & SYN
+            and not s.flags & ACK
+            and s.seq != (c.rcv_nxt - 1) % SEQ_MOD
+        ):
+            # A new ISN from the same port: the peer restarted. The old connection is gone, so
+            # forget it (its owner sees it CLOSED) and take the SYN as a new connection.
+            c.state = TcpState.CLOSED
+            del self.connections[c.key]
+            c = None
         if c is not None:
             c._on_segment(s)
             if c.state is TcpState.CLOSED:
@@ -267,7 +279,6 @@ class NetStack:
             )  # fmt: skip
             self.connections[c.key] = c
             c._transmit(SYN | ACK, b"")
-            self._accepted.append(c)
             return
         if not s.flags & RST:  # nobody here: reset, as RFC 793 says
             self.stats.resets_sent += 1

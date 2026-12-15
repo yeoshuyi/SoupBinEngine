@@ -6,17 +6,18 @@ from __future__ import annotations
 import random
 
 from sw.book.market import MarketBook
-from sw.flow.tcp import Endpoint, TcpClient
+from sw.flow.tcp import Counter, Endpoint, TcpClient
+from sw.hal.flows import CtrFormat
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import Nic
 from sw.pktio.cable import Cable, Captured, Direction
 from sw.pktio.feed import FeedCopy
 from sw.pktio.profile import Profile, apply_port_roles
-from sw.proto import soupbintcp
+from sw.proto import ouch, soupbintcp
 from sw.proto.model import Value
 from tools.mock_titan.engine import InstrumentSpec
 from tools.mock_titan.exchange import Account, Exchange, ServerSession
-from tools.mock_titan.netstack import Connection, NetStack
+from tools.mock_titan.netstack import Connection, NetStack, TcpState
 
 PROFILE = Profile()
 EXCHANGE_MAC = bytes.fromhex("b49691000001")
@@ -50,9 +51,14 @@ class Lab:
             if data:
                 session.receive(self.t, data)
             session.poll(self.t)
+            if conn.state is TcpState.CLOSED:  # the connection is gone: so is its session
+                session.close(self.t, "connection lost")
             out = session.take()
-            if out and not session.closed:
-                conn.send(out)
+            if conn.state is TcpState.ESTABLISHED and not conn.our_fin:
+                if out:
+                    conn.send(out)
+                if session.closed or conn.peer_fin:
+                    conn.close()
         for packet in self.exchange.publisher.flush():
             self.stack.send_multicast(
                 PROFILE.feed_group, PROFILE.feed_udp_port, 50000, packet.encode()
@@ -133,3 +139,72 @@ def test_poisoned_frames_never_reach_the_exchange() -> None:
     lab.cable.pump()
     assert lab.cable.stats.rx_crc_errors == 1 and lab.stack.stats.frames_in == 0
     assert [(c.direction, c.bad_fcs) for c in lab.captured] == [(Direction.FROM_CARD, True)]
+
+
+def connected(lab: Lab) -> TcpClient:
+    local = Endpoint(PROFILE.card_mac, PROFILE.card_ip, PROFILE.local_ports[0])
+    client = TcpClient(
+        lab.nic, 0, local, PROFILE.exchange_ip, PROFILE.session_ports[0], now=lab.now, rto=0.05
+    )
+    client.connect()
+    client.send(login())
+    reader = soupbintcp.PacketReader()
+    got: list[str] = []
+
+    def logged_in() -> bool:
+        got.extend(p.name for p in reader.feed(client.take()))
+        return "login_accepted" in got
+
+    client._wait(logged_in, 1.0, "no login")
+    return client
+
+
+def enter_order() -> bytes:
+    values: dict[str, Value] = {
+        "order_token": "",  # the card stamps it
+        "order_book_id": 7,
+        "side": "B",
+        "quantity": 5,
+        "price": 100,
+        "time_in_force": 0,
+        "open_close": 0,
+        "client_account": "ACC",
+        "customer_info": "",
+        "exchange_info": "",
+        "display_quantity": 0,
+        "client_category": 1,
+        "reserved_1": "",
+    }
+    return soupbintcp.encode("unsequenced_data", payload=ouch.encode("enter_order", values))
+
+
+def test_orders_stamped_by_the_card_reach_the_exchange_and_the_host_takes_back() -> None:
+    lab = Lab()
+    client = connected(lab)
+    token = Counter(CtrFormat.DEC, 14, 4, 3, ord("O"))  # the token's 14 digits, after the header
+    client.give_to_fpga(lab.nic.flows(), 0, token, 1000)
+    for _ in range(3):
+        client.send_order(enter_order())
+    client._wait(lambda: len(lab.exchange.engine.orders) == 3, 2.0, "orders not taken")
+    assert sorted(t for (_, t) in lab.exchange.engine.orders) == [
+        "00000000001000",
+        "00000000001001",
+        "00000000001002",
+    ]
+    for _ in range(50):  # the server's replies are acknowledged by the card's stamped ACKs
+        client.poll()
+        lab.now()
+    ((conn, _),) = lab.sessions
+    assert conn.snd_una == conn.snd_nxt
+    assert client.take_back() == 1003
+    client.send(soupbintcp.encode("client_heartbeat"))
+    client.flush()
+    assert lab.exchange.stats.malformed == 0 and lab.stack.stats.out_of_order == 0
+
+
+def test_a_restarted_host_reconnects_from_the_same_port_and_frames_are_padded() -> None:
+    lab = Lab()
+    connected(lab)
+    again = connected(lab)  # a new client, a new ISN, the same 4-tuple
+    assert again.state.value == "established" and lab.exchange.stats.logins == 2
+    assert all(len(c.frame) >= 60 for c in lab.captured if c.direction is Direction.TO_CARD)

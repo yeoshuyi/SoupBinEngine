@@ -95,7 +95,7 @@ def test_sending_with_go_back_n() -> None:
     conn.send(b"a" * 3000)  # three segments
     sent = segments(s)
     assert [len(x.payload) for x in sent] == [1400, 1400, 200]
-    s.receive(seg(1, nxt + 1400, ACK))  # the first arrived
+    s.receive(seg(0xFFFFFFF1, nxt + 1400, ACK))  # the first arrived
     clock.t += 49 * MS
     s.poll()
     assert segments(s) == []
@@ -103,7 +103,7 @@ def test_sending_with_go_back_n() -> None:
     s.poll()
     again = segments(s)
     assert [x.seq for x in again] == [nxt + 1400, nxt + 2800] and s.stats.retransmits == 2
-    s.receive(seg(1, nxt + 3000, ACK))
+    s.receive(seg(0xFFFFFFF1, nxt + 3000, ACK))
     clock.t += 100 * MS
     s.poll()
     assert segments(s) == []
@@ -159,3 +159,29 @@ def test_multicast_send() -> None:
         b"feed",
         udp.multicast_mac("239.1.1.1"),
     )
+
+
+def test_a_restarted_peer_on_the_same_port_gets_a_new_connection() -> None:
+    s, _ = stack()
+    handshake(s, isn=100)
+    (old,) = s.accept()
+    s.receive(seg(5000, 0, SYN))  # the client restarted with a new ISN
+    (synack,) = segments(s)
+    assert synack.flags == SYN | ACK and synack.ack == 5001
+    assert old.state is TcpState.CLOSED and s.accept() == []  # not accepted before the third ACK
+    s.receive(seg(5001, synack.seq + 1, ACK))
+    (new,) = s.accept()
+    assert new is not old and new.state is TcpState.ESTABLISHED
+
+
+def test_other_hosts_frames_and_unacceptable_segments() -> None:
+    s, _ = stack()
+    nxt = handshake(s, isn=100)
+    other = bytearray(seg(101, nxt, PSH | ACK, b"x"))
+    other[0:6] = bytes.fromhex("020000000099")
+    before = s.stats.segments_in
+    s.receive(bytes(other))
+    assert s.take_frames() == [] and s.stats.segments_in == before
+    s.receive(seg(100, nxt, ACK))  # a keepalive below the window gets an ACK of where we are
+    (ack,) = segments(s)
+    assert ack.ack == 101 and s.stats.out_of_order == 0

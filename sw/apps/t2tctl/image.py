@@ -13,16 +13,19 @@ from sw.hal.t2t import (
     TAPS,
     TEMPLATE_BYTES,
     CamEntry,
+    T2t,
     header_words,
     pack_bytes,
+    word,
 )
 from sw.hal.t2t import Rule as RuleRow
 from sw.proto import ouch, soupbintcp
 from sw.proto.model import Value
 
-from .ruleset import INT32_MAX, INT32_MIN, MODES, TYPES, U64_MAX, Rule, RuleSet
+from .ruleset import INT32_MAX, INT32_MIN, MODES, TYPES, U64_MAX, Globals, Rule, RuleSet
 
 SIDE_BITS = {"B": 0b01, "S": 0b10}
+U32_MAX = (1 << 32) - 1
 TIME_IN_FORCE = (0, 3, 4)  # day, immediate or cancel, fill or kill
 Framer = Callable[[bytes], bytes]  # a SoupBinTCP packet to the order frame on a flow
 
@@ -44,6 +47,13 @@ class Card:
     slots: int = 64
     flows_up: frozenset[int] = frozenset()  # flows the card owns, open for orders
     instruments: Mapping[int, Instrument] | None = None  # the directory; None skips the check
+
+    @classmethod
+    def of(
+        cls, t2t: T2t, flows_up: frozenset[int], instruments: Mapping[int, Instrument] | None
+    ) -> Card:
+        """The block's own geometry."""
+        return cls(t2t.cam_entries, t2t.slots, flows_up, instruments)
 
 
 @dataclass(frozen=True)
@@ -79,11 +89,38 @@ def enter_order(order_book_id: int, rule: Rule) -> bytes:
     return soupbintcp.encode("unsequenced_data", payload=ouch.encode("enter_order", values))
 
 
+def global_words(g: Globals) -> list[tuple[str, int]]:
+    """The register writes for the globals; raises ValueError if one does not fit its field."""
+    return [
+        ("ctrl", word("ctrl", arm_all=int(g.arm_all), deadline_margin=g.deadline_margin)),
+        ("hb_timeout", word("hb_timeout", value=g.hb_timeout)),
+        ("bucket_period", word("bucket_period", value=g.bucket_period)),
+        ("poison_period", word("poison_period", value=g.poison_period)),
+        (
+            "limits",
+            word(
+                "limits",
+                bucket_burst=g.bucket_burst,
+                poison_burst=g.poison_burst,
+                max_outstanding=g.max_outstanding,
+                disarm_ports=g.disarm_ports,
+            ),
+        ),
+    ]
+
+
 def validate(rules: RuleSet, card: Card) -> list[Problem]:
     problems: list[Problem] = []
     g = rules.globals
-    if len(rules.rules) > min(card.cam_entries, card.slots):
-        problems.append(Problem("", f"{len(rules.rules)} rules; the card holds {card.cam_entries}"))
+    try:
+        global_words(g)
+    except ValueError as e:
+        problems.append(Problem("", f"globals: {e}"))
+    if g.max_quantity < 0 or g.max_notional < 0:
+        problems.append(Problem("", "globals: max_quantity and max_notional must not be negative"))
+    capacity = min(card.cam_entries, card.slots)
+    if len(rules.rules) > capacity:
+        problems.append(Problem("", f"{len(rules.rules)} rules; the card holds {capacity}"))
     names = [r.name for r in rules.rules]
     for name in sorted({n for n in names if names.count(n) > 1}):
         problems.append(Problem(name, "the name is used twice"))
@@ -95,6 +132,8 @@ def validate(rules: RuleSet, card: Card) -> list[Problem]:
 
         if not r.name:
             bad("a rule needs a name")
+        if not 0 <= r.order_book_id <= U32_MAX:
+            bad("order_book_id must be 32-bit")
         if not r.types or set(r.types) - set(TYPES):
             bad(f"types must be letters of {TYPES}")
         if not r.sides or set(r.sides) - set(SIDE_BITS):

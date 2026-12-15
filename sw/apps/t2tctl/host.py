@@ -7,6 +7,7 @@ stamper, so they are slower but trade the same rules. A poisoned order is never 
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import Callable, Mapping
 
 from sw.apps.t2tsession.session import OrderSession, SessionState
@@ -34,18 +35,23 @@ class _Window(WordBus):
 
 
 class HostExecutor:
-    def __init__(self, sessions: Mapping[int, OrderSession], now: Callable[[], int]) -> None:
-        """`sessions` by flow number, as the rules name flows; `now` counts card cycles."""
+    def __init__(
+        self, sessions: Mapping[int, OrderSession], now: Callable[[], int], feed: tuple[str, int]
+    ) -> None:
+        """`sessions` by flow number, as the rules name flows; `now` counts card cycles; `feed`
+        is the feed's group and UDP port, the frames the card's match table would let through."""
         self.sessions = sessions
         self.now = now
+        self._feed = ipaddress.IPv4Address(feed[0]).packed + feed[1].to_bytes(2, "big")
         flows = max(sessions, default=-1) + 1
         self.block = MockT2t(flows, self._owned, self._send, now, link=lambda: [True, True])
         self.controller = Controller(T2t(_Window(self.block)))
         self.sent = 0
 
     def on_frame(self, frame: bytes) -> None:
-        """A feed frame the host received."""
-        self.block.on_frame(frame, self.now(), bad_fcs=False)
+        """A frame the host received; only the feed's go to the block."""
+        if frame[30:34] + frame[36:38] == self._feed:  # IPv4 destination, UDP destination port
+            self.block.on_frame(frame, self.now(), bad_fcs=False)
 
     def _owned(self, flow: int) -> bool:
         s = self.sessions.get(flow)

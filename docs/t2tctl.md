@@ -38,7 +38,7 @@ Rules are tried in order. The first one whose types take a message is the one th
 ## Validation
 
 `validate(rules, card)` lists every problem; nothing is applied while there are any. It checks:
-- field ranges;
+- field ranges, the globals against their register fields included;
 - unique names;
 - one mode per flow;
 - the rule count against the CAM and template slots;
@@ -57,8 +57,12 @@ the flow's header row and the rest is the template.
 shadow bank and swapped, so a trigger sees the old image or the new one, never a mix. Credits
 sit beside the banks, though, so:
 - an entry whose rows change is disarmed before the swap and gets its new credits after it;
-- an entry whose rows stay the same keeps the credits it has left, so re-applying a rule set
-  after a trade does not hand the spent credits back.
+- an entry whose rows, credits and mode all stay the same keeps the credits it has left, so
+  re-applying a rule set after a trade does not hand the spent credits back. Changing a rule's
+  `credits` (to 0, to disarm it) or its `mode` sets its credits afresh.
+
+`apply` refuses an image larger than the block and builds every register word before its first
+write, so a value that does not fit changes nothing.
 
 The controller also covers:
 - **KILL:** `kill`, `unkill`.
@@ -78,5 +82,7 @@ The same image runs in two places:
   host rather than the card's stamper. A poisoned order is simply not sent. It is slower, but
   it trades the same rules with the same gates, counters and log.
 
-Feed the host executor the feed received so far before applying rules. Otherwise the opening
-Order Book State messages, read late, disarm the new rules.
+The host executor takes the feed's group and UDP port and passes only those frames to the
+block, as the card's match table does. Feed it the feed received so far before applying rules.
+Otherwise the opening Order Book State messages, read late, disarm the new rules. For the same
+reason, give the controller a book's state update after the block has seen the message.

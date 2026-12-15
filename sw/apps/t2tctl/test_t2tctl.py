@@ -15,10 +15,12 @@ from sw.apps.t2tctl.ruleset import Globals, Order, Rule, RuleSet, RuleSetError
 from sw.apps.t2tsession.session import TOKEN, OrderSession
 from sw.book.market import Instrument, MarketBook
 from sw.flow.tcp import Endpoint, TcpClient
-from sw.hal.t2t import TAPS, CamEntry, Reason, T2t, Table
+from sw.hal.t2t import TAPS, CamEntry, Reason, T2t, T2tError, Table
 from sw.hal.t2t import Rule as RuleRow
+from sw.pktio.udp import Datagram, build, multicast_mac
 from sw.proto import itch
 from sw.proto.model import Value
+from sw.proto.moldudp64 import Packet
 from tools.mock_titan.bots import MarketMaker, Players
 from tools.mock_titan.engine import InstrumentSpec
 from tools.mock_titan.exchange import Account, Exchange
@@ -211,7 +213,7 @@ def test_apply_swaps_whole_images_and_keeps_unchanged_credits() -> None:
 
 def test_kill_and_rearm_after_the_book_returns_to_continuous() -> None:
     lab, players, session, ctl = lab_with_card()
-    rules = RuleSet((replace(LIFT, rearm=True), replace(LIFT, name="once")), RULES.globals)
+    rules = RuleSet((replace(LIFT, name="once"), replace(LIFT, rearm=True)), RULES.globals)
     ctl.apply(compile_image(rules, framers(session)))
     ctl.kill()
     sell_three(lab, players)
@@ -220,19 +222,113 @@ def test_kill_and_rearm_after_the_book_returns_to_continuous() -> None:
     ctl.unkill()
     ctl.disarm_all()
     market = MarketBook()
-    for state, credits in (("HALTED", [0, 0]), ("CONTINUOUS", [2, 0])):
+    for state, credits in (("HALTED", [0, 0]), ("CONTINUOUS", [0, 2])):
         values: dict[str, Value] = {"timestamp_ns": 1, "order_book_id": 7, "state_name": state}
         for update in market.apply(itch.encode("order_book_state", values)):
             ctl.on_update(update, market)
         assert [ctl.t2t.credit(0), ctl.t2t.credit(1)] == credits, state
 
 
+def test_rearm_by_name() -> None:
+    _, _, session, ctl = lab_with_card()
+    rules = RuleSet(
+        tuple(replace(LIFT, name=n, credits=c) for n, c in (("a", 1), ("b", 2), ("c", 3)))
+    )
+    ctl.apply(compile_image(rules, framers(session)))
+    ctl.disarm_all()
+    ctl.rearm(["c", "b"])
+    assert [ctl.t2t.credit(i) for i in range(3)] == [0, 2, 3]
+    ctl.rearm()
+    assert [ctl.t2t.credit(i) for i in range(3)] == [1, 2, 3]
+
+
+def test_changing_credits_or_mode_rearms_the_rule() -> None:
+    _, _, session, ctl = lab_with_card()
+    t = ctl.t2t
+    for rule, credits, confirmed in (
+        (LIFT, 2, 0),
+        (replace(LIFT, credits=0), 0, 0),  # credits 0 disarms it
+        (replace(LIFT, credits=10), 10, 0),
+        (replace(LIFT, credits=1), 1, 0),  # lowered, not kept at 10
+        (replace(LIFT, credits=1, mode="confirmed"), 1, 1),
+    ):
+        t.set_credit(0, 7)  # what the card has left of the last rule set
+        ctl.apply(compile_image(RuleSet((rule,)), framers(session)))
+        assert (t.credit(0), t.regs.read_field("flow_mode", "confirmed", index=0)) == (
+            credits,
+            confirmed,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        Globals(poison_burst=300),
+        Globals(bucket_burst=-1),
+        Globals(deadline_margin=256),
+        Globals(max_outstanding=256),
+        Globals(disarm_ports=4),
+        Globals(hb_timeout=1 << 32),
+    ],
+)
+def test_bad_globals_are_refused_before_anything_is_written(bad: Globals) -> None:
+    _, _, session, ctl = lab_with_card()
+    ctl.apply(compile_image(RULES, framers(session)))
+    other = RuleSet((replace(LIFT, order_book_id=9, credits=5),), bad)
+    assert any(p.startswith("globals:") for p in problems(other))
+    with pytest.raises(ValueError):
+        ctl.apply(compile_image(other, framers(session)))
+    t = ctl.t2t
+    assert ctl.image is not None and ctl.image.ruleset == RULES
+    assert (
+        t.credit(0) == 2
+        and CamEntry.from_words(t.read_row(Table.CAM, 0, active=True)).order_book_id == 7
+    )
+    assert problems(RuleSet((), Globals(max_notional=-1))) == [
+        "globals: max_quantity and max_notional must not be negative"
+    ]
+
+
+def test_the_image_must_fit_the_block() -> None:
+    _, _, session, ctl = lab_with_card()
+    card = Card.of(ctl.t2t, frozenset({0}), None)
+    assert (card.cam_entries, card.slots) == (64, 64)
+    too_many = RuleSet(tuple(replace(LIFT, name=str(i)) for i in range(65)))
+    assert problems(too_many, card) == ["65 rules; the card holds 64"]
+    with pytest.raises(T2tError, match="65 rules"):
+        ctl.apply(compile_image(too_many, framers(session)))
+    assert problems(RuleSet((replace(LIFT, order_book_id=1 << 32),))) == [
+        "lift-sima: order_book_id must be 32-bit"
+    ]
+
+
 # The host executor
+
+
+def host_executor(lab: Lab, session: OrderSession) -> HostExecutor:
+    p = lab.profile
+    return HostExecutor(
+        {0: session}, now=lambda: lab.t * 16113 // 100_000, feed=(p.feed_group, p.feed_udp_port)
+    )  # card cycles at 161.13 MHz
+
+
+def test_the_host_executor_reads_only_the_feed() -> None:
+    lab, _, session = lab_and_session(t2t=False)
+    host = host_executor(lab, session)
+    p = lab.profile
+    datagram = Datagram(
+        bytes(6), multicast_mac("239.9.9.9"), p.exchange_ip, "239.9.9.9", 50000, p.feed_udp_port,
+        Packet("SESSION001", 1, ()).encode(),
+    )  # fmt: skip
+    host.on_frame(build(datagram))
+    assert host.block.mold_next == 0
+    host.on_frame(build(replace(datagram, dst_ip=p.feed_group)))
+    assert host.block.mold_next == 1
 
 
 def test_the_host_executor_trades_the_same_rules_through_the_session() -> None:
     lab, players, session = lab_and_session(t2t=False)
-    host = HostExecutor({0: session}, now=lambda: lab.t)
+    host = host_executor(lab, session)
 
     def poll() -> None:
         session.poll()
@@ -250,7 +346,7 @@ def test_the_host_executor_trades_the_same_rules_through_the_session() -> None:
 
 def test_the_host_executor_never_sends_a_poisoned_order() -> None:
     lab, players, session = lab_and_session(t2t=False)
-    host = HostExecutor({0: session}, now=lambda: lab.t)
+    host = host_executor(lab, session)
 
     def poll() -> None:
         session.poll()

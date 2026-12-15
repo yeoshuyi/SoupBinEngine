@@ -6,12 +6,11 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import asdict
 
 from sw.book.market import MarketBook, Update
-from sw.hal.t2t import LogRecord, Reason, T2t, Table
+from sw.hal.t2t import LogRecord, Reason, T2t, T2tError, Table
 
-from .image import Image
+from .image import Image, global_words
 
 CONTINUOUS = "CONTINUOUS"  # the Order Book State that trading resumes in
 
@@ -27,13 +26,20 @@ class Controller:
         """Make `image` live in one bank swap.
 
         Credits sit beside the banks, so an entry whose rows change is disarmed before the swap
-        and gets its new credits after it; an entry whose rows stay the same keeps the credits
-        it has left. Triggers in between find the old image, or the new one, never a mix."""
+        and gets its new credits after it; an entry whose rows, credits and mode stay the same
+        keeps the credits it has left. Triggers in between find the old image, or the new one,
+        never a mix. Anything that cannot be written fails before the first write."""
         t, old = self.t2t, self.image
+        if len(image.entries) > min(t.cam_entries, t.slots):
+            raise T2tError(f"{len(image.entries)} rules; this block holds {t.cam_entries}")
+        writes = global_words(image.ruleset.globals)
         kept = {
             i
-            for i, e in enumerate(image.entries)
-            if old is not None and i < len(old.entries) and old.entries[i] == e
+            for i, (e, r) in enumerate(zip(image.entries, image.ruleset.rules, strict=True))
+            if old is not None
+            and i < len(old.entries)
+            and old.entries[i] == e
+            and (old.ruleset.rules[i].credits, old.ruleset.rules[i].mode) == (r.credits, r.mode)
         }
         for i in range(t.cam_entries):
             if i not in kept:
@@ -52,25 +58,9 @@ class Controller:
         for i, credits in enumerate(image.credits):
             if i not in kept:
                 t.set_credit(i, credits)
-        self._globals(image)
+        for name, value in writes:
+            t.regs.write(name, value)
         self.image = image
-
-    def _globals(self, image: Image) -> None:
-        g, regs = image.ruleset.globals, self.t2t.regs
-        regs.update("ctrl", arm_all=int(g.arm_all), deadline_margin=g.deadline_margin)
-        regs.write("hb_timeout", g.hb_timeout)
-        regs.write("bucket_period", g.bucket_period)
-        regs.write("poison_period", g.poison_period)
-        regs.update(
-            "limits",
-            bucket_burst=g.bucket_burst,
-            poison_burst=g.poison_burst,
-            max_outstanding=g.max_outstanding,
-            disarm_ports=g.disarm_ports,
-        )
-
-    def globals(self) -> dict[str, object]:
-        return asdict(self.image.ruleset.globals) if self.image else {}
 
     # Arming
 
@@ -78,8 +68,9 @@ class Controller:
         """Give rules (all, if None) their configured credits again."""
         if self.image is None:
             return
+        wanted = None if names is None else set(names)
         for i, r in enumerate(self.image.ruleset.rules):
-            if names is None or r.name in names:
+            if wanted is None or r.name in wanted:
                 self.t2t.set_credit(i, r.credits)
 
     def disarm_all(self) -> None:
@@ -138,7 +129,7 @@ class Controller:
         return out
 
 
-SENT = {Reason.COMMITTED, Reason.POISON_RULE, Reason.POISON_FCS, Reason.BAD_TEMPLATE}
+SENT = {Reason.COMMITTED, Reason.POISON_RULE, Reason.POISON_FCS}
 DISARMS = {
     Reason.MOLD_DUPLICATE, Reason.MOLD_GAP, Reason.WATCHDOG, Reason.DISARM_STATE,
     Reason.DISARM_LINK, Reason.DISARM_SESSION,

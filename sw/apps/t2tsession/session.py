@@ -71,6 +71,7 @@ class Order:
     reject_code: int = 0
     cancel_reason: int = 0
     by_card: bool = False
+    by_trigger: bool = False  # sent by the card's trigger, not by the host
 
 
 @dataclass
@@ -104,6 +105,7 @@ class OrderSession:
     _last_sent: float = 0.0
     _last_heard: float = 0.0
     _reject: str = ""
+    _card_tokens: list[list[int]] = field(default_factory=list)  # [first, end) per hand-off
 
     def __post_init__(self) -> None:
         if not self.next_token:
@@ -172,14 +174,18 @@ class OrderSession:
         self._need_open()
         self.client.flush()
         self.client.give_to_fpga(flows, flow, TOKEN, self.next_token)
+        self._card_tokens.append([self.next_token, -1])  # open until the take-back
 
     def take_back(self) -> None:
         """Take the connection back; the card's counter is the truth for the next token.
 
-        A counter that differs from the prediction means the orders since the hand-off may be
-        filed under the wrong tokens, so it raises once the connection is back on the host."""
+        The card's own orders (its trigger) move the counter on, but a counter behind the
+        session's prediction means orders were filed under tokens the card never stamped, so
+        it raises once the connection is back on the host."""
         predicted, self.next_token = self.next_token, self.client.take_back()
-        if self.next_token != predicted:
+        if self._card_tokens:
+            self._card_tokens[-1][1] = self.next_token
+        if self.next_token < predicted:
             raise SessionError(f"the card stamped up to {self.next_token}, not {predicted}")
 
     # Orders
@@ -189,6 +195,8 @@ class OrderSession:
     ) -> Order:
         """Send an order; through the card's stamp while the card owns the connection."""
         self._need_open()
+        if self.on_card:  # the card's trigger may have used tokens since the last order
+            self.next_token = self.client.card_token()
         token = token_text(self.next_token)
         values: dict[str, Value] = {
             "order_token": token,
@@ -227,6 +235,31 @@ class OrderSession:
         return [o for o in self.orders.values() if o.status in (OrderStatus.SENT, OrderStatus.LIVE)]
 
     # Internals
+
+    def _card_sent(self, token: str) -> bool:
+        """Whether the card stamped `token` on its own, while it owned the connection."""
+        if not token.isdigit():
+            return False
+        value = int(token)
+        live = self.client.card_token() if self.on_card else -1
+        return any(first <= value < (end if end >= 0 else live) for first, end in self._card_tokens)
+
+    def _adopt(self, m: Decoded) -> Order | None:
+        """File an order the card's trigger sent, from the exchange's first word on it."""
+        token = m.text("order_token")
+        if not self._card_sent(token):
+            return None
+        if m.name == "order_accepted":
+            order = Order(
+                token, m.number("order_book_id"), m.text("side"), m.number("quantity"),
+                m.number("price"), m.number("time_in_force"), by_card=True, by_trigger=True,
+            )  # fmt: skip
+        elif m.name == "order_rejected":
+            order = Order(token, 0, "", 0, 0, 0, by_card=True, by_trigger=True)
+        else:
+            return None
+        self.orders[token] = order
+        return order
 
     def _need_open(self) -> None:
         if self.state is not SessionState.OPEN:
@@ -270,6 +303,8 @@ class OrderSession:
     def _reply(self, m: Decoded) -> None:
         self.replies.append(m)
         order = self.orders.get(m.text("order_token"))
+        if order is None:
+            order = self._adopt(m)
         if order is None:
             return  # an order from an earlier run of this account, replayed
         if m.name == "order_accepted":

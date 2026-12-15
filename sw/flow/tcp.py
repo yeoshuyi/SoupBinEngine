@@ -234,6 +234,12 @@ class TcpClient:
         self._flows, self._flow, self._counter = None, -1, None
         return token
 
+    def card_token(self) -> int:
+        """The next Order Token the card will stamp on this connection, from its counter."""
+        if self._flows is None or self._counter is None:
+            raise TcpError("the card doesn't own this connection")
+        return self._counter.decode(self._flows.read(self._flow, Field.CTR))
+
     @property
     def owned(self) -> bool:
         return self._flows is not None

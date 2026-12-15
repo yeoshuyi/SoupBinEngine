@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections import Counter
 
 import pytest
@@ -32,6 +33,32 @@ def committed(rt: Runtime) -> int:
     return rt.counters[Reason.COMMITTED]
 
 
+def cheap_offers(rt: Runtime, n: int, book: int = 7) -> int:
+    """Offers the strategy's rule would lift: a tick over the best bid, at or under its limit.
+    Returns the commits they came to."""
+    before = committed(rt)
+    for _ in range(n):
+        bid, offer = rt.market.top(book)
+        assert bid is not None and offer is not None
+        price = min(rt.lifter.limits[book], offer.price - 1)
+        assert price > bid.price
+        rt.submit(PlayerOrder(book, "S", 1, price))
+        rt.run(0.1)
+        for o in rt.lab.exchange.engine.live_orders("MANUAL"):  # not lifted: out of the way
+            rt.players.cancel(rt.lab.t, o.token)
+        rt.run(0.01)
+    return committed(rt) - before
+
+
+def quiet(seed: int = 3, executor: ExecutorKind = ExecutorKind.MODEL) -> Runtime:
+    """A runtime with only the market maker on, so the only cheap offers are the test's."""
+    rt = Runtime(Config(executor=executor, seed=seed))
+    for bot in ("SELLER", "NOISE", "TAKER"):
+        rt.submit(SetBot(bot, enabled=False))
+    rt.run(2)
+    return rt
+
+
 def check_the_loop(rt: Runtime) -> None:
     """Tokens unique, the throttle never exceeded, every fill matched to a commit, and the
     host's books equal to the exchange's."""
@@ -48,6 +75,8 @@ def check_the_loop(rt: Runtime) -> None:
     fired = [o for s in rt.sessions for o in s.orders.values()]
     if rt.config.executor is ExecutorKind.MODEL:
         fired = [o for o in fired if o.by_trigger]
+        for s in rt.sessions:  # no orders were typed: every fill is a fire's
+            assert all(s.orders[f.token].by_trigger for f in s.fills)
     assert len(fired) == committed(rt)  # each order the rules sent is a committed fire
     snap = rt.snapshot()
     assert all(b.match for b in snap.books)
@@ -62,7 +91,9 @@ def check_the_loop(rt: Runtime) -> None:
 
 def test_sixty_seconds_with_the_bots_on_the_card_model() -> None:
     rt = Runtime(Config(seed=3))
-    rt.run(60)
+    for _ in range(600):  # every snapshot's books match, not only the last
+        rt.run(0.1)
+        assert all(b.match for b in rt.snapshot().books)
     check_the_loop(rt)
     snap = rt.snapshot()
     assert (snap.mode, snap.executor, snap.killed, snap.watchdog_expired) == (
@@ -86,47 +117,62 @@ def test_the_host_executor_trades_the_same_loop() -> None:
 
 @pytest.mark.parametrize("executor", [ExecutorKind.MODEL, ExecutorKind.HOST])
 def test_kill_stops_every_fire_within_one_step(executor: ExecutorKind) -> None:
-    rt = Runtime(Config(executor=executor, seed=3))
-    rt.run(5)
-    before = committed(rt)
-    assert before > 0
+    rt = quiet(executor=executor)
+    assert cheap_offers(rt, 3) == 3  # lifted while the triggers run
     kill = rt.submit(Kill())  # runs at the start of the next step
     rt.step()
     kill.wait()
     held = committed(rt)  # a fire already on the wire may still be committed in this step
-    for _ in range(20):  # offers under the limit keep coming: none is lifted
-        rt.submit(PlayerOrder(7, "S", 1, 999))
-        rt.run(0.1)
-    assert committed(rt) == held and rt.controller.t2t.killed
+    assert cheap_offers(rt, 10) == 0 and rt.controller.t2t.killed
+    assert committed(rt) == held and rt.snapshot().killed
     wrong = rt.submit(Unkill("yes"))
     rt.step()
     with pytest.raises(ConsoleError, match=UNKILL_CONFIRM):
         wrong.wait()
     assert rt.controller.t2t.killed
     rt.submit(Unkill(UNKILL_CONFIRM))
-    rt.submit(SetStrategy(False))
-    rt.submit(SetStrategy(True))
-    rt.run(10)
-    assert committed(rt) > held  # trading resumes
+    rt.step()
+    assert cheap_offers(rt, 3) == 3  # trading resumes
     texts = [t for _, t in rt.snapshot().actions]
     assert "KILL set" in texts and "KILL cleared" in texts
     assert any(t.startswith("refused Unkill") for t in texts)
 
 
 def test_without_its_heartbeat_the_watchdog_stops_the_triggers() -> None:
-    rt = Runtime(Config(seed=3))
-    rt.run(2)
+    rt = quiet()
+    assert cheap_offers(rt, 2) == 2
     rt.submit(SetHeartbeat(False))
     rt.run(1)
     assert rt.controller.t2t.watchdog_expired and rt.counters[Reason.WATCHDOG] > 0
-    held = committed(rt)
-    for _ in range(10):
-        rt.submit(PlayerOrder(7, "S", 1, 999))
-        rt.run(0.1)
-    assert committed(rt) == held
+    assert cheap_offers(rt, 5) == 0
     rt.submit(SetHeartbeat(True))
-    rt.run(1)
+    rt.run(0.2)
     assert not rt.controller.t2t.watchdog_expired
+
+
+def test_the_strategy_off_disarms_its_rules_and_on_brings_them_back() -> None:
+    rt = quiet()
+    assert cheap_offers(rt, 2) == 2
+    rt.submit(SetStrategy(False))
+    rt.step()
+    assert cheap_offers(rt, 5) == 0  # nothing trades at a limit no one moves
+    assert all(r.credits == 0 for r in rt.snapshot().rules)
+    rt.submit(SetStrategy(True))
+    rt.step()
+    assert {r.credits for r in rt.controller.rule_stats()} == {rt.config.orders_per_book}
+    assert cheap_offers(rt, 2) == 2
+    assert rt.lifter.filled[7] == 4
+
+
+def test_the_strategy_takes_over_from_a_fixed_rule_set_at_once() -> None:
+    rt = quiet()
+    lift = Rule("fixed", 7, Order("B", 1, 1, IOC), types="A", sides="S", price_max=1, credits=1)
+    rt.submit(ApplyRules(RuleSet((lift,), Globals(arm_all=True))))
+    rt.step()
+    assert [r.name for r in rt.controller.rule_stats()] == ["fixed"]
+    rt.submit(SetStrategy(True))
+    rt.step()
+    assert [r.name for r in rt.controller.rule_stats()] == ["lift-7", "lift-9"]
 
 
 def test_a_fixed_rule_set_replaces_the_strategy_and_a_bad_one_changes_nothing() -> None:
@@ -160,9 +206,10 @@ def test_commands_from_another_thread_while_it_runs() -> None:
             rt.run(1)
         token = rt.submit(SessionOrder(0, 7, "B", 1, 990)).wait()
         assert isinstance(token, str)
-        bot = rt.submit(SetBot("NOISE", rate_hz=0))
+        bot = rt.submit(SetBot("NOISE", enabled=False, rate_hz=0))
         with pytest.raises(ConsoleError, match="positive"):
             bot.wait()
+        assert rt.players.bots["NOISE"].enabled  # a refused command changes nothing
         with pytest.raises(ConsoleError, match="no bot"):
             rt.submit(SetBot("NOBODY", enabled=False)).wait()
         with pytest.raises(ConsoleError, match="partition"):
@@ -177,6 +224,39 @@ def test_commands_from_another_thread_while_it_runs() -> None:
     order = rt.sessions[0].orders[token]
     assert order.price == 990 and order.status.value == "live"
     assert later.to_dict()["mode"] == "mock"
+
+
+def test_a_runtime_whose_loop_fails_says_so() -> None:
+    rt = Runtime(Config(seed=3, snapshot_every=1000))
+    assert rt.snapshot().version == 1  # published at the start, however rarely after
+
+    def broken() -> None:
+        raise ValueError("bad frame")
+
+    rt._advance = broken  # type: ignore[method-assign]
+    rt.start(speed=20)
+    for _ in range(200):  # the loop dies at its first step
+        if rt._thread is None:
+            break
+        time.sleep(0.01)
+    assert rt._thread is None
+    with pytest.raises(ConsoleError, match="stopped"):
+        rt.submit(Kill()).wait(1)
+    assert any("bad frame" in e for e in rt.snapshot().errors)
+    rt.start(speed=20)  # it can be started again
+    rt.stop()
+
+
+def test_a_watchdog_shorter_than_the_heartbeat_is_refused() -> None:
+    with pytest.raises(ConsoleError, match="longer"):
+        Runtime(Config(watchdog_ms=100, heartbeat_ms=100))
+    rt = Runtime(Config(seed=3))
+    lift = Rule("lift", 7, Order("B", 1, 999, IOC), types="A", sides="S", price_max=999)
+    ticket = rt.submit(ApplyRules(RuleSet((lift,), Globals(arm_all=True, hb_timeout=1000))))
+    rt.step()
+    problems = ticket.wait()
+    assert isinstance(problems, list)
+    assert [p.message for p in problems] == ["globals: hb_timeout is not longer than the heartbeat"]
 
 
 def test_modes_and_executors_it_cannot_run() -> None:

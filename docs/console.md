@@ -22,7 +22,8 @@ runtime fills.
 
 `run(seconds)` steps in the caller's thread, which then owns the runtime (the tests do this).
 `start(speed)` steps in a thread of its own, paced to `speed` times real time, and `stop()` ends
-it.
+it. If a step raises, the thread stops: the error is in the snapshot, waiting commands fail, new
+ones are refused, and `start` can run it again.
 
 ## Commands
 
@@ -35,9 +36,9 @@ refused ones too.
 | `Kill` | Sets the trigger's sticky KILL. No fire leaves after the step it runs in. |
 | `Unkill(confirm)` | Clears KILL; `confirm` must be the typed text `CLEAR KILL`. |
 | `DisarmAll` | Takes every rule's credits. |
-| `ApplyRules(rules)` | A fixed rule set in place of the strategy. A set that fails validation changes nothing: the result is its problems. A set without a watchdog gets the runtime's. |
-| `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. |
-| `SetBot(name, enabled, rate_hz)` | Switches a bot, or changes its rate. |
+| `ApplyRules(rules)` | A fixed rule set in place of the strategy. A set that fails validation changes nothing: the result is its problems. A set without a watchdog gets the runtime's; one with a watchdog no longer than the heartbeat period is refused. |
+| `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. Off disarms every rule, so nothing trades at a limit the strategy no longer moves. On puts its rules back at once, from the current books and with a new budget, in place of any fixed set. |
+| `SetBot(name, enabled, rate_hz)` | Switches a bot, or changes its rate. A refused command changes nothing. |
 | `PlayerOrder(...)` | A manual order from the other player, entered at the exchange. |
 | `SessionOrder(partition, ...)`, `SessionCancel` | An order of our own through a partition's session, through the card when it owns the connection. |
 | `SetHeartbeat(on)` | Stops or restarts the heartbeat, to see the watchdog work. |
@@ -81,4 +82,11 @@ is poisoned, and the poison limiter then holds the fires that would match.
 - the same with the host executor;
 - KILL stopping every fire within one step, with both executors, and the typed confirmation;
 - the watchdog without a heartbeat;
+- the strategy switched off and on;
 - fixed rule sets, and commands from another thread while the runtime runs.
+
+The KILL, watchdog and strategy tests turn off every bot but the market maker. They offer a tick
+under the strategy's limit, and check that such offers are lifted before they check that none
+is.
+
+The 60 s test also checks that the books match in every snapshot, not only the last.

@@ -273,6 +273,8 @@ class Runtime:
             raise ConsoleError("the card executor needs hw mode")
         if len(c.accounts) != len({s.partition for s in c.instruments}):
             raise ConsoleError("one account per partition")
+        if c.watchdog_ms <= c.heartbeat_ms:
+            raise ConsoleError("the watchdog must be longer than the heartbeat period")
         self.lab = Lab(
             Exchange(list(c.instruments), list(c.accounts)),
             flows=len(c.accounts),
@@ -333,8 +335,6 @@ class Runtime:
             i: (lambda packet, s=s: s.client.stamped_frame(packet, TOKEN))
             for i, s in enumerate(self.sessions)
         }
-        # Confirmed: in a busy book a speculative fire poisons on every other Add, and the
-        # poison limiter then holds the fires that would have matched.
         self.watchdog = c.watchdog_ms * CARD_HZ // 1000  # cycles
         self.lifter = BboLifter(
             [
@@ -343,6 +343,8 @@ class Runtime:
                     spec.partition,
                     1,
                     orders=c.orders_per_book,
+                    # in a busy book a speculative fire poisons on every other Add, and the
+                    # poison limiter then holds the fires that would have matched
                     mode="confirmed",
                 )
                 for spec in specs
@@ -366,6 +368,7 @@ class Runtime:
         self._next_beat = self.lab.t
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._failed = False  # the owner thread died: commands are refused until a new start
 
         t2t = self.controller.t2t
         t2t.regs.write("hb_timeout", self.watchdog)
@@ -378,6 +381,7 @@ class Runtime:
         self._setting_up = False
         self.run(0.3)  # the directory, the states and the first quotes
         self._log("started")
+        self._publish()
 
     # ------------------------------------------------------------------ time
 
@@ -395,7 +399,11 @@ class Runtime:
     def submit(self, command: Command) -> Ticket:
         ticket = Ticket(command)
         with self._lock:
-            self._commands.append(ticket)
+            if self._failed:
+                ticket.error = ConsoleError("the runtime stopped")
+                ticket.done.set()
+            else:
+                self._commands.append(ticket)
         return ticket
 
     def start(self, speed: float = 1.0) -> None:
@@ -403,6 +411,7 @@ class Runtime:
         if self._thread is not None:
             raise ConsoleError("already running")
         self._stop.clear()
+        self._failed = False
         self._thread = threading.Thread(target=self._loop, args=(speed,), daemon=True)
         self._thread.start()
 
@@ -414,11 +423,22 @@ class Runtime:
 
     def _loop(self, speed: float) -> None:
         wall0, t0 = time.monotonic(), self.lab.t
-        while not self._stop.is_set():
-            self.step()
-            ahead = (self.lab.t - t0) / 1e9 / speed - (time.monotonic() - wall0)
-            if ahead > 0:
-                time.sleep(ahead)
+        try:
+            while not self._stop.is_set():
+                self.step()
+                ahead = (self.lab.t - t0) / 1e9 / speed - (time.monotonic() - wall0)
+                if ahead > 0:
+                    time.sleep(ahead)
+        except Exception as e:  # the loop is dead: say so, and fail what is still waiting
+            self._error(f"the runtime stopped: {type(e).__name__}: {e}")
+            with self._lock:
+                self._failed = True
+                waiting, self._commands = list(self._commands), deque()
+            for ticket in waiting:
+                ticket.error = ConsoleError("the runtime stopped")
+                ticket.done.set()
+            self._thread = None
+            self._publish()
 
     def run(self, seconds: float) -> None:
         """Step for `seconds` of model time here, for a caller that owns the runtime."""
@@ -439,7 +459,7 @@ class Runtime:
                 self._error(f"{s.username}: {e}")
             for fill in s.fills[self._fills_seen[i] :]:
                 order = s.orders.get(fill.token)
-                if order is not None and self.strategy_on:
+                if order is not None and self.strategy_on:  # off, its rules are disarmed
                     self.runner.on_fill(fill, order.order_book_id)
             self._fills_seen[i] = len(s.fills)
         if self.heartbeat_on and self.lab.t >= self._next_beat:
@@ -525,24 +545,26 @@ class Runtime:
             if not rules.globals.hb_timeout:  # the runtime is the heartbeat: keep its watchdog
                 rules = replace(rules, globals=replace(rules.globals, hb_timeout=self.watchdog))
             problems: list[Problem] = validate(rules, self.card())
+            beat = self.config.heartbeat_ms * CARD_HZ // 1000
+            if rules.globals.hb_timeout <= beat:
+                problems.append(Problem("", "globals: hb_timeout is not longer than the heartbeat"))
             if problems:
                 return problems
-            self.strategy_on = False
             self.controller.apply(compile_image(rules, self.framers))
+            self.strategy_on = False
             self._log(f"applied {len(cmd.rules.rules)} rules; strategy off")
             return problems
         elif isinstance(cmd, SetStrategy):
-            self.strategy_on = cmd.on
-            self._log(f"strategy {'on' if cmd.on else 'off'}")
+            self._set_strategy(cmd.on)
         elif isinstance(cmd, SetBot):
             bot = self.players.bots.get(cmd.name)
             if bot is None:
                 raise ConsoleError(f"no bot {cmd.name!r}")
+            if cmd.rate_hz is not None and cmd.rate_hz <= 0:
+                raise ConsoleError("a bot's rate must be positive")
             if cmd.enabled is not None:
                 bot.enabled = cmd.enabled
             if cmd.rate_hz is not None:
-                if cmd.rate_hz <= 0:
-                    raise ConsoleError("a bot's rate must be positive")
                 bot.rate_hz = cmd.rate_hz
             self._log(f"bot {bot.name}: {'on' if bot.enabled else 'off'} at {bot.rate_hz} Hz")
         elif isinstance(cmd, PlayerOrder):
@@ -565,6 +587,21 @@ class Runtime:
             self._log(f"heartbeat {'on' if cmd.on else 'off'}")
         return None
 
+    def _set_strategy(self, on: bool) -> None:
+        """Off disarms every rule, so nothing trades at a limit the strategy no longer moves.
+        On puts its rules back from the current books, with a new budget."""
+        if on and not self.strategy_on:
+            self.strategy_on = True
+            self.lifter.limits.clear()  # every book's limit is new
+            for spec in self.config.instruments:
+                top = Update("add", spec.order_book_id, 0, 0, top_changed=True)
+                self.runner.on_update(top, self.market)
+            self.controller.rearm()
+        elif not on:
+            self.strategy_on = False
+            self.controller.disarm_all()
+        self._log(f"strategy {'on' if on else 'off'}")
+
     def _session(self, partition: int) -> OrderSession:
         if not 0 <= partition < len(self.sessions):
             raise ConsoleError(f"no partition {partition}")
@@ -582,8 +619,7 @@ class Runtime:
     def snapshot(self) -> Snapshot:
         """The latest published view (one is published as the runtime starts)."""
         with self._published:
-            if self._snapshot is None:
-                self._snapshot = self._view()
+            assert self._snapshot is not None
             return self._snapshot
 
     def wait_snapshot(self, after: int, timeout: float = 1.0) -> Snapshot:

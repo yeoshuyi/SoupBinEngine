@@ -199,6 +199,7 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 | [nic.md](docs/nic.md) | The two-port NIC: datapath, host channels (JTAG, PCIe), address map, frame rings, resets, match table |
 | [host.md](docs/host.md) | Host software: the bus backends, the NIC driver, the mock card, the TAP bridge |
 | [flow.md](docs/flow.md) | The TCP flow hand-off: the flow table, ownership, the stamper, the order port |
+| [t2t.md](docs/t2t.md) | The tick-to-trade block: registers, tables, the trigger, send modes, timing, the log |
 | [ports.md](docs/ports.md) | Port roles: the feed and the order sessions share SFP0; the lab profile |
 | [exchange_sim.md](docs/exchange_sim.md) | The lab exchange: matching engine, market data, order sessions, other players |
 | [order_session.md](docs/order_session.md) | The host's order sessions: login, hand-off to the card, tokens, order state |

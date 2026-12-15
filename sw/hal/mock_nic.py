@@ -10,6 +10,8 @@ error responses (docs/nic.md). The line side is Python:
   `hold_tx[port]` keeps frames in the transmit ring, as a busy line would, so the ring can fill.
 - With `flows`, port 0 is an order port (sw.hal.mock_flows): its frames pass the stamper, and
   `send_hot(flow, frame, ctr, poison)` is a frame from the hot path.
+- With `t2t`, the tick-to-trade block (sw.hal.mock_t2t) sits in its window: feed frames the match
+  table sends to the hot path trigger its hot frames on port 0.
 
 It is exact about what the host can observe: indices, drops, counters, headers, bus errors. It is
 not about timing: a frame the host hands over is sent at once, and the start-of-frame stamp is a
@@ -23,6 +25,7 @@ from dataclasses import dataclass
 from sw.hal.csr import WORD_BYTES, Access, BusError, CsrBlock, Register, WordBus
 from sw.hal.match import route
 from sw.hal.mock_flows import MockFlowTable
+from sw.hal.mock_t2t import MockT2t
 from sw.hal.nic import (
     HEADER_BYTES,
     HOST_SINK,
@@ -40,6 +43,7 @@ from sw.hal.nic import (
     words_to_int,
 )
 from sw.hal.regmaps.nic import BLOCK
+from sw.hal.t2t import T2T_BASE
 
 WINDOWS = 1 + 4 * PORTS
 _HEADER_LANES = HEADER_BYTES // WORD_BYTES
@@ -53,7 +57,7 @@ class SentFrame:
 
 
 class MockNic(WordBus):
-    def __init__(self, flows: int = 0) -> None:
+    def __init__(self, flows: int = 0, t2t: bool = False) -> None:
         self._regs: dict[int, tuple[Register, int]] = {
             r.address(i): (r, i) for r in BLOCK.registers for i in range(r.count)
         }
@@ -74,6 +78,13 @@ class MockNic(WordBus):
         self._block = CsrBlock(self, BLOCK)
         self.flow_table = MockFlowTable(flows)
         self._flow_answer = (False, 0)
+        if t2t and not flows:
+            raise ValueError("the tick-to-trade block sends on flows: give flows")
+        self.t2t = (
+            MockT2t(flows, lambda f: self.flow_table.owned(f) is not None, self._send_stamped)
+            if t2t
+            else None
+        )
 
     # Line side
 
@@ -86,6 +97,8 @@ class MockNic(WordBus):
         sinks, _ = route(read_match_table(self._block, port), frame, HOST_SINK)
         if sinks >> HOT_SINK & 1:
             self.hot[port].append(frame)
+            if self.t2t is not None and port == self.t2t.feed_port:
+                self.t2t.on_frame(frame, stamp, bad)
         if not sinks >> HOST_SINK & 1:
             return
         if len(frame) > SLOT_BYTES:
@@ -105,6 +118,14 @@ class MockNic(WordBus):
         """A frame from port 0's hot path, pre-stamped for its flow, which it advances."""
         self.flow_table.hot(flow, frame, ctr, poison)
         self._line_out(0, SentFrame(frame, poison))
+
+    def _send_stamped(self, flow: int, frame: bytes, poison: bool) -> tuple[bool, int]:
+        """A hot frame of the tick-to-trade block, stamped as the card pre-stamps it."""
+        f = self.flow_table.owned(flow)
+        seq = f.seq if f is not None else 0
+        out, poisoned = self.flow_table.send(frame, True, True, flow, poison)
+        self._line_out(0, SentFrame(out, poisoned))
+        return poisoned, seq
 
     def _line_out(self, port: int, sent: SentFrame) -> None:
         loopback = BLOCK.register("ctrl").field(f"sfp{port}_loopback")
@@ -214,7 +235,15 @@ class MockNic(WordBus):
             raise BusError(f"address {address:#x}: past the ring, SLVERR")
         return w, (w - 1) // 4, ring, offset
 
+    def _t2t_offset(self, address: int) -> int | None:
+        if self.t2t is None or not T2T_BASE <= address < T2T_BASE + WINDOW_BYTES:
+            return None
+        return (address - T2T_BASE) % (1 << 8)  # the block repeats through its window
+
     def read32(self, address: int) -> int:
+        t2t = self._t2t_offset(address)
+        if t2t is not None and self.t2t is not None:
+            return self.t2t.read32(t2t)
         _, port, ring, offset = self._decode(address)
         if ring is None:
             return self._csr_read(offset)
@@ -227,6 +256,9 @@ class MockNic(WordBus):
     def write32(self, address: int, value: int) -> None:
         if not 0 <= value < 1 << 32:
             raise ValueError(f"{value:#x} is not a 32-bit value")
+        t2t = self._t2t_offset(address)
+        if t2t is not None and self.t2t is not None:
+            return self.t2t.write32(t2t, value)
         _, port, ring, offset = self._decode(address)
         if ring is None:
             self._csr_write(offset, value)

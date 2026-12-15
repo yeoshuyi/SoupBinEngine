@@ -1,0 +1,339 @@
+"""Tests of the tick-to-trade block's model (trigger half) through its register map."""
+
+from __future__ import annotations
+
+import pytest
+
+from sw.flow.packet import PSH, Segment, build_segment, parse_segment
+from sw.flow.tcp import Counter
+from sw.hal.csr import BusError
+from sw.hal.flows import CtrFormat, Flow
+from sw.hal.mock_nic import MockNic
+from sw.hal.mock_t2t import BYTES_PER_CYCLE, FCS, FIRE_DELAY, PREAMBLE, TX_START, VERDICT_DELAY
+from sw.hal.nic import Nic
+from sw.hal.t2t import (
+    HEADER_BYTES,
+    ROW_WORDS,
+    TAPS,
+    CamEntry,
+    LogRecord,
+    Reason,
+    Rule,
+    T2t,
+    T2tError,
+    Table,
+    header_words,
+    pack_bytes,
+)
+from sw.pktio.profile import Profile, apply_port_roles
+from sw.pktio.udp import Datagram, build, multicast_mac
+from sw.proto import itch, ouch, soupbintcp
+from sw.proto.model import Value
+from sw.proto.moldudp64 import Packet
+
+P = Profile()
+EXCHANGE_MAC = bytes.fromhex("b49691000001")
+TOKEN = Counter(CtrFormat.DEC, 14, 4, 3, ord("O"))
+OBID = 7
+SEQ, ACK = 1000, 5000
+
+
+def ip(text: str) -> int:
+    return int.from_bytes(bytes(int(b) for b in text.split(".")), "big")
+
+
+def order_frame(price: int = 101) -> bytes:
+    """An Enter Order as the host builds it for the card: stamped fields zero."""
+    values: dict[str, Value] = {
+        "order_token": "", "order_book_id": OBID, "side": "S", "quantity": 5, "price": price,
+        "time_in_force": 3, "open_close": 0, "client_account": "", "customer_info": "",
+        "exchange_info": "", "display_quantity": 0, "client_category": 1, "reserved_1": "",
+    }  # fmt: skip
+    payload = soupbintcp.encode("unsequenced_data", payload=ouch.encode("enter_order", values))
+    payload = payload[: TOKEN.offset] + bytes(TOKEN.width) + payload[TOKEN.offset + TOKEN.width :]
+    segment = Segment(
+        P.card_mac, EXCHANGE_MAC, P.card_ip, P.exchange_ip, P.local_ports[0], P.session_ports[0],
+        0, 0, PSH | 0x10, payload,
+    )  # fmt: skip
+    return build_segment(segment)
+
+
+class Card:
+    """The NIC model with the block, a card-owned flow 0 and entry 0 armed on OBID."""
+
+    def __init__(self, credits: int = 1, rule: Rule | None = None, confirmed: bool = False) -> None:
+        self.model = MockNic(flows=2, t2t=True)
+        self.nic = Nic(self.model)
+        apply_port_roles(self.nic, P)
+        self.flows = self.nic.flows()
+        flow = Flow(
+            ip(P.card_ip), ip(P.exchange_ip), P.local_ports[0], P.session_ports[0], SEQ, ACK, 7,
+            TOKEN.encode(100), TOKEN.cfg(),
+        )  # fmt: skip
+        self.flows.set_up(0, flow)
+        self.flows.give(0)
+        self.t2t = T2t(self.model)
+        self.load(OBID, rule or Rule())
+        self.t2t.set_credit(0, credits)
+        self.t2t.regs.update("flow_mode", index=0, confirmed=int(confirmed))
+        self.t2t.regs.update("ctrl", arm_all=1)
+        self.sequence = 1
+
+    def load(self, obid: int, rule: Rule, swap: bool = True) -> None:
+        """A whole table image, entry 0 armed on `obid`, into the shadow bank."""
+        frame = order_frame()
+        self.t2t.write_row(Table.HEADERS, 0, header_words(frame[:HEADER_BYTES], len(frame)))
+        self.t2t.write_row(Table.TEMPLATES, 3, pack_bytes(frame[HEADER_BYTES:], 48))
+        self.t2t.write_row(Table.CAM, 0, CamEntry(obid, 0, 3).words())
+        self.t2t.write_row(Table.RULES, 0, rule.words())
+        if swap:
+            self.t2t.swap()
+
+    def feed(
+        self, *messages: bytes, pad: int = 0, bad: bool = False, sequence: int = 0, idle: int = 1000
+    ) -> None:
+        """A feed frame, after `idle` cycles of quiet line (so earlier hot frames are out)."""
+        self.model.cycles += idle
+        seq = sequence or self.sequence
+        payload = Packet("SESSION001", seq, tuple(messages)).encode() + bytes(pad)
+        self.sequence = max(self.sequence, seq + len(messages))
+        datagram = Datagram(
+            EXCHANGE_MAC, multicast_mac(P.feed_group), P.exchange_ip, P.feed_group, 50000,
+            P.feed_udp_port, payload,
+        )  # fmt: skip
+        self.model.arrive(0, build(datagram), bad=bad)
+
+    def sent(self) -> list[tuple[Segment, bool]]:
+        out = [(parse_segment(s.data), s.poison) for s in self.model.wire[0]]
+        self.model.wire[0].clear()
+        return out
+
+
+def add(side: str = "S", quantity: int = 5, price: int = 100, obid: int = OBID) -> bytes:
+    values: dict[str, Value] = {
+        "timestamp_ns": 1, "order_id": 9, "order_book_id": obid, "side": side,
+        "order_book_position": 1, "quantity": quantity, "price": price, "order_attributes": 0,
+        "lot_type": 2, "ranking_time": 0,
+    }  # fmt: skip
+    return itch.encode("add_order", values)
+
+
+def executed_with_price(price: int, quantity: int = 5) -> bytes:
+    values: dict[str, Value] = {
+        "timestamp_ns": 1, "order_id": 9, "order_book_id": OBID, "side": "B",
+        "executed_quantity": quantity, "match_id": 1, "combo_group_id": 0, "reserved_1": "",
+        "reserved_2": "", "trade_price": price, "occurred_at_cross": "N", "printable": "Y",
+    }  # fmt: skip
+    return itch.encode("order_executed_with_price", values)
+
+
+def test_registers_tables_banks_and_credits() -> None:
+    card = Card()
+    t = card.t2t
+    assert (t.cam_entries, t.slots, t.flows, t.log_records, t.feed_port) == (64, 64, 2, 128, 0)
+    rule = Rule(0b101, 0b01, -50, 2_000_000, 3, (1 << 64) - 2)
+    t.write_row(Table.RULES, 5, rule.words())
+    assert Rule.from_words(t.read_row(Table.RULES, 5)) == rule
+    assert t.read_row(Table.RULES, 5, active=True) == [0] * ROW_WORDS[Table.RULES]
+    active = t.swap()
+    assert Rule.from_words(t.read_row(Table.RULES, 5, active=True)) == rule
+    assert t.swap() != active  # the bank that was active is the shadow again
+    t.set_credit(9, 250)
+    t.add_credit(9, 10)
+    assert t.credit(9) == 255
+    t.set_credit(9, 4)
+    assert t.credit(9) == 4
+    with pytest.raises(BusError):
+        t.write_row(Table.TEMPLATES, 64, [0] * 48)
+    with pytest.raises(T2tError):
+        t.write_row(Table.LOG, 0, [0] * 16)
+    plain = MockNic(flows=1)
+    with pytest.raises(BusError):
+        T2t(plain)
+
+
+def test_a_trigger_commits_an_order_stamped_for_its_flow() -> None:
+    card = Card(credits=2)
+    card.feed(add())
+    ((order, poisoned),) = card.sent()
+    assert not poisoned
+    assert order.seq == SEQ and order.ack == ACK and order.ip_id == 7  # parse checked checksums
+    assert order.payload[TOKEN.offset : TOKEN.offset + 14] == b"00000000000100"
+    assert (
+        order.payload
+        == order_frame()[54:][: TOKEN.offset]
+        + b"00000000000100"
+        + order_frame()[54 + TOKEN.offset + 14 :]
+    )
+    flow = card.model.flow_table.flows[0]
+    assert flow.seq == SEQ + len(order.payload) and flow.ip_id == 8
+    assert card.t2t.credit(0) == 1
+    counts = card.t2t.counters()
+    assert (counts[Reason.FIRED], counts[Reason.COMMITTED]) == (1, 1)
+    (record,) = card.t2t.read_log()
+    assert (record.reason, record.entry, record.flow, record.order_book_id) == (
+        Reason.COMMITTED, 0, 0, OBID,
+    )  # fmt: skip
+    assert (record.msg_type, record.price, record.quantity, record.tcp_seq) == (65, 100, 5, SEQ)
+    assert record.credit == 1 and record.sequence == 1
+    obid_end = 14 + 20 + 8 + 20 + 2 + TAPS[ord("A")].order_book_id + 4
+    assert record.fire == (obid_end - 1) // BYTES_PER_CYCLE + FIRE_DELAY
+    length = len(order_frame())
+    assert record.order_end == record.fire + TX_START + (PREAMBLE + length + FCS - 1) // 8
+    assert card.t2t.read_log() == []
+    card.feed(add())  # the second credit: the next order carries the next token
+    ((second, _),) = card.sent()
+    assert second.payload[TOKEN.offset : TOKEN.offset + 14] == b"00000000000101"
+    assert second.seq == SEQ + len(order.payload)
+    card.feed(add())
+    assert card.sent() == [] and card.t2t.counters()[Reason.NO_CREDIT] == 1
+
+
+def test_speculative_poisons_a_rule_failure_and_confirmed_sends_nothing() -> None:
+    speculative = Card(credits=1, rule=Rule(price_max=99))
+    speculative.feed(add(price=100))
+    ((_, poisoned),) = speculative.sent()
+    assert poisoned and speculative.t2t.credit(0) == 1
+    assert speculative.model.flow_table.flows[0].seq == SEQ  # a poisoned order takes nothing
+    assert speculative.t2t.counters()[Reason.POISON_RULE] == 1
+    confirmed = Card(credits=1, rule=Rule(price_max=99), confirmed=True)
+    confirmed.feed(add(price=100))
+    assert confirmed.sent() == [] and confirmed.t2t.counters()[Reason.RULE_MISS] == 1
+    confirmed.feed(add(price=99))
+    ((_, poisoned),) = confirmed.sent()
+    assert not poisoned
+    (_, record) = confirmed.t2t.read_log()
+    price_end = 14 + 20 + 8 + 20 + 2 + 30 + 4
+    assert record.confirmed and record.fire == (price_end - 1) // BYTES_PER_CYCLE + FIRE_DELAY
+
+
+def test_a_bad_ingress_fcs_poisons_the_order() -> None:
+    card = Card()
+    card.feed(add(), bad=True)
+    ((_, poisoned),) = card.sent()
+    assert poisoned and card.t2t.counters()[Reason.POISON_FCS] == 1 and card.t2t.credit(0) == 1
+
+
+@pytest.mark.parametrize(
+    ("rule", "message", "fires"),
+    [
+        (Rule(side_mask=0b01), add(side="S"), False),  # buys only
+        (Rule(side_mask=0b10), add(side="S"), True),
+        (Rule(price_min=-200, price_max=-100), add(price=-150), True),  # signed prices
+        (Rule(price_min=-200, price_max=-100), add(price=150), False),
+        (Rule(quantity_min=1 << 40), add(quantity=(1 << 40) - 1), False),  # 64-bit quantities
+        (Rule(quantity_min=1 << 40), add(quantity=1 << 40), True),
+        (Rule(price_min=500), executed_with_price(500), True),  # C: the trade price
+        (Rule(price_min=500), executed_with_price(499), False),
+    ],
+)
+def test_rule_compares(rule: Rule, message: bytes, fires: bool) -> None:
+    card = Card(rule=rule, confirmed=True)
+    card.feed(message)
+    assert len(card.sent()) == int(fires)
+
+
+def test_gates_and_what_does_not_trigger() -> None:
+    card = Card(credits=5, rule=Rule(type_mask=1 << TAPS[ord("A")].bit))
+    card.feed(executed_with_price(100), add(obid=OBID + 1))  # type not taken; other book
+    assert card.sent() == [] and sum(card.t2t.counters().values()) == 0
+    card.t2t.regs.update("ctrl", kill=1)
+    card.feed(add())
+    card.t2t.regs.update("ctrl", kill=0, arm_all=0)
+    card.feed(add())
+    card.t2t.regs.update("ctrl", arm_all=1)
+    card.flows.take_back(0)
+    card.feed(add())
+    assert card.sent() == []
+    counts = card.t2t.counters()
+    assert (counts[Reason.KILL], counts[Reason.DISARMED], counts[Reason.NOT_OWNED]) == (1, 1, 1)
+    assert [r.reason for r in card.t2t.read_log()] == [
+        Reason.KILL,
+        Reason.DISARMED,
+        Reason.NOT_OWNED,
+    ]
+    card.t2t.write_row(Table.CAM, 0, CamEntry(OBID, 0, 3, valid=False).words())
+    card.t2t.write_row(Table.CAM, 1, CamEntry(OBID, 1, 3).words())  # flow 1: no header row
+    card.t2t.write_row(Table.RULES, 0, Rule().words())  # would take the message if valid
+    card.t2t.write_row(Table.RULES, 1, Rule().words())
+    card.t2t.swap()
+    card.t2t.set_credit(1, 1)
+    card.flows.give(0)
+    card.feed(add())
+    assert card.sent() == []  # entry 0 is no longer valid, so entry 1 is the match
+    assert card.t2t.counters()[Reason.NOT_OWNED] == 2  # flow 1 was never set up
+
+
+def test_one_hot_frame_in_flight_per_flow() -> None:
+    card = Card(credits=5)
+    card.feed(add(), add())  # the second message triggers while the first order goes out
+    assert len(card.sent()) == 1 and card.t2t.counters()[Reason.BUSY] == 1
+    card.feed(add(), idle=0)  # the next frame, straight after: still going out
+    assert card.sent() == [] and card.t2t.counters()[Reason.BUSY] == 2
+    card.feed(add())  # after a quiet line
+    assert len(card.sent()) == 1
+
+
+def test_the_fcs_deadline() -> None:
+    length = len(order_frame())
+    fire = (14 + 20 + 8 + 20 + 2 + 13 + 4 - 1) // BYTES_PER_CYCLE + FIRE_DELAY
+    order_end = fire + TX_START + (PREAMBLE + length + FCS - 1) // BYTES_PER_CYCLE
+    margin = 2
+    base = 14 + 20 + 8 + 20 + 2 + len(add())  # the ingress frame without padding
+    # The largest ingress frame (with FCS) whose verdict comes in time:
+    limit = (order_end - margin - VERDICT_DELAY + 1) * BYTES_PER_CYCLE
+    ok, late = Card(credits=2), Card(credits=2)
+    ok.feed(add(), pad=limit - FCS - base)
+    late.feed(add(), pad=limit - FCS - base + 1)
+    assert len(ok.sent()) == 1
+    assert late.sent() == [] and late.t2t.counters()[Reason.DEADLINE] == 1
+    late.t2t.regs.update("ctrl", deadline_margin=1)  # one cycle less margin lets it go
+    late.feed(add(), pad=limit - FCS - base + 1)
+    assert len(late.sent()) == 1
+
+
+def test_moldudp64_duplicates_and_gaps() -> None:
+    card = Card(credits=5)
+    card.feed(add(), sequence=1)
+    card.feed(add(), sequence=1)  # the same packet again: no second order
+    assert len(card.sent()) == 1 and card.t2t.counters()[Reason.MOLD_DUPLICATE] == 1
+    card.feed(add(), sequence=5)  # 2..4 went missing
+    assert len(card.sent()) == 1 and card.t2t.counters()[Reason.MOLD_GAP] == 1
+    assert card.t2t.mold_next() == 6
+    card.feed(sequence=9)  # a heartbeat ahead: a gap too
+    assert card.t2t.mold_next() == 9 and card.t2t.counters()[Reason.MOLD_GAP] == 2
+
+
+def test_the_shadow_bank_changes_nothing_until_the_swap() -> None:
+    card = Card(credits=5)
+    card.load(OBID + 1, Rule(), swap=False)
+    card.feed(add())
+    assert len(card.sent()) == 1  # still the active image
+    card.t2t.swap()
+    card.feed(add())
+    card.feed(add(obid=OBID + 1))
+    assert len(card.sent()) == 1
+    # The shadow bank holds the image from two swaps back: a CAM row written alone goes live with
+    # that image's other rows.
+    card.t2t.write_row(Table.CAM, 0, CamEntry(OBID + 2, 0, 3).words())
+    card.t2t.swap()
+    card.feed(add(obid=OBID + 2))
+    assert len(card.sent()) == 1
+
+
+def test_the_log_ring_stops_when_full() -> None:
+    card = Card(credits=0)
+    for _ in range(130):
+        card.feed(add())
+    records = card.t2t.read_log()
+    assert len(records) == 128 and card.t2t.counters()[Reason.NO_CREDIT] == 130
+    card.feed(add())
+    assert len(card.t2t.read_log()) == 1
+
+
+def test_log_records_round_trip() -> None:
+    record = LogRecord(
+        Reason.POISON_FCS, 63, 15, True, ord("P"), 0xFFFFFFFF, (1 << 64) - 1, (1 << 64) - 1, 9,
+        40, 30, -(1 << 31), (1 << 64) - 1, 0xFFFFFFFF, 255,
+    )  # fmt: skip
+    assert LogRecord.from_words(record.words()) == record

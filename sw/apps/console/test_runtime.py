@@ -326,5 +326,12 @@ def test_a_stopped_runtime_refuses_commands_and_a_successor_keeps_counting() -> 
     rt.stop()
     with pytest.raises(ConsoleError, match="stopped"):
         rt.submit(Kill()).wait(0.1)  # at once: nothing would ever run it
-    after = Runtime(Config(seed=4), versions_from=10_000)
-    assert after.snapshot().version > 10_000
+    after = Runtime(Config(seed=4))
+    after.follow(10_000)
+    assert after.snapshot().version == 10_001
+    after.start(speed=20)
+    try:
+        with pytest.raises(ConsoleError, match="before start"):
+            after.follow(5)
+    finally:
+        after.stop()

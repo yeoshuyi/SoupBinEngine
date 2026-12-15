@@ -178,14 +178,16 @@ class Console:
         built. Refused while KILL is set: a restart must not clear it without the confirmation."""
         with self.lock:
             old = self.runtime
-            if old.snapshot().killed:
-                raise ConsoleError("clear KILL before a restart")
             config = Config(
                 mode=self.config.mode, executor=executor, seed=seed,
                 instruments=self.config.instruments, accounts=self.config.accounts,
             )  # fmt: skip
-            new = Runtime(config, versions_from=old.snapshot().version)
-            old.stop()
+            new = Runtime(config)
+            old.stop()  # from here on nothing changes the old runtime: its state is final
+            if old.controller.t2t.killed:  # a KILL that ran a moment ago counts too
+                old.start(self.speed)
+                raise ConsoleError("clear KILL before a restart")
+            new.follow(old.snapshot().version)
             self.config, self.runtime = config, new
             new.start(self.speed)
 

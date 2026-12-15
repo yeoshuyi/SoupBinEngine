@@ -250,7 +250,9 @@ def open_stream(
 def test_the_stream_carries_on_across_a_restart(server: Server) -> None:
     conn, r = open_stream(server)
     seen, _ = read_event(r)
+    last = runtime(server).snapshot().version
     assert call(server, "POST", "/api/reset", {"seed": 4, "executor": "model"})[0] == 200
+    assert runtime(server).snapshot().version > last  # never back to the start
     started = time.monotonic()
     after, snap = read_event(r)  # the new runtime's versions go on from the old one's
     assert after > seen and time.monotonic() - started < 2.0
@@ -306,3 +308,26 @@ def test_every_spelling_of_every_address_is_refused() -> None:
     for host in ("0", "0.0.0.0", "::"):
         with pytest.raises(ConsoleError, match="allow-any"):
             prepare(["--host", host])
+
+
+def test_a_kill_just_before_a_restart_is_never_lost() -> None:
+    console = Console(Config(seed=3, snapshot_every=1_000_000), speed=10)  # no snapshot has it
+    server = make_server(console, "127.0.0.1", 0, TOKEN)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        kill_then_restart(server)
+    finally:
+        server.shutdown()
+        server.server_close()
+        console.close()
+
+
+def kill_then_restart(server: Server) -> None:
+    for _ in range(5):  # no wait between them: the kill may not be in a snapshot yet
+        assert call(server, "POST", "/api/kill", {})[0] == 200
+        assert call(server, "POST", "/api/reset", {"seed": 5, "executor": "model"})[0] == 409
+        assert runtime(server).controller.t2t.killed
+        assert call(server, "POST", "/api/unkill", {"confirm": "CLEAR KILL"})[0] == 200
+    seen = runtime(server).snapshot().version
+    assert call(server, "POST", "/api/reset", {"seed": 5, "executor": "model"})[0] == 200
+    assert runtime(server).snapshot().version > seen  # it goes on from the old one's last

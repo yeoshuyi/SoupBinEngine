@@ -276,9 +276,7 @@ class _Share:
 
 
 class Runtime:
-    def __init__(self, config: Config | None = None, versions_from: int = 0) -> None:
-        """`versions_from`: the last snapshot version of a runtime this one replaces, so a
-        stream that follows both never sees the versions go back."""
+    def __init__(self, config: Config | None = None) -> None:
         self.config = c = config or Config()
         if c.mode is Mode.NETNS:
             raise ConsoleError("netns mode runs the exchange behind a TAP cable (#116)")
@@ -375,7 +373,7 @@ class Runtime:
         self._lock = threading.Lock()
         self._published = threading.Condition()
         self._snapshot: Snapshot | None = None
-        self._version = versions_from
+        self._version = 0
         self._steps = 0
         self._next_beat = self.lab.t
         self._thread: threading.Thread | None = None
@@ -662,6 +660,14 @@ class Runtime:
             self.errors.append(text)
 
     # ------------------------------------------------------------------ snapshots
+
+    def follow(self, version: int) -> None:
+        """Take over from a runtime whose last snapshot was `version`, before `start`: this one's
+        go on from there, so a stream that follows both never sees the versions go back."""
+        if self._thread is not None:
+            raise ConsoleError("follow before start")
+        self._version = max(self._version, version)
+        self._publish()
 
     def snapshot(self) -> Snapshot:
         """The latest published view (one is published as the runtime starts)."""

@@ -50,5 +50,6 @@ when the book returns to continuous trading, which starts a new budget.
 With a budget of two, a third seller rests on the book. The test also checks:
 - the tokens the exchange saw are exactly the card's;
 - the host's books equal the exchange's, level by level;
-- a host order after the card's gets the next token;
-- the take-back agrees with the card's counter.
+- host orders on the card take their own tokens, even when the trigger fires in between;
+- only the trigger's orders move the card's counter;
+- a rejected trigger order is filed as the trigger's, and both sides of a self-trade are filed.

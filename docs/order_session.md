@@ -42,6 +42,10 @@ between a host order and its frame going out, and it changes nothing for the hos
 
 - On the card, an order takes its token only once it is sent: a send that fails never reached
   the card, so the token is used again.
+- On the card, a host frame can be cut short on the line when a hot frame takes it; the order
+  never reaches the exchange. The exchange answers Enter Orders in the order of the stream, so
+  a reply to a later host order of the same hand-off marks the earlier unanswered ones
+  `UNSENT`. The last one stays `SENT` until another host order is answered.
 - On the host, a send that raises is still queued and retransmitted by TCP, so the order is
   filed all the same.
 

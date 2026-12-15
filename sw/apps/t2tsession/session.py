@@ -56,6 +56,7 @@ class OrderStatus(Enum):
     LIVE = "live"  # accepted and on the book
     DONE = "done"  # accepted, then filled or canceled, or never rested
     REJECTED = "rejected"
+    UNSENT = "unsent"  # sent through the card but cut short on the line: never reached it
 
 
 @dataclass
@@ -108,6 +109,7 @@ class OrderSession:
     _reject: str = ""
     _card_tokens: list[list[int]] = field(default_factory=list)  # [first, end) per hand-off
     host_token: int = 0  # the next token of a host order while the card owns the connection
+    _host_from: int = 0  # the first host token of the latest hand-off
     _matches: set[tuple[str, int]] = field(default_factory=set)  # executions already filed
 
     def __post_init__(self) -> None:
@@ -180,6 +182,7 @@ class OrderSession:
         self.client.flush()
         self.client.give_to_fpga(flows, flow, TOKEN, self.next_token)
         self._card_tokens.append([self.next_token, -1])  # open until the take-back
+        self._host_from = self.host_token
 
     def take_back(self) -> None:
         """Take the connection back; the card's counter is the next token. Only the card's
@@ -245,6 +248,17 @@ class OrderSession:
         live = self.client.card_token() if self.on_card else -1
         return any(first <= value < (end if end >= 0 else live) for first, end in self._card_tokens)
 
+    def _lost_before(self, token: int) -> None:
+        """The exchange answers Enter Orders in the order of the stream, so host orders of the
+        same hand-off sent before this one and still unanswered were cut short on the line (a
+        hot frame took it) and never went out."""
+        for o in self.orders.values():
+            if (
+                o.by_card and not o.by_trigger and o.status is OrderStatus.SENT
+                and self._host_from <= int(o.token) < token
+            ):  # fmt: skip
+                o.status = OrderStatus.UNSENT
+
     def _file_card_token(self, m: Decoded) -> Order | None:
         """The trigger's order behind the first reply for a token the card's counter gave.
         A Rejected carries only the token, so the order's fields stay empty."""
@@ -309,6 +323,12 @@ class OrderSession:
             order = self._file_card_token(m)
         if order is None:
             return  # an order from an earlier run of this account, replayed
+        if (
+            m.name in ("order_accepted", "order_rejected")
+            and order.by_card
+            and not order.by_trigger
+        ):
+            self._lost_before(int(order.token))
         if m.name == "order_accepted":
             order.order_id = m.number("order_id")
             order.status = OrderStatus.LIVE if m.number("order_state") == 1 else OrderStatus.DONE

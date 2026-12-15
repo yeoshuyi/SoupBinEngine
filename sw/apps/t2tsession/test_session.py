@@ -230,3 +230,19 @@ def test_a_bad_password_is_refused() -> None:
         s.login()
     with pytest.raises(SessionError):
         s.enter(9, "B", 1, 1)
+
+
+def test_a_host_order_cut_short_on_the_card_is_found_by_the_next_reply() -> None:
+    lab, _ = lab_with_market_maker()
+    s = session(lab, 0)
+    s.login()
+    s.hand_off(lab.nic.flows(), 0)
+    real = s.client.send_order
+    s.client.send_order = lambda payload, with_token=True: None  # type: ignore[method-assign]
+    lost = s.enter(7, "B", 1, 900)  # a hot frame cut it short: it never went out
+    s.client.send_order = real  # type: ignore[method-assign]
+    later = s.enter(7, "B", 1, 901)
+    settle(lab, [s])
+    assert (lost.token, lost.status) == (host_token(0), OrderStatus.UNSENT)
+    assert (later.token, later.status) == (host_token(0, 1), OrderStatus.LIVE)
+    assert [o.token for o in s.live()] == [later.token]

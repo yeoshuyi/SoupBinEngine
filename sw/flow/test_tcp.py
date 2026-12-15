@@ -230,3 +230,17 @@ def test_a_token_that_does_not_fit_is_refused() -> None:
         Counter(CtrFormat.BIN, 2, 0).encode(1 << 16)
     with pytest.raises(ValueError):
         TOKEN.encode(-1)
+
+
+def test_the_stamped_frame_is_what_the_card_sends_before_stamping() -> None:
+    _, client = bench()
+    with pytest.raises(TcpError, match="MAC is not known"):
+        client.stamped_frame(order(), TOKEN)
+    client.connect()
+    s = parse_segment(client.stamped_frame(order(b"junk-in-token!"), TOKEN))
+    assert (s.src_mac, s.dst_mac, s.src_ip, s.dst_ip) == (CLIENT.mac, PEER.mac, CLIENT.ip, PEER.ip)
+    assert (s.src_port, s.dst_port, s.flags) == (CLIENT.port, PEER.port, PSH | ACK)
+    assert (s.seq, s.ack, s.ip_id) == (0, 0, 0)  # the card's to stamp
+    assert s.payload == order()  # the token zeroed, for the card to stamp too
+    with pytest.raises(TcpError, match="too short"):
+        client.stamped_frame(b"\x00\x05UO", TOKEN)

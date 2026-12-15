@@ -36,12 +36,14 @@ class Lab:
         profile: Profile | None = None,
         flows: int = 2,
         step_ns: int = MS,
+        t2t: bool = False,
     ) -> None:
-        """`exchange` is started here, at the lab's start time."""
+        """`exchange` is started here, at the lab's start time. `t2t` gives the card model its
+        tick-to-trade block."""
         self.profile = profile or Profile()
         self.t = T0
         self.step_ns = step_ns
-        self.card = MockNic(flows=flows)
+        self.card = MockNic(flows=flows, t2t=t2t)
         self.nic = Nic(self.card)
         apply_port_roles(self.nic, self.profile)
         self.exchange = exchange

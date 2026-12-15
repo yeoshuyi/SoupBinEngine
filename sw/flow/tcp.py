@@ -90,6 +90,13 @@ class Counter:
         return int(f"{field_value:x}") if self.fmt == CtrFormat.DEC else field_value
 
 
+def _zero_token(payload: bytes, counter: Counter) -> bytes:
+    end = counter.offset + counter.width
+    if end > len(payload):
+        raise TcpError("the payload is too short for the token")
+    return payload[: counter.offset] + bytes(counter.width) + payload[end:]
+
+
 def seq_lt(a: int, b: int) -> bool:
     return 0 < (b - a) % SEQ_MOD < SEQ_MOD // 2
 
@@ -206,12 +213,16 @@ class TcpClient:
         if self._flows is None or self._counter is None:
             raise TcpError("the card doesn't own this connection")
         if with_token:
-            c = self._counter
-            end = c.offset + c.width
-            if end > len(payload):
-                raise TcpError("the payload is too short for the token")
-            payload = payload[: c.offset] + bytes(c.width) + payload[end:]
+            payload = _zero_token(payload, self._counter)
         self._send_stamped(PSH | ACK, payload, with_token)
+
+    def stamped_frame(self, payload: bytes, counter: Counter) -> bytes:
+        """The frame the card would send for `payload` on this connection, before stamping:
+        SEQ, ACK, IP ID, checksums and the token zero. The card's order templates are these."""
+        if self.remote_mac is None:
+            raise TcpError("the peer's MAC is not known yet")
+        payload = _zero_token(payload, counter)
+        return build_segment(self._segment(PSH | ACK, payload, 0, stamped=True))
 
     def take_back(self) -> int:
         """Take the connection back from the card; returns the next Order Token."""

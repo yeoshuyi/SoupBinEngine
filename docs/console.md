@@ -43,7 +43,33 @@ shows:
 - the sessions, the rules and the trigger's outcome counters;
 - an order form: as the other player at the exchange, or from our own session;
 - the bots, each with a switch and a rate, and a restart with a new seed or executor;
+- the capture, described below;
 - the exchange's checks, the console's log and the errors.
+
+## Capture
+
+`capture.py` decodes every frame the runtime sees, from two sources:
+- `cable`: both directions on the virtual cable between the card and the exchange;
+- `host`: what the card passed up to the host through its receive ring.
+
+Each frame becomes a row with a one-line summary, its layers and its bytes. The layers go as
+deep as the frame does: Ethernet, ARP or IPv4, UDP or TCP, then MoldUDP64 and its ITCH messages,
+or SoupBinTCP and its OUCH messages. A login's password shows as `*****`.
+
+The order sessions run over TCP, so a SoupBinTCP packet can be split across segments, and one
+segment can carry several. The decoder reassembles each direction of each connection by sequence
+number:
+- a segment that repeats bytes already seen decodes only its new bytes;
+- a gap, or a connection joined after its SYN, drops any partial packet held and starts again
+  at the next segment.
+
+The rows go into a ring of the latest 5000. Rows are numbered from 1 and the numbers are never
+reused, so a reader asks for the rows after the last number it saw. A restart numbers the new
+runtime's rows on from the old one's, like the snapshot versions.
+
+The page polls the ring twice a second and keeps the latest 300 rows that pass its filters. A
+row shows its layers and a hex dump when picked. The panel can pause, and can download the
+filtered rows as a pcap file with nanosecond timestamps, which Wireshark opens.
 
 ## API
 
@@ -52,6 +78,8 @@ GETs answer JSON. POSTs take a JSON object and answer `{"ok": true, "result": ..
 | Request | Body | Does |
 |---|---|---|
 | `GET /api/snapshot` | | The latest snapshot |
+| `GET /api/capture` | | Capture rows as `{"total", "rows"}`. `after=N` gives the rows numbered above N, oldest first; without it, the latest. `limit` (default 200, at most 1000), and the filters `protocol`, `direction`, `source`, `flow` (a substring such as `:4000`) and `book` |
+| `GET /api/capture.pcap` | | The ring's rows that pass the same filters, as a pcap file |
 | `GET /api/stream` | | Server-sent events: a `snapshot` event, at most ten a second, with the snapshot's version as its id. A reconnect with `Last-Event-ID` gets only newer ones |
 | `POST /api/kill` | | KILL |
 | `POST /api/unkill` | `{"confirm": "CLEAR KILL"}` | Clears KILL |
@@ -144,10 +172,18 @@ is poisoned, and the poison limiter then holds the fires that would match.
 
 ## Tests
 
+`sw/apps/console/test_capture.py` decodes the lab's traffic down to its ITCH and OUCH messages,
+and checks the host's copies against the cable's. It also covers:
+- TCP reassembly: split packets, several in one segment, resent and overlapping segments, gaps
+  and connections joined midway;
+- the ring, its numbering and filters, and the pcap file.
+
 `sw/apps/console/test_server.py` runs the server on localhost. It covers:
 - the token rules and the Host check;
 - the commands, rule sets and restarts, refused ones included;
 - the stream: its resume, its keep-alives, a restart, and shutdown ending it;
+- the capture API: its cursor, filters, refused queries, pcap download, and numbering across a
+  restart;
 - a log without the token;
 - where it listens.
 

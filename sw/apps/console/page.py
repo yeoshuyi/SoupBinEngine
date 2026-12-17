@@ -33,6 +33,10 @@ PAGE = """<!DOCTYPE html>
   canvas { width: 100%; height: 90px; border: 1px solid #eee; }
   input[type=number] { width: 6rem; }
   label { margin-right: .8rem; }
+  .scroll { max-height: 22rem; overflow-y: auto; }
+  #cap_rows tr { cursor: pointer; } #cap_rows tr.picked { background: #e8eef8; }
+  #cap_rows td { white-space: nowrap; } #cap_rows td.summary { white-space: normal; }
+  pre { font-size: 12px; margin: .3rem 0; }
   .log { max-height: 12rem; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 12px; }
 </style>
 </head>
@@ -67,6 +71,14 @@ PAGE = """<!DOCTYPE html>
   rules on <select id="reset_executor"><option value="model">card model</option><option value="host">host</option></select>
   <button id="reset">Restart</button></p></section>
 </div>
+<section><h2>Capture</h2>
+  <p><select id="c_protocol"><option value="">any protocol</option><option>itch</option><option>ouch</option><option>soupbintcp</option><option>mold</option><option>tcp</option><option>udp</option><option>arp</option><option>other</option></select>
+  <select id="c_direction"><option value="">any direction</option><option value="to_card">to card</option><option value="from_card">from card</option><option value="to_host">to host</option></select>
+  <select id="c_source"><option value="">cable and host</option><option value="cable">cable</option><option value="host">host</option></select>
+  flow <input id="c_flow" size="14" placeholder="e.g. :4000"> book <input id="c_book" type="number" min="0">
+  <button id="c_pause">Pause</button> <button id="c_pcap">Download pcap</button> <span id="cap_status" class="muted"></span></p>
+  <div class="grid"><div class="scroll"><table id="cap_rows"></table></div><div id="cap_detail" class="scroll"></div></div>
+</section>
 <div class="grid">
 <section><h2>Exchange checks</h2><table id="exchange"></table></section>
 <section><h2>Log</h2><div id="actions" class="log"></div><div id="errors" class="log bad"></div></section>
@@ -234,6 +246,88 @@ $("o_send").onclick = () => {
   const book = last && last.books.find(b => b.order_book_id === o.order_book_id);
   return post("/api/order", {...o, partition: book ? book.partition : 0});
 };
+
+// Capture: polled by cursor, so it never holds more than the rows on screen.
+const DIRECTION = {to_card: "to card", from_card: "from card", to_host: "to host"};
+const CAP_ROWS = 300;
+const cap = {after: null, rows: [], picked: null, paused: false, busy: false};
+
+function capQuery() {
+  const q = new URLSearchParams();
+  for (const k of ["protocol", "direction", "source", "flow", "book"]) { const v = $("c_" + k).value.trim(); if (v) q.set(k, v); }
+  return q;
+}
+
+async function capFetch(path, q) {
+  const r = await fetch(`${path}?${q}`, {headers: {"X-Token": token}});
+  if (r.ok) return r;
+  const answer = await r.json().catch(() => ({error: r.statusText}));
+  $("cap_status").textContent = answer.error || r.statusText;
+  return null;
+}
+
+async function capPoll() {
+  if (cap.paused || cap.busy || document.hidden) return;
+  cap.busy = true;
+  try {
+    const q = capQuery(); q.set("limit", CAP_ROWS);
+    if (cap.after !== null) q.set("after", cap.after);
+    const r = await capFetch("/api/capture", q);
+    if (!r) return;
+    const data = await r.json();
+    const lastIndex = data.rows.length ? data.rows[data.rows.length - 1].index : 0;
+    // Fewer than asked for means nothing else up to `total` matched.
+    cap.after = data.rows.length < CAP_ROWS ? Math.max(lastIndex, data.total) : lastIndex;
+    cap.rows = cap.rows.concat(data.rows).slice(-CAP_ROWS);
+    $("cap_status").textContent = `${data.total} frames`;
+    drawCapture();
+  } finally { cap.busy = false; }
+}
+
+function drawCapture() {
+  const t = $("cap_rows"); t.replaceChildren();
+  header(t, ["#", "time", "direction", "protocol", "bytes", "summary"]);
+  for (const row of cap.rows.slice().reverse()) {
+    const tr = t.insertRow();
+    if (cap.picked && cap.picked.index === row.index) tr.className = "picked";
+    cell(tr, row.index, "num"); cell(tr, seconds(row.time_ns), "mono"); cell(tr, DIRECTION[row.direction] || row.direction);
+    cell(tr, row.protocol); cell(tr, row.length, "num"); cell(tr, (row.bad ? "bad FCS: " : "") + row.summary, row.bad ? "summary bad" : "summary");
+    tr.onclick = () => { cap.picked = row; drawCapture(); };
+  }
+  drawDetail(cap.picked);
+}
+
+function drawDetail(row) {
+  const d = $("cap_detail"); d.replaceChildren();
+  if (!row) { const p = document.createElement("p"); p.className = "muted"; p.textContent = "Pick a row to see its layers and bytes."; d.appendChild(p); return; }
+  for (const layer of row.layers) {
+    const h = document.createElement("h3"); h.textContent = layer.name; d.appendChild(h);
+    const t = document.createElement("table");
+    for (const [k, v] of layer.fields) { const tr = t.insertRow(); cell(tr, k, "muted"); cell(tr, v, "mono"); }
+    d.appendChild(t);
+  }
+  const pre = document.createElement("pre"); const lines = [];
+  for (let i = 0; i < row.hex.length; i += 32) {
+    const chunk = row.hex.substring(i, i + 32).match(/../g);
+    const ascii = chunk.map(b => { const c = parseInt(b, 16); return c >= 32 && c < 127 ? String.fromCharCode(c) : "."; }).join("");
+    lines.push(`${(i / 2).toString(16).padStart(4, "0")}  ${chunk.join(" ").padEnd(47)}  ${ascii}`);
+  }
+  pre.textContent = lines.join("\\n"); d.appendChild(pre);
+}
+
+function capRestart() { cap.after = null; cap.rows = []; cap.picked = null; drawCapture(); capPoll(); }
+for (const k of ["protocol", "direction", "source"]) $("c_" + k).onchange = capRestart;
+for (const k of ["flow", "book"]) $("c_" + k).onchange = capRestart;
+$("c_pause").onclick = () => { cap.paused = !cap.paused; $("c_pause").textContent = cap.paused ? "Resume" : "Pause"; if (!cap.paused) capPoll(); };
+$("c_pcap").onclick = async () => {
+  const r = await capFetch("/api/capture.pcap", capQuery());
+  if (!r) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await r.blob()); a.download = "capture.pcap"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+setInterval(capPoll, 500);
+capPoll();
 
 const stream = new EventSource("/api/stream?token=" + encodeURIComponent(token));
 stream.addEventListener("snapshot", e => { $("error").textContent = ""; draw(JSON.parse(e.data)); });

@@ -37,6 +37,7 @@ from sw.apps.t2tsession.session import SessionError
 from sw.flow.tcp import TcpError
 from sw.hal.t2t import T2tError
 
+from .capture import Filter
 from .page import PAGE
 from .runtime import (
     ApplyRules,
@@ -125,6 +126,29 @@ def _order(body: dict[str, object]) -> tuple[int, str, int, int, int]:
     )
 
 
+MAX_ROWS = 1000
+FILTERS = {
+    "protocol": ("itch", "ouch", "soupbintcp", "mold", "tcp", "udp", "arp", "other"),
+    "direction": ("to_card", "from_card", "to_host"),
+    "source": ("cable", "host"),
+}
+
+
+def capture_filter(q: dict[str, str]) -> Filter:
+    """The capture filter a query asks for; ValueError if a value is not one it can be."""
+    for key, allowed in FILTERS.items():
+        if q.get(key, "") not in ("", *allowed):
+            raise ValueError(f"{key} is one of {', '.join(allowed)}")
+    flow = q.get("flow", "")
+    if len(flow) > 64:
+        raise ValueError("flow is at most 64 characters")
+    book = q.get("book", "")
+    return Filter(
+        protocol=q.get("protocol", ""), direction=q.get("direction", ""),
+        source=q.get("source", ""), flow=flow, book=int(book) if book else None,
+    )  # fmt: skip
+
+
 def command_for(path: str, body: dict[str, object]) -> Command:
     """The runtime command a POST asks for."""
     if path == "/api/kill":
@@ -188,6 +212,7 @@ class Console:
                 old.start(self.speed)
                 raise ConsoleError("clear KILL before a restart")
             new.follow(old.snapshot().version)
+            new.capture.follow(old.capture.total)
             self.config, self.runtime = config, new
             new.start(self.speed)
 
@@ -236,6 +261,8 @@ def make_server(
                 self._json(HTTPStatus.FORBIDDEN, {"error": "missing or wrong token"})
             elif url.path == "/api/snapshot":
                 self._json(HTTPStatus.OK, console.runtime.snapshot().to_dict())
+            elif url.path in ("/api/capture", "/api/capture.pcap"):
+                self._capture(url.path, parse_qs(url.query))
             else:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -323,6 +350,25 @@ def make_server(
             # The default line has the query string, which can carry the token.
             path = urlsplit(getattr(self, "path", "")).path  # none if the request line was bad
             sys.stderr.write(f"{self.address_string()} {getattr(self, 'command', '-')} {path}\n")
+
+        def _capture(self, path: str, query: dict[str, list[str]]) -> None:
+            try:
+                q = {k: v[-1] for k, v in query.items()}
+                match = capture_filter(q)
+                limit = int(q.get("limit", "200"))
+                after = int(q["after"]) if "after" in q else None
+                if not 0 <= limit <= MAX_ROWS or (after is not None and after < 0):
+                    raise ValueError(f"limit is 0 to {MAX_ROWS}, after is not negative")
+            except ValueError as e:
+                self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
+                return
+            ring = console.runtime.capture
+            if path.endswith(".pcap"):
+                self._send(HTTPStatus.OK, "application/vnd.tcpdump.pcap", ring.pcap(match))
+                return
+            total = ring.total  # before the rows: every row up to it is in the ring's copy
+            rows = ring.last(limit, match) if after is None else ring.rows(after, limit, match)
+            self._json(HTTPStatus.OK, {"total": total, "rows": [r.to_dict() for r in rows]})
 
         def _json(self, code: HTTPStatus, body: dict[str, object]) -> None:
             self._send(code, "application/json", json.dumps(body).encode())

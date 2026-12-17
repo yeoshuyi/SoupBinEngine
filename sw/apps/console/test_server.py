@@ -8,11 +8,14 @@ import socket
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
 
 import pytest
 
 from sw.apps.console.runtime import Config, ConsoleError, Runtime
 from sw.apps.console.server import Console, Server, command_for, make_server, prepare
+from sw.pktio import pcap
 
 TOKEN = "s3cret"
 
@@ -331,3 +334,77 @@ def kill_then_restart(server: Server) -> None:
     seen = runtime(server).snapshot().version
     assert call(server, "POST", "/api/reset", {"seed": 5, "executor": "model"})[0] == 200
     assert runtime(server).snapshot().version > seen  # it goes on from the old one's last
+
+
+def raw(srv: Server, path: str) -> tuple[int, str, bytes]:
+    port = srv.server_address[1]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}", "X-Token": TOKEN})
+    r = conn.getresponse()
+    data = r.read()
+    conn.close()
+    return r.status, r.getheader("Content-Type") or "", data
+
+
+def capture(srv: Server, query: str) -> dict[str, Any]:
+    status, body = call(srv, "GET", f"/api/capture?{query}")
+    assert status == 200 and isinstance(body, dict), body
+    return body
+
+
+def wait_frames(srv: Server, count: int) -> None:
+    deadline = time.monotonic() + 20
+    while runtime(srv).capture.total < count:
+        assert time.monotonic() < deadline, "the lab is not making frames"
+        time.sleep(0.05)
+
+
+def test_capture_rows_come_by_cursor_and_filter(server: Server) -> None:
+    wait_frames(server, 200)
+    assert call(server, "GET", "/api/capture", token=None)[0] == 403
+    latest = capture(server, "limit=5")
+    rows = latest["rows"]
+    assert len(rows) == 5 and [r["index"] for r in rows] == sorted(r["index"] for r in rows)
+    assert latest["total"] >= rows[-1]["index"] - 1
+    first = capture(server, "after=0&limit=3")["rows"]
+    assert [r["index"] for r in first] == [1, 2, 3]
+    assert set(first[0]) >= {"layers", "hex", "summary", "direction", "protocol", "bad"}
+    ouch_rows = capture(server, "protocol=ouch&source=cable&limit=50")["rows"]
+    assert ouch_rows and all(r["protocol"] == "ouch" and r["source"] == "cable" for r in ouch_rows)
+    book = capture(server, "book=9&limit=50")["rows"]
+    assert book and all(9 in r["books"] for r in book)
+    host = capture(server, "source=host&limit=20")["rows"]
+    assert host and all(r["direction"] == "to_host" for r in host)
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["protocol=http", "direction=up", "source=tap", "limit=-1", "limit=5000", "after=-1",
+     "book=x", "limit=two", "flow=" + "9" * 65],
+)  # fmt: skip
+def test_capture_refuses_a_bad_query(server: Server, query: str) -> None:
+    status, body = call(server, "GET", f"/api/capture?{query}")
+    assert status == 400 and isinstance(body, dict) and body["error"]
+
+
+def test_the_pcap_download_holds_the_filtered_frames(server: Server, tmp_path: Path) -> None:
+    wait_frames(server, 200)
+    status, kind, data = raw(server, "/api/capture.pcap?protocol=itch")
+    assert status == 200 and kind == "application/vnd.tcpdump.pcap"
+    path = tmp_path / "c.pcap"
+    path.write_bytes(data)
+    records = list(pcap.read(path))
+    assert records
+    port = runtime(server).lab.profile.feed_udp_port
+    assert all(int.from_bytes(r.frame[36:38], "big") == port for r in records)  # all feed
+    assert len(records) < runtime(server).capture.total  # and not everything
+    assert raw(server, "/api/capture.pcap?protocol=nope")[0] == 400
+
+
+def test_a_restart_numbers_capture_rows_on(server: Server) -> None:
+    wait_frames(server, 50)
+    before = runtime(server).capture.total
+    assert call(server, "POST", "/api/reset", {"seed": 4, "executor": "model"})[0] == 200
+    wait_frames(server, before + 1)
+    rows = capture(server, "after=0&limit=5")["rows"]
+    assert rows and rows[0]["index"] > before

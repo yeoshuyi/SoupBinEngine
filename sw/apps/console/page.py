@@ -1,16 +1,15 @@
 """The console's page: one HTML document with its style and script, no outside resources."""
 
-# ruff: noqa: E501, RUF001  (HTML and script, laid out for reading; dashes are placeholders)
+# ruff: noqa: E501  (HTML and script, laid out for reading)
 
 PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SoupBinEngine console</title>
+<title>SoupBinEngine</title>
 <style>
   body { font: 14px system-ui, sans-serif; margin: 1rem auto; max-width: 90rem; padding: 0 1rem; color: #222; }
-  h1 { font-size: 1.2rem; margin: 0 0 .5rem; }
   section { border: 1px solid #ccc; border-radius: 6px; padding: .6rem .9rem; margin: .7rem 0; }
   h2 { font-size: 1rem; margin: 0 0 .4rem; }
   h3 { font-size: .9rem; margin: .4rem 0 .2rem; }
@@ -38,53 +37,39 @@ PAGE = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-<h1>SoupBinEngine console</h1>
 <div id="bar">
-  <button id="kill" title="Stops every trigger now">KILL</button>
+  <button id="kill" title="Stop every trigger now">KILL</button>
   <span id="killed" hidden>KILLED</span>
-  <button id="unkill" hidden>Clear KILL…</button>
+  <button id="unkill" hidden>Clear KILL</button>
   <button id="disarm">Disarm all</button>
-  <span>mode <b id="mode">–</b></span>
-  <span>rules run on <b id="executor">–</b></span>
-  <span>time <b id="time" class="mono">–</b></span>
-  <span>watchdog <b id="watchdog">–</b></span>
-  <span>heartbeats <b id="heartbeats" class="mono">–</b></span>
-  <span>strategy <b id="strategy">–</b></span>
-  <span>link <b id="link">–</b></span>
+  <span><b id="mode">-</b>, rules on <b id="executor">-</b></span>
+  <span class="mono" id="time">-</span>
+  <span>watchdog <b id="watchdog">-</b></span>
+  <label><input type="checkbox" id="strategy_on"> strategy</label>
+  <label><input type="checkbox" id="heartbeat_on"> heartbeat</label>
 </div>
 <p id="error"></p>
-<section><h2>Sessions</h2><table id="sessions"></table></section>
-<section><h2>Order books</h2><p class="muted">The host's copy, from the feed the card mirrors, next to the exchange's own.
-  The match flag compares every level.</p><div id="books" class="grid"></div></section>
+<section><h2>Order books: host and exchange</h2><div id="books" class="grid"></div></section>
 <div class="grid">
 <section><h2>Trades</h2><table id="trades"></table></section>
-<section><h2>Rules</h2><table id="rules"></table>
-  <h3>Trigger outcomes</h3><table id="counters"></table></section>
+<section><h2>Sessions</h2><table id="sessions"></table>
+  <h2>Rules</h2><table id="rules"></table><p id="counters" class="mono muted"></p></section>
 </div>
-<section><h2>Simulator</h2>
-  <div class="grid">
-  <div><h3>Bots</h3><table id="bots"></table>
-    <h3>Restart</h3><p>seed <input id="seed" type="number" min="0" value="1">
-    rules on <select id="reset_executor"><option value="model">card model</option><option value="host">host executor</option></select>
-    <button id="reset">Restart</button></p></div>
-  <div><h3>The other player</h3>
-    <p class="muted">An order typed at the exchange, as a trader on the X520 side would send it.</p>
-    <p><select id="p_book"></select> <select id="p_side"><option value="S">sell</option><option value="B">buy</option></select>
-    qty <input id="p_qty" type="number" min="1" value="1"> price <input id="p_price" type="number" min="1" value="999">
-    <select id="p_tif"><option value="0">day</option><option value="3">IOC</option></select>
-    <button id="p_send">Send</button></p>
-    <h3>Our session</h3>
-    <p><select id="o_book"></select> <select id="o_side"><option value="B">buy</option><option value="S">sell</option></select>
-    qty <input id="o_qty" type="number" min="1" value="1"> price <input id="o_price" type="number" min="1" value="990">
-    <button id="o_send">Send</button></p>
-    <h3>Switches</h3>
-    <p><label><input type="checkbox" id="strategy_on"> strategy (BBO lifter)</label>
-    <label><input type="checkbox" id="heartbeat_on"> heartbeat</label></p></div>
-  </div>
-</section>
+<div class="grid">
+<section><h2>Send an order</h2>
+  <p><select id="o_from"><option value="player">as the other player</option><option value="ours">from our session</option></select>
+  <select id="o_book"></select> <select id="o_side"><option value="S">sell</option><option value="B">buy</option></select>
+  qty <input id="o_qty" type="number" min="1" value="1"> price <input id="o_price" type="number" min="1" value="999">
+  <select id="o_tif"><option value="0">day</option><option value="3">IOC</option></select>
+  <button id="o_send">Send</button></p></section>
+<section><h2>Bots</h2><table id="bots"></table>
+  <p>seed <input id="seed" type="number" min="0" value="1">
+  rules on <select id="reset_executor"><option value="model">card model</option><option value="host">host</option></select>
+  <button id="reset">Restart</button></p></section>
+</div>
 <div class="grid">
 <section><h2>Exchange checks</h2><table id="exchange"></table></section>
-<section><h2>Console log</h2><div id="actions" class="log"></div><div id="errors" class="log bad"></div></section>
+<section><h2>Log</h2><div id="actions" class="log"></div><div id="errors" class="log bad"></div></section>
 </div>
 <script>
 "use strict";
@@ -109,38 +94,34 @@ function seconds(ns) { const t = ns / 1e9; const d = new Date(t * 1000); return 
 function draw(snap) {
   last = snap;
   $("mode").textContent = snap.mode;
-  $("executor").textContent = {model: "card model", host: "host executor", card: "card"}[snap.executor] || snap.executor;
+  $("executor").textContent = {model: "card model", host: "host", card: "card"}[snap.executor] || snap.executor;
   $("time").textContent = seconds(snap.t_ns);
   $("killed").hidden = !snap.killed; $("unkill").hidden = !snap.killed;
-  $("watchdog").textContent = snap.watchdog_expired ? "EXPIRED" : "ok";
+  $("watchdog").textContent = snap.watchdog_expired ? "expired" : "ok";
   $("watchdog").className = snap.watchdog_expired ? "bad" : "good";
-  $("heartbeats").textContent = snap.heartbeats + (snap.heartbeat ? "" : " (off)");
-  $("strategy").textContent = snap.strategy ? "on" : "off";
   $("strategy_on").checked = snap.strategy; $("heartbeat_on").checked = snap.heartbeat;
-  const up = snap.sessions.every(s => s.state === "open");
-  $("link").textContent = up ? "sessions open" : "session down"; $("link").className = up ? "good" : "bad";
 
   const st = $("sessions"); st.replaceChildren();
-  header(st, ["partition", "account", "state", "connection", "orders", "live", "card fired", "fills", "heartbeats"]);
+  header(st, ["account", "state", "runs on", "orders", "live", "fired", "fills"]);
   for (const s of snap.sessions) {
     const tr = st.insertRow();
-    for (const v of [s.partition, s.username, s.state, s.on_card ? "on the card" : "on the host", s.orders, s.live, s.by_trigger, s.fills, s.heartbeats_sent]) cell(tr, v);
+    cell(tr, s.username, "mono"); cell(tr, s.state, s.state === "open" ? "good" : "bad"); cell(tr, s.on_card ? "card" : "host");
+    for (const v of [s.orders, s.live, s.by_trigger, s.fills]) cell(tr, v, "num");
   }
 
   const books = $("books"); books.replaceChildren();
   for (const b of snap.books) books.appendChild(bookPanel(b));
-  for (const id of ["p_book", "o_book"]) {
-    const sel = $(id);
-    if (sel.options.length !== snap.books.length) {
-      sel.replaceChildren(...snap.books.map(b => new Option(`${b.symbol} (${b.order_book_id})`, b.order_book_id)));
-    }
+  const sel = $("o_book");
+  if (sel.options.length !== snap.books.length) {
+    sel.replaceChildren(...snap.books.map(b => new Option(b.symbol, b.order_book_id)));
   }
 
   const tt = $("trades"); tt.replaceChildren();
   header(tt, ["time", "book", "qty", "price", "buyer", "seller"]);
+  const symbol = Object.fromEntries(snap.books.map(b => [b.order_book_id, b.symbol]));
   for (const t of snap.trades.slice().reverse().slice(0, 15)) {
     const tr = tt.insertRow();
-    cell(tr, seconds(t.t_ns), "mono"); cell(tr, t.order_book_id); cell(tr, t.quantity, "num"); cell(tr, t.price, "num");
+    cell(tr, seconds(t.t_ns), "mono"); cell(tr, symbol[t.order_book_id] || t.order_book_id); cell(tr, t.quantity, "num"); cell(tr, t.price, "num");
     cell(tr, t.buyer, t.buyer.startsWith("CARD") ? "good" : ""); cell(tr, t.seller, t.seller.startsWith("CARD") ? "good" : "");
   }
 
@@ -151,9 +132,8 @@ function draw(snap) {
     cell(tr, r.name, "mono"); cell(tr, r.credits, "num"); cell(tr, r.triggers, "num"); cell(tr, r.committed, "num"); cell(tr, r.poisoned, "num");
     cell(tr, r.stopped.map(([k, v]) => `${k} ${v}`).join(", "), "muted");
   }
-  if (!snap.rules.length) cell(rt.insertRow(), "no rules on the block", "muted");
-  const ct = $("counters"); ct.replaceChildren();
-  for (const [k, v] of snap.counters) { const tr = ct.insertRow(); cell(tr, k, "mono"); cell(tr, v, "num"); }
+  if (!snap.rules.length) cell(rt.insertRow(), "no rules", "muted");
+  $("counters").textContent = snap.counters.map(([k, v]) => `${k} ${v}`).join("   ");
 
   drawBots(snap.bots);
 
@@ -201,12 +181,12 @@ function drawBots(bots) {
 function bookPanel(b) {
   const div = document.createElement("div");
   const h = document.createElement("h3");
-  h.textContent = `${b.symbol} (${b.order_book_id}) ${b.state || ""} `;
+  h.textContent = `${b.symbol} ${(b.state || "").toLowerCase()} `;
   const flag = document.createElement("span");
-  flag.textContent = b.match ? "host = exchange" : "MISMATCH"; flag.className = b.match ? "good" : "bad";
+  flag.textContent = b.match ? "match" : "MISMATCH"; flag.className = b.match ? "good" : "bad";
   h.appendChild(flag); div.appendChild(h);
   const t = document.createElement("table"); t.className = "ladder";
-  header(t, ["host bid", "", "host ask", "", "exch bid", "", "exch ask", ""]);
+  header(t, ["host bid", "", "ask", "", "exchange bid", "", "ask", ""]);
   const rows = Math.max(b.host_bids.length, b.host_asks.length, b.exchange_bids.length, b.exchange_asks.length);
   for (let i = 0; i < rows; i++) {
     const tr = t.insertRow();
@@ -236,7 +216,7 @@ function depthChart(c, bids, asks) {
 }
 
 $("kill").onclick = () => post("/api/kill");
-$("disarm").onclick = () => { if (confirm("Take every rule's credits?")) post("/api/disarm"); };
+$("disarm").onclick = () => { if (confirm("Disarm every rule?")) post("/api/disarm"); };
 $("unkill").onclick = () => {
   const typed = prompt("Type CLEAR KILL to let the triggers fire again.");
   if (typed !== null) post("/api/unkill", {confirm: typed});
@@ -248,16 +228,16 @@ function order(prefix) {
   return {order_book_id: Number($(prefix + "book").value), side: $(prefix + "side").value,
           quantity: Number($(prefix + "qty").value), price: Number($(prefix + "price").value)};
 }
-$("p_send").onclick = () => post("/api/player_order", {...order("p_"), time_in_force: Number($("p_tif").value)});
 $("o_send").onclick = () => {
-  const book = last && last.books.find(b => b.order_book_id === Number($("o_book").value));
-  const partition = book ? book.partition : 0;
-  post("/api/order", {...order("o_"), partition});
+  const o = {...order("o_"), time_in_force: Number($("o_tif").value)};
+  if ($("o_from").value === "player") return post("/api/player_order", o);
+  const book = last && last.books.find(b => b.order_book_id === o.order_book_id);
+  return post("/api/order", {...o, partition: book ? book.partition : 0});
 };
 
 const stream = new EventSource("/api/stream?token=" + encodeURIComponent(token));
 stream.addEventListener("snapshot", e => { $("error").textContent = ""; draw(JSON.parse(e.data)); });
-stream.onerror = () => { $("error").textContent = "connection lost; reconnecting…"; };
+stream.onerror = () => { $("error").textContent = "Connection lost. Reconnecting."; };
 </script>
 </body>
 </html>

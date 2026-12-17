@@ -15,7 +15,7 @@ import ipaddress
 import struct
 import threading
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 
 from sw.pktio import pcap
@@ -85,29 +85,37 @@ class Filter:
 LOGIN = ord("L")
 PASSWORD = slice(9, 19)  # a login request's password, from the start of its packet
 MAX_STREAMS = 256  # connections followed at once; the oldest is dropped past it
+SECRETS = 8  # password ranges kept per stream, to blank them in resent segments too
 
 
 @dataclass
 class _Part:
-    """Bytes held for an unfinished packet that came in one frame: where they start in the
-    stream's buffer, and in which row's frame."""
+    """One segment's payload: where it sits in the stream, and in which row's frame."""
 
-    start: int
+    pos: int  # stream position of its first byte
+    length: int
     row: int
-    offset: int  # of the first byte, in the row's frame
+    offset: int  # of its first byte, in the row's frame
 
 
 @dataclass
 class _Stream:
-    """One direction of a TCP connection, put back in order and framed as SoupBinTCP."""
+    """One direction of a TCP connection, put back in order and framed as SoupBinTCP.
 
-    next_seq: int | None = None
+    Positions count bytes from `base`, the sequence number of the first byte followed.
+    """
+
+    base: int
+    next_pos: int = 0  # the next byte expected
     held: bytearray = field(default_factory=bytearray)  # an unfinished packet
-    parts: list[_Part] = field(default_factory=list)
+    held_pos: int = 0  # where `held` starts
+    parts: list[_Part] = field(default_factory=list)  # segments with bytes in `held`
+    secrets: deque[tuple[int, int]] = field(default_factory=lambda: deque(maxlen=SECRETS))
 
-    def drop(self) -> None:
-        self.held.clear()
-        self.parts.clear()
+    def position(self, seq: int) -> int:
+        """`seq` as a position, taking the nearer way round the 32-bit sequence space."""
+        expected = (self.base + self.next_pos) % 2**32
+        return self.next_pos + ((seq - expected + 2**31) % 2**32 - 2**31)
 
 
 @dataclass
@@ -123,8 +131,8 @@ class Decoder:
     """Frames to rows. It keeps the TCP streams, so feed it every frame of a source in order.
 
     A login's password is blanked in the bytes a row keeps, by its place in the stream, so it
-    never reaches the hex view or a pcap file. If it began in an earlier frame, `decode` returns
-    the earlier row's part to blank as well.
+    never reaches the hex view or a pcap file: in a resent segment too, and if it began in an
+    earlier frame, `decode` returns the earlier rows' parts to blank.
     """
 
     def __init__(self, feed_port: int) -> None:
@@ -208,8 +216,11 @@ class Decoder:
             key = (src, sport, dst, dport)
             if bad:  # the far end drops it: decoded alone, it never joins the stream
                 layers.append(Layer("TCP", (("note", "bad FCS: not part of the stream"),)))
-                alone = _Stream()
-                return self._packets(alone, payload, start, out, layers, messages), flow
+                alone = _Stream(base=seq)
+                known = self._streams.get(key)
+                if known is not None:
+                    alone.secrets.extend(_moved(known.secrets, known.position(seq)))
+                return self._segment(alone, seq, payload, start, out, layers, messages), flow
             return self._tcp(key, seq, flags, payload, start, out, layers, messages), flow
         return "other", ""
 
@@ -238,24 +249,12 @@ class Decoder:
         if syn or rst:  # a new connection, or the end of this one
             self._streams.pop(key, None)
             if syn:
-                self._follow(key, _Stream(next_seq=(seq + 1) % 2**32))
+                self._follow(key, _Stream(base=(seq + 1) % 2**32))
             return "tcp"
         stream = self._streams.get(key)
         if stream is None:  # joined mid-stream: assume this segment starts a packet
-            stream = self._follow(key, _Stream(next_seq=seq))
-        found = "tcp"
-        if payload:
-            assert stream.next_seq is not None
-            skip = (stream.next_seq - seq) % 2**32
-            if skip >= len(payload) and skip < 2**31:
-                layers.append(Layer("TCP", (("note", "retransmission"),)))
-            else:
-                if skip >= 2**31:  # a gap: bytes are missing, so start again from this segment
-                    stream.drop()
-                    layers.append(Layer("TCP", (("note", "gap: stream restarted"),)))
-                    skip = 0
-                stream.next_seq = (seq + len(payload)) % 2**32
-                found = self._packets(stream, payload[skip:], start + skip, out, layers, messages)
+            stream = self._follow(key, _Stream(base=seq))
+        found = self._segment(stream, seq, payload, start, out, layers, messages)
         if fin:
             self._streams.pop(key, None)
         return found
@@ -266,13 +265,37 @@ class Decoder:
         self._streams[key] = stream
         return stream
 
+    def _segment(
+        self, stream: _Stream, seq: int, payload: bytes, start: int, out: _Frame,
+        layers: list[Layer], messages: list[tuple[str, Decoded]],
+    ) -> str:  # fmt: skip
+        """One segment's payload: blank known secrets in it, then frame any new bytes."""
+        if not payload:
+            return "tcp"
+        pos, end = stream.position(seq), stream.position(seq) + len(payload)
+        for lo, hi in stream.secrets:  # a password already seen, sent again
+            a, b = max(lo, pos), min(hi, end)
+            if a < b:
+                out.data[start + a - pos : start + b - pos] = b"*" * (b - a)
+        if pos > stream.next_pos:  # a gap: bytes are missing, so start again from this segment
+            stream.held.clear()
+            stream.parts.clear()
+            stream.held_pos = stream.next_pos = pos
+            layers.append(Layer("TCP", (("note", "gap: stream restarted"),)))
+        if end > stream.held_pos:  # some of it is held, or new: a login may yet cover it
+            stream.parts.append(_Part(pos, len(payload), out.index, start))
+        if end <= stream.next_pos:
+            layers.append(Layer("TCP", (("note", "retransmission"),)))
+            return "tcp"
+        stream.held += payload[stream.next_pos - pos :]
+        stream.next_pos = end
+        return self._packets(stream, out, layers, messages)
+
     def _packets(
-        self, stream: _Stream, data: bytes, start: int, out: _Frame, layers: list[Layer],
+        self, stream: _Stream, out: _Frame, layers: list[Layer],
         messages: list[tuple[str, Decoded]],
     ) -> str:  # fmt: skip
-        """Frame the stream's new bytes into SoupBinTCP packets and decode each one."""
-        stream.parts.append(_Part(len(stream.held), out.index, start))
-        stream.held += data
+        """Frame the held bytes into SoupBinTCP packets and decode each one."""
         found = "tcp"
         while len(stream.held) >= 2:
             end = 2 + int.from_bytes(stream.held[:2], "big")
@@ -280,14 +303,12 @@ class Decoder:
                 break
             packet = bytes(stream.held[:end])
             if end > PASSWORD.stop and packet[2] == LOGIN:
-                self._blank(stream, PASSWORD.start, PASSWORD.stop, out)
-            ends = _ends(stream)
+                secret = (stream.held_pos + PASSWORD.start, stream.held_pos + PASSWORD.stop)
+                stream.secrets.append(secret)
+                self._blank(stream, *secret, out)
             del stream.held[:end]
-            stream.parts = [
-                _Part(max(q.start - end, 0), q.row, q.offset + max(end - q.start, 0))
-                for q, q_end in zip(stream.parts, ends, strict=True)
-                if q_end > end
-            ]
+            stream.held_pos += end
+            stream.parts = [q for q in stream.parts if q.pos + q.length > stream.held_pos]
             try:
                 p = soupbintcp.decode(packet)
             except ValueError as e:
@@ -303,21 +324,21 @@ class Decoder:
         return found
 
     def _blank(self, stream: _Stream, lo: int, hi: int, out: _Frame) -> None:
-        """Blank held bytes [lo, hi) in whichever rows' frames they came in."""
-        for q, q_end in zip(stream.parts, _ends(stream), strict=True):
-            a, b = max(lo, q.start), min(hi, q_end)
+        """Blank stream positions [lo, hi) in every row whose frame carried them."""
+        for q in stream.parts:
+            a, b = max(lo, q.pos), min(hi, q.pos + q.length)
             if a >= b:
                 continue
-            at = q.offset + a - q.start
+            at = q.offset + a - q.pos
             if q.row == out.index:
                 out.data[at : at + b - a] = b"*" * (b - a)
             else:
                 out.patches.append((q.row, at, b - a))
 
 
-def _ends(stream: _Stream) -> list[int]:
-    """Where each part's bytes end in the buffer: where the next starts, or the end of it all."""
-    return [q.start for q in stream.parts[1:]] + [len(stream.held)]
+def _moved(secrets: Iterable[tuple[int, int]], to: int) -> list[tuple[int, int]]:
+    """Secret ranges counted from position `to` instead."""
+    return [(lo - to, hi - to) for lo, hi in secrets]
 
 
 class Capture:
@@ -330,6 +351,7 @@ class Capture:
         self._feed_port = feed_port
         self.total = 0  # every row added, the ones that fell out of the ring too
         self._followed = False
+        self._renumbered = (0, 0)
 
     def follow(self, total: int) -> None:
         """Number the rows on from `total`, the ones already here too: a restart's capture
@@ -340,6 +362,7 @@ class Capture:
             self._followed = True
             self._rows = deque((replace(r, index=r.index + total) for r in self._rows),
                                maxlen=self._rows.maxlen)  # fmt: skip
+            self._renumbered = (self.total, total)  # rows up to the first were moved by the second
             self.total += total
 
     def add(
@@ -364,6 +387,9 @@ class Capture:
 
     def _blank(self, at: int, offset: int, length: int) -> None:
         """Blank bytes of a kept row's frame; a row already out of the ring needs nothing."""
+        upto, by = self._renumbered
+        if at <= upto:  # a row numbered before `follow`, as the decoder still knows it
+            at += by
         first = self._rows[0].index if self._rows else at + 1
         if at < first:
             return

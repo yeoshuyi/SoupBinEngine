@@ -60,10 +60,12 @@ or SoupBinTCP and its OUCH messages.
 
 A login's password shows as `*****` in the decoded fields. The decoder also blanks it in the
 bytes the row keeps, by its place in the stream, so it is not in the hex view or a pcap file
-either. A login split over two frames is blanked in both.
+either. Each stream remembers where its last few passwords were, so a login split over frames,
+or sent again, is blanked in every frame that carries any of it.
 
 A frame that cannot be decoded still gets a row, with the error in its layers: frames come off
-the wire, and the decoder runs in the runtime's own thread, so one must never stop the loop.
+the wire, and the decoder runs in the runtime's own thread, so one must never stop the loop. Such a
+row keeps no bytes.
 
 The order sessions run over TCP, so a SoupBinTCP packet can be split across segments, and one
 segment can carry several. The decoder reassembles each direction of each connection by sequence

@@ -264,3 +264,58 @@ def test_a_decoder_failure_is_a_row_not_a_crash(monkeypatch: pytest.MonkeyPatch)
     row = cap.add(0, "cable", "to_card", b"x" * 60)
     assert row.summary == "not decoded" and "IndexError: boom" in str(row.layers)
     assert cap.total == 1
+
+
+def kept(cap: Capture) -> bytes:
+    return b"".join(r.frame for r in cap.rows(limit=10**6)) + cap.pcap()
+
+
+def test_a_resent_login_has_its_password_blanked_too() -> None:
+    raw = login()
+    whole = Capture(P.feed_udp_port)  # sent whole, then all of it again
+    opened(whole)
+    whole.add(1, "cable", "from_card", segment(100, raw))
+    assert "retransmission" in str(whole.add(2, "cable", "from_card", segment(100, raw)).layers)
+    more = Capture(P.feed_udp_port)  # sent again with new bytes after it
+    opened(more)
+    more.add(1, "cable", "from_card", segment(100, raw))
+    assert (
+        "enter_order"
+        in more.add(2, "cable", "from_card", segment(100, raw + enter(1, 990))).summary
+    )
+    early = Capture(P.feed_udp_port)  # the first piece sent again before the rest came
+    opened(early)
+    early.add(1, "cable", "from_card", segment(100, raw[:12]))
+    early.add(2, "cable", "from_card", segment(100, raw[:12]))
+    early.add(3, "cable", "from_card", segment(112, raw[12:]))
+    for cap in (whole, more, early):
+        assert b"hun" not in kept(cap) and b"ter2" not in kept(cap)
+
+
+def test_a_login_split_across_a_restart_is_blanked_in_both() -> None:
+    cap = Capture(P.feed_udp_port)
+    opened(cap)
+    raw = login()
+    cap.add(1, "cable", "from_card", segment(100, raw[:12]))
+    cap.follow(1000)
+    cap.add(2, "cable", "from_card", segment(112, raw[12:]))
+    assert [r.index for r in cap.rows()] == [1001, 1002, 1003]
+    assert b"hun" not in kept(cap) and b"ter2" not in kept(cap)
+
+
+def test_a_bad_frame_resending_a_known_password_is_blanked() -> None:
+    cap = Capture(P.feed_udp_port)
+    opened(cap)
+    raw = login()
+    cap.add(1, "cable", "from_card", segment(100, raw))
+    cap.add(2, "cable", "from_card", segment(105, raw[5:]), bad=True)
+    assert b"hun" not in kept(cap)
+
+
+def test_bytes_from_before_a_joined_stream_began_are_a_resend() -> None:
+    cap = Capture(P.feed_udp_port)
+    a = enter(1, 990)
+    cap.add(0, "cable", "from_card", segment(5000, a[:20]))  # joined here, half a packet
+    early = cap.add(1, "cable", "from_card", segment(4990, bytes(10)))  # bytes before it
+    assert "retransmission" in str(early.layers)
+    assert cap.add(2, "cable", "from_card", segment(5020, a[20:])).protocol == "ouch"

@@ -35,16 +35,15 @@ The page trades, so the server is careful about who reaches it:
 
 The page has no outside resources: its style and script are inline. It follows the stream and
 shows:
-- a status bar that stays on top: the KILL button, KILL state and its typed clearing, disarm
-  all, the mode, which executor runs the rules, the model time, the watchdog and the heartbeat;
-- the sessions;
-- each order book from the host's copy and from the exchange, side by side, with the match flag
+- a status bar that stays on top: KILL and its typed clearing, disarm all, the mode and
+  executor, the model time, the watchdog, and the strategy and heartbeat switches;
+- each order book from the host's copy and from the exchange, side by side, with a match flag
   and a depth chart;
-- the latest trades, with who was on each side;
-- the rules, the trigger's outcome counters and the exchange's checks;
-- the simulator: each bot's switch and rate, a restart with a new seed or executor, an order
-  from the other player, an order of our own, and the strategy and heartbeat switches;
-- the console's log and the errors.
+- the latest trades, with the owner on each side;
+- the sessions, the rules and the trigger's outcome counters;
+- an order form: as the other player, at the exchange, or from our own session;
+- the bots, each with a switch and a rate, and a restart with a new seed or executor;
+- the exchange's checks, the console's log and the errors.
 
 ## API
 

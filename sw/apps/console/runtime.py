@@ -24,6 +24,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 
+from sw.apps.console.capture import Capture
 from sw.apps.t2tctl.control import CONTINUOUS, Controller, RuleStats
 from sw.apps.t2tctl.host import HostExecutor
 from sw.apps.t2tctl.image import Card, Problem, compile_image, validate
@@ -313,6 +314,8 @@ class Runtime:
         self.lab.exchange.listeners.append(self._on_events)
         p = self.lab.profile
         self._feed = ipaddress.IPv4Address(p.feed_group).packed + p.feed_udp_port.to_bytes(2, "big")
+        self.capture = Capture(p.feed_udp_port)
+        self.cable_frames = 0
         self._setting_up = True  # waits while setting up let the lab run
         self.shares: list[_Share] = []
         self.sessions: list[OrderSession] = []
@@ -493,8 +496,13 @@ class Runtime:
         card = self.lab.card
         card.cycles = max(card.cycles, self.cycles())  # the card's clock keeps up with time
         self.lab.step()
+        for c in self.lab.captured:  # drained every step: the ring keeps the latest
+            self.capture.add(c.time_ns, "cable", c.direction.value, c.frame, c.bad_fcs)
+        self.cable_frames += len(self.lab.captured)
+        self.lab.captured.clear()
         while rx := self.lab.nic.receive(0):
             for frame in rx:
+                self.capture.add(self.lab.t, "host", "to_host", frame.data, frame.bad)
                 if not frame.bad:
                     self._route(frame)
 
@@ -721,7 +729,7 @@ class Runtime:
                 for b in self.players.bots.values()
             ),
             exchange=tuple(asdict(self.lab.exchange.stats).items()),
-            frames=len(self.lab.captured),
+            frames=self.cable_frames,
             actions=tuple(self.actions),
             errors=tuple(self.errors),
         )

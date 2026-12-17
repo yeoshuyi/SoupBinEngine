@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from sw.apps.console.capture import Capture, Filter
+from sw.apps.console.capture import MAX_STREAMS, Capture, Decoder, Filter
 from sw.apps.console.runtime import Config, Runtime
-from sw.flow.packet import ACK, PSH, SYN, Segment, build_segment
+from sw.flow.packet import ACK, FIN, PSH, RST, SYN, Segment, build_segment
 from sw.pktio import pcap
 from sw.pktio.profile import Profile
 from sw.proto import ouch, soupbintcp
@@ -51,7 +51,10 @@ def test_the_lab_traffic_decodes_down_to_its_messages() -> None:
     secret = rt.config.accounts[0].password
     logins = [r for r in rows if "login_request" in r.summary]
     assert logins and all(dict(f for la in r.layers for f in la.fields)["password"] == "*****"
-                          and secret not in str(r.to_dict()["layers"]) for r in logins)  # fmt: skip
+                          for r in logins)  # fmt: skip
+    assert secret.encode() not in b"".join(r.frame for r in rows)
+    assert secret.encode().hex() not in str([r.to_dict() for r in rows])
+    assert secret.encode() not in cap.pcap()
     adds = [r for r in rows if r.protocol == "itch" and "add_order" in r.summary]
     assert adds and all(r.books for r in adds) and "side=" in adds[0].summary
     assert [la.name for la in adds[0].layers][:4] == ["Ethernet", "IPv4", "UDP", "MoldUDP64"]
@@ -167,3 +170,97 @@ def test_bytes_lost_mid_packet_drop_the_piece_held() -> None:
     cap.add(1, "cable", "from_card", segment(100, a + b[:5]))  # holds 5 bytes of b
     after = cap.add(2, "cable", "from_card", segment(100 + len(a) + len(b) + 7, c))  # b's rest lost
     assert after.protocol == "ouch" and "order_token=00000000000003" in after.summary
+
+
+def login(password: str = "hunter2") -> bytes:
+    return soupbintcp.encode(
+        "login_request",
+        {"username": "CARD01", "password": password, "requested_session": "",
+         "requested_sequence_number": 1},
+    )  # fmt: skip
+
+
+def opened(cap: Capture, seq: int = 99) -> None:
+    cap.add(0, "cable", "from_card", segment(seq, flags=SYN))
+
+
+def test_a_login_split_over_frames_has_its_password_blanked_in_both() -> None:
+    cap = Capture(P.feed_udp_port)
+    opened(cap)
+    raw = login()
+    first = cap.add(1, "cable", "from_card", segment(100, raw[:12]))  # 3 bytes of the password
+    second = cap.add(2, "cable", "from_card", segment(112, raw[12:]))
+    assert "login_request" in second.summary
+    kept = [r.frame for r in cap.rows()]
+    assert all(b"hunter" not in f and b"ter2" not in f for f in kept)
+    assert kept[1].count(b"*") == 3 and kept[2].count(b"*") == 7  # the field is 10 wide
+    assert first.frame.count(b"hun") == 1  # the row given back was made before the login ended
+    for i in range(50):
+        cap.add(3 + i, "cable", "from_card", segment(100 + len(raw) + i * len(raw), raw))
+    (stream,) = cap._decoders["cable"]._streams.values()
+    assert not stream.held and len(stream.parts) <= 1  # nothing kept for packets done with
+
+
+def test_a_poisoned_segment_stays_out_of_the_stream() -> None:
+    cap = Capture(P.feed_udp_port)
+    opened(cap)
+    poisoned = cap.add(1, "cable", "from_card", segment(100, enter(1, 990)), bad=True)
+    real = cap.add(2, "cable", "from_card", segment(100, enter(2, 991)))  # the same SEQ
+    assert poisoned.bad and "order_token=00000000000001" in poisoned.summary
+    assert any(("note", "bad FCS: not part of the stream") in la.fields for la in poisoned.layers)
+    assert real.protocol == "ouch" and "order_token=00000000000002" in real.summary
+
+
+def test_sequence_numbers_wrap_and_rst_or_fin_end_a_stream() -> None:
+    cap = Capture(P.feed_udp_port)
+    a, b = enter(1, 990), enter(2, 991)
+    opened(cap, 2**32 - 10)
+    assert cap.add(1, "cable", "from_card", segment(2**32 - 9, a)).protocol == "ouch"
+    wrapped = (2**32 - 9 + len(a)) % 2**32
+    assert "00000000000002" in cap.add(2, "cable", "from_card", segment(wrapped, b)).summary
+    assert cap.add(3, "cable", "from_card", segment(wrapped, b)).protocol == "tcp"  # resent
+    cap.add(4, "cable", "from_card", segment(5, flags=RST | ACK))
+    assert cap.add(5, "cable", "from_card", segment(wrapped, b)).protocol == "ouch"  # not a resend
+    cap.add(6, "cable", "from_card", segment(1, flags=RST | ACK))
+    assert cap.add(5, "cable", "from_card", segment(777, a)).protocol == "ouch"  # joined anew
+    cap.add(6, "cable", "from_card", segment(777 + len(a), b"", flags=FIN | ACK))
+    assert cap.add(7, "cable", "from_card", segment(777, a)).protocol == "ouch"  # not a resend
+
+
+def test_the_streams_followed_are_bounded() -> None:
+    decoder = Decoder(P.feed_udp_port)
+    for port in range(MAX_STREAMS + 50):
+        frame = build_segment(
+            Segment(MAC_A, MAC_B, P.card_ip, P.exchange_ip, port, 4000, 1, 1, SYN, b"")
+        )
+        decoder.decode(port, 0, "cable", "from_card", frame)
+    assert len(decoder._streams) == MAX_STREAMS
+
+
+def test_malformed_headers_get_a_row_with_the_error() -> None:
+    cap = Capture(P.feed_udp_port)
+    good = bytearray(segment(100, enter(1, 990)))
+    short_ip = bytearray(good)
+    short_ip[14] = 0x44  # a 16-byte IPv4 header
+    assert "header 16 bytes" in str(cap.add(0, "cable", "from_card", bytes(short_ip)).layers)
+    short_tcp = bytearray(good)
+    short_tcp[14 + 20 + 12] = 0x20  # an 8-byte TCP header
+    row = cap.add(1, "cable", "from_card", bytes(short_tcp))
+    assert row.protocol == "tcp" and "data offset 8" in str(row.layers)
+    fragment = bytearray(good)
+    fragment[14 + 6] = 0x20  # more fragments
+    assert "fragment" in str(cap.add(2, "cable", "from_card", bytes(fragment)).layers)
+    mold = udp_frame(P.feed_udp_port, b"\xff" * 10 + bytes(10))  # a session that is not ASCII
+    assert cap.add(3, "cable", "to_card", mold).protocol == "udp"
+
+
+def test_a_decoder_failure_is_a_row_not_a_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    cap = Capture(P.feed_udp_port)
+
+    def broken(*args: object) -> None:
+        raise IndexError("boom")
+
+    monkeypatch.setattr(Decoder, "decode", broken)
+    row = cap.add(0, "cable", "to_card", b"x" * 60)
+    assert row.summary == "not decoded" and "IndexError: boom" in str(row.layers)
+    assert cap.total == 1

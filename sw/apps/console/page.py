@@ -250,7 +250,7 @@ $("o_send").onclick = () => {
 // Capture: polled by cursor, so it never holds more than the rows on screen.
 const DIRECTION = {to_card: "to card", from_card: "from card", to_host: "to host"};
 const CAP_ROWS = 300;
-const cap = {after: null, rows: [], picked: null, paused: false, busy: false};
+const cap = {after: null, rows: [], picked: null, paused: false, busy: false, filter: 0};
 
 function capQuery() {
   const q = new URLSearchParams();
@@ -269,12 +269,14 @@ async function capFetch(path, q) {
 async function capPoll() {
   if (cap.paused || cap.busy || document.hidden) return;
   cap.busy = true;
+  const filter = cap.filter;
   try {
     const q = capQuery(); q.set("limit", CAP_ROWS);
     if (cap.after !== null) q.set("after", cap.after);
     const r = await capFetch("/api/capture", q);
     if (!r) return;
     const data = await r.json();
+    if (filter !== cap.filter) return;  // asked for under filters changed since
     const lastIndex = data.rows.length ? data.rows[data.rows.length - 1].index : 0;
     // Fewer than asked for means nothing else up to `total` matched.
     cap.after = data.rows.length < CAP_ROWS ? Math.max(lastIndex, data.total) : lastIndex;
@@ -315,7 +317,7 @@ function drawDetail(row) {
   pre.textContent = lines.join("\\n"); d.appendChild(pre);
 }
 
-function capRestart() { cap.after = null; cap.rows = []; cap.picked = null; drawCapture(); capPoll(); }
+function capRestart() { cap.filter++; cap.after = null; cap.rows = []; cap.picked = null; drawCapture(); capPoll(); }
 for (const k of ["protocol", "direction", "source"]) $("c_" + k).onchange = capRestart;
 for (const k of ["flow", "book"]) $("c_" + k).onchange = capRestart;
 $("c_pause").onclick = () => { cap.paused = !cap.paused; $("c_pause").textContent = cap.paused ? "Resume" : "Pause"; if (!cap.paused) capPoll(); };

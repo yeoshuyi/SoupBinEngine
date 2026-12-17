@@ -369,6 +369,8 @@ def make_server(
                 self._send(HTTPStatus.OK, "application/vnd.tcpdump.pcap", ring.pcap(match))
                 return
             total = ring.total  # before the rows: every row up to it is in the ring's copy
+            if after is not None and after > total:  # a cursor from before the server restarted
+                after = None
             rows = ring.last(limit, match) if after is None else ring.rows(after, limit, match)
             self._json(HTTPStatus.OK, {"total": total, "rows": [r.to_dict() for r in rows]})
 

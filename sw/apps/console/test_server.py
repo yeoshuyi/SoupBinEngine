@@ -377,6 +377,8 @@ def test_capture_rows_come_by_cursor_and_filter(server: Server) -> None:
     rows = latest["rows"]
     assert len(rows) == 5 and [r["index"] for r in rows] == sorted(r["index"] for r in rows)
     assert latest["total"] >= rows[-1]["index"] - 1
+    stale = capture(server, "after=999999999&limit=2")["rows"]  # from before a server restart
+    assert len(stale) == 2 and stale[-1]["index"] >= rows[-1]["index"]
     first = capture(server, "after=0&limit=3")["rows"]
     assert [r["index"] for r in first] == [1, 2, 3]
     assert set(first[0]) >= {"layers", "hex", "summary", "direction", "protocol", "bad"}

@@ -56,7 +56,14 @@ shows:
 
 Each frame becomes a row with a one-line summary, its layers and its bytes. The layers go as
 deep as the frame does: Ethernet, ARP or IPv4, UDP or TCP, then MoldUDP64 and its ITCH messages,
-or SoupBinTCP and its OUCH messages. A login's password shows as `*****`.
+or SoupBinTCP and its OUCH messages.
+
+A login's password shows as `*****` in the decoded fields. The decoder also blanks it in the
+bytes the row keeps, by its place in the stream, so it is not in the hex view or a pcap file
+either. A login split over two frames is blanked in both.
+
+A frame that cannot be decoded still gets a row, with the error in its layers: frames come off
+the wire, and the decoder runs in the runtime's own thread, so one must never stop the loop.
 
 The order sessions run over TCP, so a SoupBinTCP packet can be split across segments, and one
 segment can carry several. The decoder reassembles each direction of each connection by sequence
@@ -64,6 +71,9 @@ number:
 - a segment that repeats bytes already seen decodes only its new bytes;
 - a gap, or a connection joined after its SYN, drops any partial packet held and starts again
   at the next segment.
+- a frame with a bad FCS, such as a poisoned fire, is decoded on its own and never joins the
+  stream, since the far end drops it and the next frame reuses its sequence numbers;
+- SYN, RST and FIN start or end a stream, and at most 256 are followed at once.
 
 The rows go into a ring of the latest 5000. Rows are numbered from 1 and the numbers are never
 reused, so a reader asks for the rows after the last number it saw. A restart numbers the new
@@ -80,7 +90,7 @@ GETs answer JSON. POSTs take a JSON object and answer `{"ok": true, "result": ..
 | Request | Body | Does |
 |---|---|---|
 | `GET /api/snapshot` | | The latest snapshot |
-| `GET /api/capture` | | Capture rows as `{"total", "rows"}`. `after=N` gives the rows numbered above N, oldest first; without it, the latest. `limit` (default 200, at most 1000), and the filters `protocol`, `direction`, `source`, `flow` (a substring such as `:4000`) and `book` |
+| `GET /api/capture` | | Capture rows as `{"total", "rows"}`. `after=N` gives the rows numbered above N, oldest first; without it, or with an N above the total (from before the server restarted), the latest. `limit` (default 200, at most 1000), and the filters `protocol`, `direction`, `source`, `flow` (a substring such as `:4000`) and `book` |
 | `GET /api/capture.pcap` | | The ring's rows that pass the same filters, as a pcap file |
 | `GET /api/stream` | | Server-sent events: a `snapshot` event, at most ten a second, with the snapshot's version as its id. A reconnect with `Last-Event-ID` gets only newer ones |
 | `POST /api/kill` | | KILL |

@@ -70,6 +70,13 @@ def test_pcap_round_trip_and_scapy_reads_it(tmp_path: Path) -> None:
     assert len(packets) == 3 and bytes(packets[0]) == records[0].frame
 
 
+def test_pcap_bytes_are_the_file_write_makes(tmp_path: Path) -> None:
+    path = tmp_path / "x.pcap"
+    records = [pcap.Record(1_700_000_000_000_000_000 + i, udp.build(DATAGRAM)) for i in range(2)]
+    pcap.write(path, records)
+    assert pcap.dumps(records) == path.read_bytes()
+
+
 def test_pcap_reads_microsecond_files_from_scapy(tmp_path: Path) -> None:
     path = tmp_path / "us.pcap"
     pkt = Ether(udp.build(DATAGRAM))

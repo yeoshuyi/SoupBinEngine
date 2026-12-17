@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import struct
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 LINKTYPE_ETHERNET = 1
 _MAGIC_US = 0xA1B2C3D4
@@ -22,15 +24,26 @@ class Record:
 
 def write(path: Path, records: Iterable[Record], snaplen: int = 65535) -> int:
     """Write `records` to `path` with nanosecond timestamps; returns the number written."""
-    count = 0
     with path.open("wb") as f:
-        f.write(_GLOBAL.pack(_MAGIC_NS, 2, 4, 0, 0, snaplen, LINKTYPE_ETHERNET))
-        for r in records:
-            seconds, ns = divmod(r.time_ns, 1_000_000_000)
-            kept = r.frame[:snaplen]
-            f.write(_RECORD.pack(seconds, ns, len(kept), len(r.frame)))
-            f.write(kept)
-            count += 1
+        return _write(f, records, snaplen)
+
+
+def dumps(records: Iterable[Record], snaplen: int = 65535) -> bytes:
+    """`records` as the bytes of a pcap file with nanosecond timestamps."""
+    out = io.BytesIO()
+    _write(out, records, snaplen)
+    return out.getvalue()
+
+
+def _write(f: BinaryIO, records: Iterable[Record], snaplen: int) -> int:
+    count = 0
+    f.write(_GLOBAL.pack(_MAGIC_NS, 2, 4, 0, 0, snaplen, LINKTYPE_ETHERNET))
+    for r in records:
+        seconds, ns = divmod(r.time_ns, 1_000_000_000)
+        kept = r.frame[:snaplen]
+        f.write(_RECORD.pack(seconds, ns, len(kept), len(r.frame)))
+        f.write(kept)
+        count += 1
     return count
 
 

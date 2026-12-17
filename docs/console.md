@@ -41,7 +41,7 @@ shows:
   and a depth chart;
 - the latest trades, with the owner on each side;
 - the sessions, the rules and the trigger's outcome counters;
-- an order form: as the other player, at the exchange, or from our own session;
+- an order form: as the other player at the exchange, or from our own session;
 - the bots, each with a switch and a rate, and a restart with a new seed or executor;
 - the exchange's checks, the console's log and the errors.
 

@@ -10,7 +10,6 @@ PAGE = """<!DOCTYPE html>
 <title>SoupBinEngine</title>
 <style>
   body { font: 14px system-ui, sans-serif; margin: 1rem auto; max-width: 90rem; padding: 0 1rem; color: #222; }
-  h1 { font-size: 1.2rem; margin: 0 0 .5rem; }
   section { border: 1px solid #ccc; border-radius: 6px; padding: .6rem .9rem; margin: .7rem 0; }
   h2 { font-size: 1rem; margin: 0 0 .4rem; }
   h3 { font-size: .9rem; margin: .4rem 0 .2rem; }
@@ -103,7 +102,7 @@ function draw(snap) {
   $("strategy_on").checked = snap.strategy; $("heartbeat_on").checked = snap.heartbeat;
 
   const st = $("sessions"); st.replaceChildren();
-  header(st, ["account", "state", "owner", "orders", "live", "fired", "fills"]);
+  header(st, ["account", "state", "runs on", "orders", "live", "fired", "fills"]);
   for (const s of snap.sessions) {
     const tr = st.insertRow();
     cell(tr, s.username, "mono"); cell(tr, s.state, s.state === "open" ? "good" : "bad"); cell(tr, s.on_card ? "card" : "host");
@@ -127,7 +126,7 @@ function draw(snap) {
   }
 
   const rt = $("rules"); rt.replaceChildren();
-  header(rt, ["rule", "credits", "triggers", "sent", "poisoned", "held by"]);
+  header(rt, ["rule", "credits", "triggers", "committed", "poisoned", "held by"]);
   for (const r of snap.rules) {
     const tr = rt.insertRow();
     cell(tr, r.name, "mono"); cell(tr, r.credits, "num"); cell(tr, r.triggers, "num"); cell(tr, r.committed, "num"); cell(tr, r.poisoned, "num");

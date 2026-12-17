@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from sw.apps.console.capture import MAX_STREAMS, Capture, Decoder, Filter
+from sw.apps.console.capture import MAX_PARTS, MAX_STREAMS, Capture, Decoder, Filter
 from sw.apps.console.runtime import Config, Runtime
 from sw.flow.packet import ACK, FIN, PSH, RST, SYN, Segment, build_segment
 from sw.pktio import pcap
@@ -319,3 +319,22 @@ def test_bytes_from_before_a_joined_stream_began_are_a_resend() -> None:
     early = cap.add(1, "cable", "from_card", segment(4990, bytes(10)))  # bytes before it
     assert "retransmission" in str(early.layers)
     assert cap.add(2, "cable", "from_card", segment(5020, a[20:])).protocol == "ouch"
+
+
+def test_a_bad_frame_inside_an_unfinished_login_is_blanked_when_it_ends() -> None:
+    cap = Capture(P.feed_udp_port)
+    opened(cap)
+    raw = login()
+    cap.add(1, "cable", "from_card", segment(100, raw[:14]))
+    cap.add(2, "cable", "from_card", segment(100, raw[:14]), bad=True)
+    cap.add(3, "cable", "from_card", segment(114, raw[14:]))
+    assert b"hun" not in kept(cap)
+
+
+def test_a_stalled_packet_keeps_a_bounded_list_of_segments() -> None:
+    cap = Capture(P.feed_udp_port)
+    opened(cap)
+    for i in range(MAX_PARTS + 20):
+        cap.add(i, "cable", "from_card", segment(100, login()[:12]))
+    (stream,) = cap._decoders["cable"]._streams.values()
+    assert len(stream.parts) == MAX_PARTS

@@ -85,6 +85,7 @@ class Filter:
 LOGIN = ord("L")
 PASSWORD = slice(9, 19)  # a login request's password, from the start of its packet
 MAX_STREAMS = 256  # connections followed at once; the oldest is dropped past it
+MAX_PARTS = 64  # segments kept per unfinished packet
 SECRETS = 8  # password ranges kept per stream, to blank them in resent segments too
 
 
@@ -111,6 +112,12 @@ class _Stream:
     held_pos: int = 0  # where `held` starts
     parts: list[_Part] = field(default_factory=list)  # segments with bytes in `held`
     secrets: deque[tuple[int, int]] = field(default_factory=lambda: deque(maxlen=SECRETS))
+
+    def note(self, part: _Part) -> None:
+        """Keep a segment's place until its bytes are framed; a packet resent over and over
+        without progress keeps only its first MAX_PARTS."""
+        if len(self.parts) < MAX_PARTS:
+            self.parts.append(part)
 
     def position(self, seq: int) -> int:
         """`seq` as a position, taking the nearer way round the 32-bit sequence space."""
@@ -219,7 +226,10 @@ class Decoder:
                 alone = _Stream(base=seq)
                 known = self._streams.get(key)
                 if known is not None:
-                    alone.secrets.extend(_moved(known.secrets, known.position(seq)))
+                    at = known.position(seq)
+                    alone.secrets.extend(_moved(known.secrets, at))
+                    if at + len(payload) > known.held_pos:  # a login may yet cover it
+                        known.note(_Part(at, len(payload), out.index, start))
                 return self._segment(alone, seq, payload, start, out, layers, messages), flow
             return self._tcp(key, seq, flags, payload, start, out, layers, messages), flow
         return "other", ""
@@ -283,7 +293,7 @@ class Decoder:
             stream.held_pos = stream.next_pos = pos
             layers.append(Layer("TCP", (("note", "gap: stream restarted"),)))
         if end > stream.held_pos:  # some of it is held, or new: a login may yet cover it
-            stream.parts.append(_Part(pos, len(payload), out.index, start))
+            stream.note(_Part(pos, len(payload), out.index, start))
         if end <= stream.next_pos:
             layers.append(Layer("TCP", (("note", "retransmission"),)))
             return "tcp"

@@ -61,7 +61,8 @@ or SoupBinTCP and its OUCH messages.
 A login's password shows as `*****` in the decoded fields. The decoder also blanks it in the
 bytes the row keeps, by its place in the stream, so it is not in the hex view or a pcap file
 either. Each stream remembers where its last few passwords were, so a login split over frames,
-or sent again, is blanked in every frame that carries any of it.
+or sent again, is blanked in every frame that carries any of it, frames with a bad FCS too.
+Only a bad frame holding part of a login the stream never saw begin is beyond it.
 
 A frame that cannot be decoded still gets a row, with the error in its layers: frames come off
 the wire, and the decoder runs in the runtime's own thread, so one must never stop the loop. Such a

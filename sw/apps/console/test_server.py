@@ -219,6 +219,17 @@ def test_it_listens_where_it_is_told_and_nowhere_wider() -> None:
         server.console.close()
 
 
+def test_the_token_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CONSOLE_TOKEN", "from-env")
+    for argv, token in ((["--port", "0"], "from-env"), (["--port", "0", "--token", "arg"], "arg")):
+        server, url = prepare(argv, pick_host=lambda: "127.0.0.1")
+        try:
+            assert url.endswith(f"/?token={token}")
+        finally:
+            server.server_close()
+            server.console.close()
+
+
 def test_an_unknown_post_is_not_found() -> None:
     with pytest.raises(LookupError):
         command_for("/api/nothing", {})

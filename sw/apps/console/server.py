@@ -19,6 +19,7 @@ import argparse
 import hmac
 import ipaddress
 import json
+import os
 import secrets
 import shutil
 import socket
@@ -127,6 +128,7 @@ def _order(body: dict[str, object]) -> tuple[int, str, int, int, int]:
 
 
 MAX_ROWS = 1000
+TOKEN_ENV = "CONSOLE_TOKEN"  # keeps the page's link across restarts, out of ps
 FILTERS = {
     "protocol": ("itch", "ouch", "soupbintcp", "mold", "tcp", "udp", "arp", "other"),
     "direction": ("to_card", "from_card", "to_host"),
@@ -415,7 +417,8 @@ def prepare(
     parser.add_argument("--host", help="address to listen on (default: the Tailscale IPv4)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument(
-        "--token", help="access token (default: a new random one; a given one shows in ps)"
+        "--token",
+        help=f"access token (default: ${TOKEN_ENV}, else a random one); a given one shows in ps",
     )
     parser.add_argument(
         "--allow-host", action="append", default=[],
@@ -435,7 +438,7 @@ def prepare(
     if _every_address(host) and not args.allow_any:
         raise ConsoleError("refusing to listen on every address without --allow-any")
     console = Console(Config(executor=ExecutorKind(args.executor), seed=args.seed), args.speed)
-    token = args.token or secrets.token_urlsafe(16)
+    token = args.token or os.environ.get(TOKEN_ENV) or secrets.token_urlsafe(16)
     try:
         server = make_server(console, host, args.port, token, tuple(args.allow_host))
     except OSError:

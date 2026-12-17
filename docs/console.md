@@ -12,7 +12,9 @@ python -m sw.apps.console --host 127.0.0.1        # local only; reach it through
 python -m sw.apps.console --executor host --seed 7 --speed 2
 ```
 
-It prints the address to open, with a random access token:
+It prints the address to open, with an access token. The token is random unless the
+`CONSOLE_TOKEN` environment variable sets it, which keeps an open page's link good across
+restarts. `--token` sets it too, but it then shows in `ps`.
 
 ```text
 console: http://100.73.23.111:8410/?token=Qm8w...

@@ -90,7 +90,7 @@ and the strategy's rules, then checks:
 - the capture's rows and its pcap;
 - the rules: live, committing, and validating clean;
 - the telemetry: link up, commits, latency, our fills;
-- KILL set and cleared.
+- KILL set and cleared;
 - every control: heartbeat, bots, a player order, a host order and its cancel, disarm,
   the strategy, PUT rules and globals, re-arm and top-up;
 - last, a reset to a new seed.

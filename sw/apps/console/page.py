@@ -7,104 +7,248 @@ PAGE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>SoupBinEngine</title>
 <style>
-  body { font: 14px system-ui, sans-serif; margin: 1rem auto; max-width: 90rem; padding: 0 1rem; color: #222; }
-  section { border: 1px solid #ccc; border-radius: 6px; padding: .6rem .9rem; margin: .7rem 0; }
-  h2 { font-size: 1rem; margin: 0 0 .4rem; }
-  h3 { font-size: .9rem; margin: .4rem 0 .2rem; }
-  table { border-collapse: collapse; }
-  td, th { text-align: left; padding: .1rem 1rem .1rem 0; }
-  th { color: #666; font-weight: normal; }
-  .num { font-family: ui-monospace, monospace; text-align: right; }
-  .mono { font-family: ui-monospace, monospace; }
-  .muted { color: #888; }
-  .bad, #error { color: #a00; }
-  .good { color: #070; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(26rem, 1fr)); gap: 0 1rem; }
-  #bar { position: sticky; top: 0; background: #fff; z-index: 1; display: flex; flex-wrap: wrap;
-         gap: .3rem 1.2rem; align-items: center; border-bottom: 1px solid #ccc; padding: .5rem 0; }
-  #bar span b { font-weight: 600; }
-  #kill { background: #b00; color: #fff; border: 0; border-radius: 4px; padding: .45rem 1.1rem;
-          font-weight: 700; font-size: 1rem; cursor: pointer; }
-  #killed { background: #b00; color: #fff; padding: .15rem .5rem; border-radius: 3px; font-weight: 700; }
-  .ladder td { padding: 0 .6rem 0 0; }
-  .bid { color: #036; } .ask { color: #803; }
-  canvas { width: 100%; height: 90px; border: 1px solid #eee; }
-  input[type=number] { width: 6rem; }
-  label { margin-right: .8rem; }
-  .scroll { max-height: 22rem; overflow-y: auto; }
-  #cap_rows tr { cursor: pointer; } #cap_rows tr.picked { background: #e8eef8; }
-  #cap_rows td { white-space: nowrap; } #cap_rows td.summary { white-space: normal; }
-  pre { font-size: 12px; margin: .3rem 0; }
-  textarea { width: 100%; font: 12px ui-monospace, monospace; box-sizing: border-box; }
-  .log { max-height: 12rem; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 12px; }
+  :root {
+    color-scheme: dark;
+    --bg: #0f141a; --panel: #151b22; --raised: #1c242d; --well: #0b1015;
+    --line: #26303b; --line-soft: #1d252e;
+    --text: #d7dee6; --muted: #8592a0; --faint: #5d6976;
+    --accent: #4ea1d3; --accent-soft: rgba(78, 161, 211, .14);
+    --up: #3dbf84; --down: #f2555a; --down-fill: #d6373d;
+    --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { background: var(--bg); }
+  body { margin: 0; font: 13px/1.45 var(--sans); color: var(--text); font-variant-numeric: tabular-nums; }
+
+  /* Header: everything that decides whether it is safe to trade, in one line. */
+  #bar { position: sticky; top: 0; z-index: 10; display: flex; flex-wrap: wrap; align-items: center;
+         gap: 8px 22px; padding: 8px 16px; min-height: 52px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .brand { font-weight: 650; font-size: 14px; letter-spacing: -.01em; padding-right: 22px; border-right: 1px solid var(--line); }
+  .stat { display: flex; flex-direction: column; line-height: 1.25; }
+  .stat > span { font-size: 11px; color: var(--muted); }
+  .stat b { font: 600 13px var(--mono); white-space: nowrap; }
+  .dot::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+                 background: currentColor; margin-right: 6px; vertical-align: 1px; }
+  .switches { display: flex; gap: 16px; }
+  .switch { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); cursor: pointer; user-select: none; }
+  .switch:has(input:checked) { color: var(--text); }
+  .switch input { appearance: none; position: relative; width: 28px; height: 16px; margin: 0; cursor: pointer;
+                  border-radius: 8px; background: var(--raised); border: 1px solid var(--line); }
+  .switch input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px;
+                         border-radius: 50%; background: var(--muted); transition: left .12s; }
+  .switch input:checked { background: var(--accent-soft); border-color: var(--accent); }
+  .switch input:checked::after { left: 14px; background: var(--accent); }
+  .controls { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  #killed { display: inline-flex; align-items: center; height: 32px; padding: 0 12px; border-radius: 4px;
+            border: 2px solid var(--down); color: var(--down); font-weight: 700; letter-spacing: .06em; }
+  body.killed #bar { background: #2a1417; border-bottom: 2px solid var(--down-fill); box-shadow: inset 0 3px 0 var(--down-fill); }
+
+  /* Panels */
+  main { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 12px; padding: 12px 16px 28px;
+         max-width: 1920px; margin: 0 auto; }
+  .s12 { grid-column: span 12; } .s7 { grid-column: span 7; } .s5 { grid-column: span 5; }
+  .stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  section { display: flex; flex-direction: column; min-width: 0; background: var(--panel);
+            border: 1px solid var(--line); border-radius: 6px; }
+  section > h2 { display: flex; align-items: baseline; gap: 10px; margin: 0; padding: 8px 12px;
+                 font-size: 13px; font-weight: 600; border-bottom: 1px solid var(--line); }
+  section > h2 .muted { font-size: 12px; font-weight: 400; }
+  .body { padding: 10px 12px 12px; min-width: 0; overflow-x: auto; }
+  h3 { margin: 14px 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .body > h3:first-child, .cols > div > h3:first-child { margin-top: 0; }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); gap: 4px 28px; }
+  .cols > div, .wide { min-width: 0; overflow-x: auto; }  /* a wide table scrolls, not over its neighbour */
+  .scroll { max-height: 22rem; overflow: auto; }
+  .scroll th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
+  #error { margin: 0; padding: 8px 12px; color: var(--down); background: rgba(242, 85, 90, .08);
+           border: 1px solid rgba(242, 85, 90, .4); border-radius: 4px; }
+  #error:empty { display: none; }
+
+  /* Tables: numbers right-aligned in a fixed-width face so columns line up digit for digit. */
+  table { border-collapse: collapse; width: 100%; }
+  td, th { text-align: left; padding: 3px 14px 3px 0; white-space: nowrap; vertical-align: baseline;
+           border-bottom: 1px solid var(--line-soft); }
+  th { font-size: 12px; font-weight: 500; color: var(--muted); border-bottom-color: var(--line); }
+  td:last-child, th:last-child { padding-right: 0; }
+  tr:last-child td { border-bottom: 0; }
+  td:only-child { white-space: normal; }
+  .num { font-family: var(--mono); font-size: 12.5px; text-align: right; }
+  th.num { font-family: var(--sans); font-size: 12px; }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  .kv td:first-child { color: var(--muted); }
+  .kv td + td { text-align: right; font-family: var(--mono); font-size: 12.5px; white-space: normal; }
+  .muted { color: var(--muted); }
+  .good { color: var(--up); }
+  .bad { color: var(--down); }
+  .bid { color: var(--up); } .ask { color: var(--down); }
+
+  /* Order books */
+  #books { display: grid; grid-template-columns: repeat(auto-fit, minmax(30rem, 1fr)); gap: 12px; }
+  #books > div { min-width: 0; overflow-x: auto; padding: 8px 10px 10px; background: var(--well);
+                 border: 1px solid var(--line-soft); border-radius: 4px; }
+  #books h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 13px; color: var(--text); }
+  #books h3 span { font: 600 11px var(--mono); padding: 1px 6px; border: 1px solid currentColor; border-radius: 3px; }
+  .ladder td, .ladder th { padding: 1px 10px 1px 0; border-bottom: 0; }
+  .ladder td:nth-child(4), .ladder th:nth-child(4) { padding-right: 14px; border-right: 1px solid var(--line); }
+  .ladder td:nth-child(5), .ladder th:nth-child(5) { padding-left: 14px; }
+  .ladder th.group { text-align: center; color: var(--text); border-right: 0; padding: 0 0 2px; }
+  .ladder th.group:first-child { border-right: 1px solid var(--line); }
+  canvas { display: block; width: 100%; height: 64px; margin-top: 8px; border-top: 1px solid var(--line-soft); }
+
+  /* Controls */
+  input, select, textarea, button { font: inherit; color: inherit; }
+  input:not([type=checkbox]), select { height: 26px; padding: 0 8px; background: var(--raised);
+                                       border: 1px solid var(--line); border-radius: 4px; }
+  input[type=number] { width: 6rem; font-family: var(--mono); }
+  #bots input[type=number] { width: 5.5rem; }
+  input::placeholder { color: var(--faint); }
+  input[type=checkbox] { accent-color: var(--accent); }
+  textarea { display: block; width: 100%; padding: 8px 10px; resize: vertical; background: var(--well);
+             border: 1px solid var(--line); border-radius: 4px; font: 12px/1.5 var(--mono); }
+  button { height: 26px; padding: 0 12px; cursor: pointer; font-weight: 500; white-space: nowrap;
+           background: var(--raised); border: 1px solid var(--line); border-radius: 4px; }
+  button:hover { background: #232d38; border-color: #3a4756; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #07131c; font-weight: 600; }
+  button.primary:hover { background: #66b1de; border-color: #66b1de; }
+  button.danger { background: transparent; color: var(--down); border-color: rgba(242, 85, 90, .45); }
+  button.danger:hover { background: rgba(242, 85, 90, .1); }
+  #kill { height: 32px; padding: 0 24px; background: var(--down-fill); border-color: var(--down-fill);
+          color: #fff; font-weight: 700; letter-spacing: .06em; }
+  #kill:hover { background: #ea434a; border-color: #ea434a; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  input:focus-visible, select:focus-visible, textarea:focus-visible { outline-offset: 0; border-color: var(--accent); }
+  #kill:focus-visible { outline-color: #fff; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+  .body > .row:first-child { margin-top: 0; }
+  .field { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  .gap { flex: 1; }
+  .note { margin: 0 0 8px; color: var(--muted); }
+  #counters { margin: 8px 0 0; font-size: 12px; word-spacing: 2px; }
+  #r_result { margin-top: 8px; }
+  #r_result:empty { display: none; }
+
+  /* Capture */
+  .split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; margin-top: 10px; }
+  #cap_rows tr { cursor: pointer; }
+  #cap_rows tr:hover td { background: rgba(255, 255, 255, .025); }
+  #cap_rows tr.picked td { background: var(--accent-soft); }
+  #cap_rows td.summary { white-space: normal; }
+  #cap_detail { padding-left: 12px; border-left: 1px solid var(--line); }
+  #cap_detail h3:first-child { margin-top: 0; }
+  #cap_detail td:first-child { width: 1%; }
+  pre { margin: 10px 0 0; padding: 8px 10px; overflow-x: auto; font: 12px/1.5 var(--mono);
+        background: var(--well); border-radius: 4px; }
+  .log { max-height: 12rem; overflow-y: auto; font: 12px/1.6 var(--mono); white-space: pre-wrap; }
+  .log:empty { display: none; }
+  #errors { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+
+  @media (max-width: 980px) {
+    .s7, .s5 { grid-column: span 12; }
+    .split { grid-template-columns: minmax(0, 1fr); }
+    #cap_detail { padding-left: 0; border-left: 0; }
+  }
+  @media (max-width: 640px) {
+    main { padding: 8px; gap: 8px; }
+    .brand { border-right: 0; padding-right: 0; }
+    .controls { margin-left: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
-<div id="bar">
-  <button id="kill" title="Stop every trigger now">KILL</button>
-  <span id="killed" hidden>KILLED</span>
-  <button id="unkill" hidden>Clear KILL</button>
-  <button id="disarm">Disarm all</button>
-  <span><b id="mode">-</b>, rules on <b id="executor">-</b></span>
-  <span class="mono" id="time">-</span>
-  <span>watchdog <b id="watchdog">-</b></span>
-  <label><input type="checkbox" id="strategy_on"> strategy</label>
-  <label><input type="checkbox" id="heartbeat_on"> heartbeat</label>
-</div>
-<p id="error"></p>
-<section><h2>Order books: host and exchange</h2><div id="books" class="grid"></div></section>
-<div class="grid">
-<section><h2>Trades</h2><table id="trades"></table></section>
-<section><h2>Sessions</h2><table id="sessions"></table>
-  <h2>Rules <span id="r_source" class="muted"></span></h2><table id="rules"></table><p id="counters" class="mono muted"></p>
-  <p><select id="r_name"></select> <button id="r_rearm">Re-arm</button>
-  <input id="r_credits" type="number" min="1" max="255" value="10"> <button id="r_topup">Top up</button>
-  <button id="r_rearm_all">Re-arm all</button></p></section>
-</div>
-<div class="grid">
-<section><h2>Send an order</h2>
-  <p><select id="o_from"><option value="player">as the other player</option><option value="ours">from our session</option></select>
-  <select id="o_book"></select> <select id="o_side"><option value="S">sell</option><option value="B">buy</option></select>
-  qty <input id="o_qty" type="number" min="1" value="1"> price <input id="o_price" type="number" min="1" value="999">
-  <select id="o_tif"><option value="0">day</option><option value="3">IOC</option></select>
-  <button id="o_send">Send</button></p></section>
-<section><h2>Bots</h2><table id="bots"></table>
-  <p>seed <input id="seed" type="number" min="0" value="1">
-  rules on <select id="reset_executor"><option value="model">card model</option><option value="host">host</option></select>
-  <button id="reset">Restart</button></p></section>
-</div>
-<section><h2>Telemetry <span id="t_label" class="muted"></span></h2>
-  <div class="grid">
-    <div><h3>Card</h3><table id="t_card"></table><h3>Ports</h3><table id="t_ports"></table><h3>Flows</h3><table id="t_flows"></table></div>
-    <div><h3>Risk</h3><table id="t_risk"></table><h3>Buckets</h3><table id="t_buckets"></table><h3>Credits</h3><table id="t_credits"></table>
-      <h3>Disarm events</h3><table id="t_events"></table></div>
-    <div><h3>Trigger outcomes</h3><table id="t_triggers"></table><h3>Latency</h3><table id="t_latency"></table>
-      <h3>Participants</h3><table id="t_people"></table></div>
+<header id="bar">
+  <span class="brand">SoupBinEngine</span>
+  <div class="stat"><span>Mode</span><b id="mode">-</b></div>
+  <div class="stat"><span>Executor</span><b id="executor">-</b></div>
+  <div class="stat"><span>Clock (UTC)</span><b id="time">-</b></div>
+  <div class="stat"><span>Stream</span><b id="link" class="dot muted">Connecting</b></div>
+  <div class="stat"><span>Ports</span><b id="ports_up" class="muted">-</b></div>
+  <div class="stat"><span>Watchdog</span><b id="watchdog" class="dot">-</b></div>
+  <div class="switches">
+    <label class="switch"><input type="checkbox" id="heartbeat_on"> Heartbeat</label>
+    <label class="switch"><input type="checkbox" id="strategy_on"> Strategy</label>
   </div>
-  <h3>Our orders</h3><div class="scroll"><table id="t_orders"></table></div>
-</section>
-<section><h2>Edit rules</h2>
-  <p class="muted">The rule set as JSON. Applying it turns the strategy off.</p>
-  <textarea id="r_text" rows="14" spellcheck="false"></textarea>
-  <p><button id="r_load">Load live</button> <button id="r_validate">Validate</button> <button id="r_apply">Apply</button></p>
-  <div id="r_result"></div>
-  <h3>Globals</h3><table id="r_globals"></table>
-  <p><button id="g_apply">Apply globals</button></p>
-</section>
-<section><h2>Capture</h2>
-  <p><select id="c_protocol"><option value="">any protocol</option><option>itch</option><option>ouch</option><option>soupbintcp</option><option>mold</option><option>tcp</option><option>udp</option><option>arp</option><option>other</option></select>
-  <select id="c_direction"><option value="">any direction</option><option value="to_card">to card</option><option value="from_card">from card</option><option value="to_host">to host</option></select>
-  <select id="c_source"><option value="">every source</option><option value="cable">cable</option><option value="host">host</option><option value="wire">exchange wire</option></select>
-  flow <input id="c_flow" size="14" placeholder="e.g. :4000"> book <input id="c_book" type="number" min="0">
-  <button id="c_pause">Pause</button> <button id="c_pcap">Download pcap</button> <span id="cap_status" class="muted"></span></p>
-  <div class="grid"><div class="scroll"><table id="cap_rows"></table></div><div id="cap_detail" class="scroll"></div></div>
-</section>
-<div class="grid">
-<section><h2>Exchange checks</h2><table id="exchange"></table></section>
-<section><h2>Log</h2><div id="actions" class="log"></div><div id="errors" class="log bad"></div></section>
+  <div class="controls">
+    <button id="disarm" class="danger">Disarm all</button>
+    <button id="unkill" hidden>Clear KILL</button>
+    <span id="killed" role="status" hidden>KILLED</span>
+    <button id="kill" title="Stop every trigger now">KILL</button>
+  </div>
+</header>
+<main>
+<p id="error" class="s12" role="alert"></p>
+
+<section class="s12"><h2>Order books <span class="muted">Host book against the exchange's</span></h2>
+  <div class="body"><div id="books"></div></div></section>
+
+<section class="s5"><h2>Sessions</h2><div class="body"><table id="sessions"></table></div></section>
+<section class="s7"><h2>Rules <span id="r_source" class="muted"></span></h2>
+  <div class="body"><table id="rules"></table><p id="counters" class="mono muted"></p>
+  <div class="row"><select id="r_name" aria-label="Rule"></select> <button id="r_rearm">Re-arm</button>
+    <label class="field">Credits <input id="r_credits" type="number" min="1" max="255" value="10"></label> <button id="r_topup">Add credits</button>
+    <span class="gap"></span><button id="r_rearm_all">Re-arm all</button></div></div></section>
+
+<section class="s5"><h2>Trades</h2><div class="body"><table id="trades"></table></div></section>
+<div class="s7 stack">
+<section><h2>Send an order</h2>
+  <div class="body"><div class="row"><select id="o_from" aria-label="Sender"><option value="player">As a counterparty</option><option value="ours">From our session</option></select>
+  <select id="o_book" aria-label="Book"></select> <select id="o_side" aria-label="Side"><option value="S">Sell</option><option value="B">Buy</option></select>
+  <label class="field">Quantity <input id="o_qty" type="number" min="1" value="1"></label> <label class="field">Price <input id="o_price" type="number" min="1" value="999"></label>
+  <select id="o_tif" aria-label="Time in force"><option value="0">Day</option><option value="3">IOC</option></select>
+  <button id="o_send" class="primary">Send</button></div></div></section>
+<section><h2>Bots <span class="muted">The other players on the exchange</span></h2><div class="body"><table id="bots"></table></div></section>
+<section><h2>Runtime</h2><div class="body">
+  <p class="note">Start the runtime again with a new seed or executor. KILL must be clear.</p>
+  <div class="row"><label class="field">Seed <input id="seed" type="number" min="0" value="1"></label>
+  <label class="field">Executor <select id="reset_executor"><option value="model">Card model</option><option value="host">Host</option></select></label>
+  <button id="reset">Restart runtime</button></div></div></section>
 </div>
+
+<section class="s12"><h2>Telemetry <span id="t_label" class="muted"></span></h2>
+  <div class="body">
+  <div class="cols">
+    <div><h3>Card</h3><table id="t_card" class="kv"></table><h3>Order flows</h3><table id="t_flows"></table></div>
+    <div><h3>Risk</h3><table id="t_risk" class="kv"></table><h3>Throttle and outstanding orders</h3><table id="t_buckets"></table><h3>Rule credits</h3><table id="t_credits"></table>
+      <h3>Disarm events</h3><table id="t_events"></table></div>
+    <div><h3>Trigger outcomes</h3><table id="t_triggers" class="kv"></table><h3>Latency</h3><table id="t_latency"></table><p id="t_latency_note" class="note"></p>
+      <h3>Participants</h3><table id="t_people"></table><p id="t_people_note" class="note"></p></div>
+  </div>
+  <h3>Ports</h3><div class="wide"><table id="t_ports"></table></div>
+  <h3>Our orders</h3><div class="scroll"><table id="t_orders"></table></div>
+  </div>
+</section>
+
+<section class="s12"><h2>Capture <span id="cap_status" class="muted"></span></h2>
+  <div class="body">
+  <div class="row"><select id="c_protocol" aria-label="Protocol"><option value="">All protocols</option><option value="itch">ITCH</option><option value="ouch">OUCH</option><option value="soupbintcp">SoupBinTCP</option><option value="mold">MoldUDP64</option><option value="tcp">TCP</option><option value="udp">UDP</option><option value="arp">ARP</option><option value="other">Other</option></select>
+  <select id="c_direction" aria-label="Direction"><option value="">All directions</option><option value="to_card">To card</option><option value="from_card">From card</option><option value="to_host">To host</option></select>
+  <select id="c_source" aria-label="Source"><option value="">All sources</option><option value="cable">Cable model</option><option value="host">Host rings</option><option value="wire">Exchange wire</option></select>
+  <label class="field">Flow <input id="c_flow" size="14" placeholder="e.g. :4000"></label> <label class="field">Book ID <input id="c_book" type="number" min="0"></label>
+  <span class="gap"></span><button id="c_pause">Pause</button> <button id="c_pcap">Download pcap</button></div>
+  <div class="split"><div class="scroll"><table id="cap_rows"></table></div><div id="cap_detail" class="scroll"></div></div>
+  </div>
+</section>
+
+<section class="s7"><h2>Edit rules</h2>
+  <div class="body">
+  <p class="note">The rule set as JSON. Applying it turns the strategy off.</p>
+  <textarea id="r_text" rows="14" spellcheck="false" aria-label="Rule set JSON" placeholder="Load current rules to start from the set on the card, then edit, validate and apply."></textarea>
+  <div class="row"><button id="r_load">Load current rules</button> <button id="r_validate">Validate</button> <button id="r_apply" class="primary">Apply</button></div>
+  <div id="r_result" class="mono"></div>
+  <h3>Global limits</h3><table id="r_globals"><tr><td class="muted">Load current rules to edit the global limits.</td></tr></table>
+  <div class="row"><button id="g_apply" class="primary">Apply globals</button></div>
+  </div>
+</section>
+<div class="s5 stack">
+<section><h2>Exchange checks</h2><div class="body"><table id="exchange" class="kv"></table></div></section>
+<section><h2>Log</h2><div class="body"><div id="actions" class="log"></div><div id="errors" class="log bad"></div></div></section>
+</div>
+</main>
 <script>
 "use strict";
 const token = new URLSearchParams(location.search).get("token") || sessionStorage.getItem("token") || "";
@@ -124,22 +268,41 @@ async function post(path, body) {
 function cell(tr, text, cls) { const td = tr.insertCell(); td.textContent = text; if (cls) td.className = cls; return td; }
 function header(table, names) { const tr = table.insertRow(); for (const n of names) { const th = document.createElement("th"); th.textContent = n; tr.appendChild(th); } }
 function seconds(ns) { const t = ns / 1e9; const d = new Date(t * 1000); return d.toISOString().substring(11, 23); }
+// A header cell takes the alignment of the column under it, so numeric headings sit over their digits.
+function alignHeads(table) {
+  let i = 0;  // a table may have a group row over its header: the header is the last row of THs
+  while (table.rows[i + 1] && table.rows[i + 1].cells.length && table.rows[i + 1].cells[0].tagName === "TH") i++;
+  const head = table.rows[i], first = table.rows[i + 1];
+  if (!head || !first || !head.cells.length || head.cells[0].tagName !== "TH") return;
+  [...head.cells].forEach((th, i) => th.classList.toggle("num", !!first.cells[i] && first.cells[i].classList.contains("num")));
+}
+const alignAll = () => document.querySelectorAll("table").forEach(alignHeads);
+// Display text: the API speaks in lower case and enum names, the page in sentence case.
+const cap1 = v => typeof v === "string" && v ? v[0].toUpperCase() + v.slice(1) : v;
+const enumName = k => cap1(String(k).toLowerCase().replaceAll("_", " "));
+const MODE = {mock: "Mock", netns: "Netns", hw: "Hardware"};
+const EXECUTOR = {model: "Card model", host: "Host", card: "Card"};
+const SIDE = {B: "Buy", S: "Sell"};
+const PROTOCOL = {itch: "ITCH", ouch: "OUCH", soupbintcp: "SoupBinTCP", mold: "MoldUDP64", tcp: "TCP", udp: "UDP", arp: "ARP", other: "Other"};
+const KIND = {MarketMaker: "Market maker", Taker: "Taker", Noise: "Noise", Seller: "Seller"};
+function linkState(text, cls) { $("link").textContent = text; $("link").className = "dot " + cls; }
 
 function draw(snap) {
   last = snap;
-  $("mode").textContent = snap.mode;
-  $("executor").textContent = {model: "card model", host: "host", card: "card"}[snap.executor] || snap.executor;
+  $("mode").textContent = MODE[snap.mode] || snap.mode;
+  $("executor").textContent = EXECUTOR[snap.executor] || snap.executor;
   $("time").textContent = seconds(snap.t_ns);
   $("killed").hidden = !snap.killed; $("unkill").hidden = !snap.killed;
-  $("watchdog").textContent = snap.watchdog_expired ? "expired" : "ok";
-  $("watchdog").className = snap.watchdog_expired ? "bad" : "good";
+  document.body.classList.toggle("killed", !!snap.killed);
+  $("watchdog").textContent = snap.watchdog_expired ? "Expired" : "OK";
+  $("watchdog").className = "dot " + (snap.watchdog_expired ? "bad" : "good");
   $("strategy_on").checked = snap.strategy; $("heartbeat_on").checked = snap.heartbeat;
 
   const st = $("sessions"); st.replaceChildren();
-  header(st, ["account", "state", "runs on", "orders", "live", "fired", "fills"]);
+  header(st, ["Account", "State", "Connection", "Orders", "Live", "By trigger", "Fills"]);
   for (const s of snap.sessions) {
     const tr = st.insertRow();
-    cell(tr, s.username, "mono"); cell(tr, s.state, s.state === "open" ? "good" : "bad"); cell(tr, s.on_card ? "card" : "host");
+    cell(tr, s.username, "mono"); cell(tr, cap1(s.state), s.state === "open" ? "good" : "bad"); cell(tr, s.on_card ? "Card" : "Host");
     for (const v of [s.orders, s.live, s.by_trigger, s.fills]) cell(tr, v, "num");
   }
 
@@ -151,7 +314,7 @@ function draw(snap) {
   }
 
   const tt = $("trades"); tt.replaceChildren();
-  header(tt, ["time", "book", "qty", "price", "buyer", "seller"]);
+  header(tt, ["Time", "Book", "Quantity", "Price", "Buyer", "Seller"]);
   const symbol = Object.fromEntries(snap.books.map(b => [b.order_book_id, b.symbol]));
   for (const t of snap.trades.slice().reverse().slice(0, 15)) {
     const tr = tt.insertRow();
@@ -160,30 +323,31 @@ function draw(snap) {
   }
 
   const rt = $("rules"); rt.replaceChildren();
-  header(rt, ["rule", "credits", "triggers", "committed", "poisoned", "held by"]);
+  header(rt, ["Rule", "Credits", "Triggers", "Committed", "Poisoned", "Not sent, by reason"]);
   for (const r of snap.rules) {
     const tr = rt.insertRow();
     cell(tr, r.name, "mono"); cell(tr, r.credits, "num"); cell(tr, r.triggers, "num"); cell(tr, r.committed, "num"); cell(tr, r.poisoned, "num");
-    cell(tr, r.stopped.map(([k, v]) => `${k} ${v}`).join(", "), "muted");
+    cell(tr, r.stopped.map(([k, v]) => `${enumName(k)} ${v}`).join(", "), "muted");
   }
-  if (!snap.rules.length) cell(rt.insertRow(), "no rules", "muted");
-  $("r_source").textContent = snap.rules.length ? (snap.strategy ? "(set by the strategy)" : "(a fixed set)") : "";
+  if (!snap.rules.length) cell(rt.insertRow(), "No rules", "muted");
+  $("r_source").textContent = snap.rules.length ? (snap.strategy ? "Set by the strategy" : "A fixed set") : "";
   const names = snap.rules.map(r => r.name), pick = $("r_name");
   if ([...pick.options].map(o => o.value).join() !== names.join()) pick.replaceChildren(...names.map(n => new Option(n, n)));
-  $("counters").textContent = snap.counters.map(([k, v]) => `${k} ${v}`).join("   ");
+  $("counters").textContent = snap.counters.map(([k, v]) => `${enumName(k)} ${v}`).join("  ·  ");
 
   drawBots(snap.bots);
 
   const et = $("exchange"); et.replaceChildren();
   for (const [k, v] of snap.exchange) {
-    const tr = et.insertRow(); cell(tr, k.replaceAll("_", " "));
+    const tr = et.insertRow(); cell(tr, enumName(k));
     const bad = ["duplicate_tokens", "throttle_breaches", "malformed", "timeouts"].includes(k) && v > 0;
     cell(tr, v, "num" + (bad ? " bad" : ""));
   }
-  { const tr = et.insertRow(); cell(tr, "frames on the cable"); cell(tr, snap.frames, "num"); }
+  if (snap.mode !== "hw") { const tr = et.insertRow(); cell(tr, "Frames on the cable model"); cell(tr, snap.frames, "num"); }
   $("actions").replaceChildren(...snap.actions.slice().reverse().map(([t, text]) => {
-    const d = document.createElement("div"); d.textContent = `${seconds(t)}  ${text}`; return d; }));
-  $("errors").replaceChildren(...snap.errors.map(text => { const d = document.createElement("div"); d.textContent = text; return d; }));
+    const d = document.createElement("div"); d.textContent = `${seconds(t)}  ${cap1(text)}`; return d; }));
+  $("errors").replaceChildren(...snap.errors.map(text => { const d = document.createElement("div"); d.textContent = cap1(text); return d; }));
+  alignAll();
 }
 
 // The bot rows are built once and updated in place: rebuilt on every snapshot, a box being typed
@@ -193,10 +357,10 @@ function drawBots(bots) {
   const bt = $("bots");
   if (botRows.size !== bots.length || !bots.every(b => botRows.has(b.name))) {
     bt.replaceChildren(); botRows.clear();
-    header(bt, ["bot", "kind", "on", "rate (Hz)", "actions", "orders", "fills", "traded"]);
+    header(bt, ["Bot", "Type", "On", "Rate (Hz)", "Actions", "Orders", "Fills", "Traded"]);
     for (const b of bots) {
       const tr = bt.insertRow();
-      cell(tr, b.name, "mono"); cell(tr, b.kind);
+      cell(tr, b.name, "mono"); cell(tr, KIND[b.kind] || b.kind);
       const on = document.createElement("input"); on.type = "checkbox";
       on.onchange = () => post("/api/bot", {name: b.name, enabled: on.checked});
       tr.insertCell().appendChild(on);
@@ -218,22 +382,29 @@ function drawBots(bots) {
 function bookPanel(b) {
   const div = document.createElement("div");
   const h = document.createElement("h3");
-  h.textContent = `${b.symbol} ${(b.state || "").toLowerCase()} `;
+  h.textContent = `${b.symbol} · ${enumName(b.state || "no state")} `;
   const flag = document.createElement("span");
-  flag.textContent = b.match ? "match" : "MISMATCH"; flag.className = b.match ? "good" : "bad";
+  flag.textContent = b.match ? "Books match" : "MISMATCH"; flag.className = b.match ? "good" : "bad";
+  flag.title = b.match ? "The host's book equals the exchange's, level for level" : "The host's book differs from the exchange's";
   h.appendChild(flag); div.appendChild(h);
   const t = document.createElement("table"); t.className = "ladder";
-  header(t, ["host bid", "", "ask", "", "exchange bid", "", "ask", ""]);
+  const group = t.insertRow();
+  for (const name of ["Host", "Exchange"]) { const th = document.createElement("th"); th.colSpan = 4; th.textContent = name; th.className = "group"; group.appendChild(th); }
+  header(t, ["Bid qty", "Bid", "Ask", "Ask qty", "Bid qty", "Bid", "Ask", "Ask qty"]);
   const rows = Math.max(b.host_bids.length, b.host_asks.length, b.exchange_bids.length, b.exchange_asks.length);
   for (let i = 0; i < rows; i++) {
     const tr = t.insertRow();
-    for (const [side, cls] of [[b.host_bids, "bid"], [b.host_asks, "ask"], [b.exchange_bids, "bid"], [b.exchange_asks, "ask"]]) {
-      const lv = side[i];
-      cell(tr, lv ? lv[1] : "", "num " + cls); cell(tr, lv ? lv[0] : "", "num " + cls);
+    for (const [bids, asks] of [[b.host_bids, b.host_asks], [b.exchange_bids, b.exchange_asks]]) {
+      const bid = bids[i], ask = asks[i];  // a level is [price, quantity]
+      cell(tr, bid ? bid[1] : "", "num bid"); cell(tr, bid ? bid[0] : "", "num bid");
+      cell(tr, ask ? ask[0] : "", "num ask"); cell(tr, ask ? ask[1] : "", "num ask");
     }
   }
   div.appendChild(t);
   const c = document.createElement("canvas"); div.appendChild(c);
+  const legend = document.createElement("p"); legend.className = "note";
+  legend.textContent = "Host depth: cumulative quantity at each price, bids left, asks right.";
+  div.appendChild(legend);
   requestAnimationFrame(() => depthChart(c, b.host_bids, b.host_asks));
   return div;
 }
@@ -246,7 +417,7 @@ function depthChart(c, bids, asks) {
   const lo = Math.min(...all.map(x => x[0])) - 1, hi = Math.max(...all.map(x => x[0])) + 1;
   const top = Math.max(...all.map(x => x[1]));
   const x = p => (p - lo) / (hi - lo) * w, y = q => h - q / top * (h - 4);
-  for (const [side, color] of [[B, "#369"], [A, "#a36"]]) {
+  for (const [side, color] of [[B, "rgba(61, 191, 132, .7)"], [A, "rgba(242, 85, 90, .7)"]]) {
     g.fillStyle = color;
     for (const [p, q] of side) g.fillRect(x(p) - 3, y(q), 6, h - y(q));
   }
@@ -275,54 +446,64 @@ $("o_send").onclick = () => {
 // Telemetry: polled while the page is shown.
 function kv(id, pairs) {
   const t = $(id); t.replaceChildren();
-  for (const [k, v] of pairs) { const tr = t.insertRow(); cell(tr, k); cell(tr, v === null || v === undefined ? "-" : String(v), typeof v === "number" ? "num" : ""); }
+  for (const [k, v] of pairs) { const tr = t.insertRow(); cell(tr, k); cell(tr, v === null || v === undefined ? "\\u2013" : String(v), typeof v === "number" ? "num" : ""); }
 }
 function rows(id, cols, items, cls) {
   const t = $(id); t.replaceChildren(); header(t, cols.map(c => c[0]));
-  for (const item of items) { const tr = t.insertRow(); for (const [, f] of cols) { const v = f(item); cell(tr, v === null || v === undefined ? "-" : String(v), cls ? cls(item) : ""); } }
-  if (!items.length) cell(t.insertRow(), "none", "muted");
+  for (const item of items) {
+    const tr = t.insertRow();
+    for (const [, f] of cols) {
+      const v = f(item), kind = [typeof v === "number" ? "num" : "", cls ? cls(item) : ""].join(" ").trim();
+      cell(tr, v === null || v === undefined ? "\\u2013" : String(v), kind);
+    }
+  }
+  if (!items.length) cell(t.insertRow(), "None", "muted");
 }
-const yes = b => b ? "yes" : "no";
-const us = n => n === null || n === undefined ? "-" : `${n} ns`;
+const yes = b => b ? "Yes" : "No";
+const ns = n => n === null || n === undefined ? "\\u2013" : `${n} ns`;
 
 function drawTelemetry(t) {
-  $("t_label").textContent = t.modelled ? "(mock mode: the card and its timing are modelled)" : "";
+  $("t_label").textContent = t.modelled ? "Modelled: the card and its timing are simulated" : "Read from the card";
   const c = t.card;
-  kv("t_card", [["NIC registers", c.nic.version], ["trigger", `${c.trigger.version}, ${c.trigger.cam_entries} rules, ${c.trigger.flows} flows`],
-    ["QPLL0 lock", yes(c.pll.qpll0_lock)], ["transceivers", yes(c.pll.tx_done && c.pll.rx_done)],
-    ["FPGA", c.sysmon ? `${c.sysmon.temperature_c.toFixed(1)} °C` : "no SYSMON on this bitstream"],
-    ["supplies", c.sysmon ? `VCCINT ${c.sysmon.vccint_v.toFixed(3)} V, VCCAUX ${c.sysmon.vccaux_v.toFixed(3)} V, VCCBRAM ${c.sysmon.vccbram_v.toFixed(3)} V` : "-"],
-    ["PCIe", c.pcie ? `${c.pcie.address} ${c.pcie.current_link_speed} x${c.pcie.current_link_width} (${c.pcie.driver || "no driver"})` : "-"]]);
-  rows("t_ports", [["port", p => p.port], ["up", p => yes(p.up)], ["LOS", p => yes(p.los)], ["module", p => p.mod_abs ? "absent" : "in"],
-    ["rx frames", p => p.traffic && p.traffic.rx_frames], ["rx bytes", p => p.traffic && p.traffic.rx_bytes],
-    ["rx FCS errors", p => p.traffic && p.traffic.rx_fcs_errors], ["tx frames", p => p.traffic && p.traffic.tx_frames],
-    ["tx bytes", p => p.traffic && p.traffic.tx_bytes], ["tx bad FCS", p => p.traffic && p.traffic.tx_fcs_errors],
-    ["rx drops", p => p.rx_drops], ["oversize", p => p.rx_oversize], ["tx bad", p => p.tx_bad], ["tx free", p => p.tx_free], ["rx waiting", p => p.rx_waiting]],
+  kv("t_card", [["NIC register map", c.nic.version], ["Trigger block", `${c.trigger.version}, ${c.trigger.cam_entries} rules, ${c.trigger.flows} flows`],
+    ["QPLL0 locked", yes(c.pll.qpll0_lock)], ["Transceivers ready", yes(c.pll.tx_done && c.pll.rx_done)],
+    ["FPGA temperature", c.sysmon ? `${c.sysmon.temperature_c.toFixed(1)} °C` : "No SYSMON in this bitstream"],
+    ["Supplies", c.sysmon ? `VCCINT ${c.sysmon.vccint_v.toFixed(3)} V, VCCAUX ${c.sysmon.vccaux_v.toFixed(3)} V, VCCBRAM ${c.sysmon.vccbram_v.toFixed(3)} V` : "\\u2013"],
+    ["PCIe link", c.pcie ? `${c.pcie.address}, ${c.pcie.current_link_speed} x${c.pcie.current_link_width} (${c.pcie.driver || "no driver"})` : "None: registers over JTAG or modelled"]]);
+  rows("t_ports", [["Port", p => p.port], ["Link", p => p.up ? "Up" : "Down"], ["Loss of signal", p => yes(p.los)], ["SFP module", p => p.mod_abs ? "Absent" : "Present"],
+    ["RX frames", p => p.traffic && p.traffic.rx_frames], ["RX bytes", p => p.traffic && p.traffic.rx_bytes],
+    ["RX FCS errors", p => p.traffic && p.traffic.rx_fcs_errors], ["TX frames", p => p.traffic && p.traffic.tx_frames],
+    ["TX bytes", p => p.traffic && p.traffic.tx_bytes], ["TX FCS errors", p => p.traffic && p.traffic.tx_fcs_errors],
+    ["RX ring drops", p => p.rx_drops], ["RX oversize", p => p.rx_oversize], ["TX rejected", p => p.tx_bad], ["TX slots free", p => p.tx_free], ["RX waiting", p => p.rx_waiting]],
     c.ports, p => p.up ? "" : "bad");
-  rows("t_flows", [["flow", f => f.flow], ["session", f => f.session], ["on", f => yes(f.enable)], ["card owns", f => yes(f.fpga)], ["pending", f => yes(f.pending)]], t.flows);
+  const up = c.ports.filter(p => p.up).length;
+  $("ports_up").textContent = c.ports.length ? `${up}/${c.ports.length} up` : "None";
+  $("ports_up").className = "dot " + (c.ports.length && up === c.ports.length ? "good" : "bad");
+  rows("t_flows", [["Flow", f => f.flow], ["Session", f => f.session], ["Enabled", f => yes(f.enable)], ["Card owns it", f => yes(f.fpga)], ["Hand-off pending", f => yes(f.pending)]], t.flows);
   const r = t.risk;
-  kv("t_risk", [["KILL", r.killed ? "SET" : "clear"], ["arm all", yes(r.arm_all)], ["watchdog", r.watchdog_expired ? "expired" : "ok"],
-    ["since the last kick", `${r.watchdog_age_ms.toFixed(0)} ms of ${r.hb_timeout_ms.toFixed(0)} ms`], ["poison limiter ran dry", yes(r.poison_limited)]]);
-  rows("t_buckets", [["flow", f => f.flow], ["bucket", f => f.bucket_level], ["outstanding", f => f.outstanding]], r.flows);
-  rows("t_credits", [["rule", x => x.rule], ["credits", x => x.credits]], r.credits);
-  rows("t_events", [["reason", e => e.reason], ["sequence", e => e.sequence], ["book", e => e.order_book_id]], r.events.slice().reverse());
-  kv("t_triggers", Object.entries(t.triggers));
-  const L = t.latency, spread = s => s ? `${us(s.min)} / ${us(s.p50)} / ${us(s.p99)} / ${us(s.max)} (${s.count})` : "-";
-  kv("t_latency", [["min / median / p99 / max", ""], ["ingress to fire", spread(L.fire_ns)], ["ingress to order out", spread(L.order_out_ns)],
-    ["wire tick-to-trade", spread(L.wire_tick_to_trade_ns)], ["", L.modelled ? "modelled: the lab steps 1 ms at a time" : "measured"]]);
+  kv("t_risk", [["KILL", r.killed ? "Set" : "Clear"], ["Arm all", yes(r.arm_all)], ["Watchdog", r.watchdog_expired ? "Expired" : "OK"],
+    ["Heartbeat age", `${r.watchdog_age_ms.toFixed(0)} ms of ${r.hb_timeout_ms.toFixed(0)} ms`], ["Poison limit reached", yes(r.poison_limited)]]);
+  rows("t_buckets", [["Flow", f => f.flow], ["Throttle tokens", f => f.bucket_level], ["Outstanding orders", f => f.outstanding]], r.flows);
+  rows("t_credits", [["Rule", x => x.rule], ["Credits", x => x.credits]], r.credits);
+  rows("t_events", [["Reason", e => enumName(e.reason)], ["Feed sequence", e => e.sequence], ["Book ID", e => e.order_book_id]], r.events.slice().reverse());
+  kv("t_triggers", Object.entries(t.triggers).map(([k, v]) => [enumName(k), v]));
+  const L = t.latency;
+  rows("t_latency", [["Path", x => x[0]], ["Min", x => ns(x[1] && x[1].min)], ["Median", x => ns(x[1] && x[1].p50)], ["p99", x => ns(x[1] && x[1].p99)],
+    ["Max", x => ns(x[1] && x[1].max)], ["Samples", x => x[1] ? x[1].count : 0]],
+    [["Feed in to trigger fire", L.fire_ns], ["Feed in to order out", L.order_out_ns], ["Wire tick-to-trade", L.wire_tick_to_trade_ns]]);
+  $("t_latency_note").textContent = L.modelled ? "Modelled: the lab steps 1 ms at a time." : "Measured on the card's cycle counter.";
   const ex = t.exchange;
-  rows("t_people", [["player", x => x.name], ["orders", x => x.orders], ["fills", x => x.fills], ["traded", x => x.traded]], ex.participants, x => x.ours ? "good" : "");
-  $("t_people").insertRow().appendChild(document.createElement("td")).textContent = `partner rx CRC errors: ${ex.partner_rx_crc_errors.value ?? "-"} (${ex.partner_rx_crc_errors.source})`;
-  const d = ex.daemon;
-  if (d) {
-    const st = d.status;
-    $("t_people").insertRow().appendChild(document.createElement("td")).textContent = st
-      ? `daemon ${d.path}: ${st.sessions.length} sessions, ${st.feed.packets} feed packets, ${st.stats.logins} logins`
-      : `daemon ${d.path}: ${d.error}`;
-  }
+  rows("t_people", [["Player", x => x.name], ["Orders", x => x.orders], ["Fills", x => x.fills], ["Traded", x => x.traded]], ex.participants, x => x.ours ? "good" : "");
+  const crc = ex.partner_rx_crc_errors, d = ex.daemon;
+  const notes = [`Partner RX CRC errors: ${crc.value ?? "\\u2013"} (from ${crc.source}).`];
+  if (d) notes.push(d.status
+    ? `Exchange daemon at ${d.path}: ${d.status.sessions.length} sessions, ${d.status.feed.packets} feed packets, ${d.status.stats.logins} logins.`
+    : `Exchange daemon at ${d.path}: ${d.error}.`);
+  $("t_people_note").textContent = notes.join(" ");
   const orders = t.sessions.flatMap(s => s.orders.map(o => ({...o, account: s.username}))).reverse();
-  rows("t_orders", [["account", o => o.account], ["token", o => o.token], ["book", o => o.order_book_id], ["side", o => o.side], ["qty", o => o.quantity],
-    ["price", o => o.price], ["status", o => o.status], ["filled", o => o.filled], ["by", o => o.by_trigger ? "trigger" : "host"]], orders);
+  rows("t_orders", [["Account", o => o.account], ["Token", o => o.token], ["Book ID", o => o.order_book_id], ["Side", o => SIDE[o.side] || o.side], ["Quantity", o => o.quantity],
+    ["Price", o => o.price], ["Status", o => cap1(o.status)], ["Filled", o => o.filled], ["Sent by", o => o.by_trigger ? "Trigger" : "Host"]], orders);
+  alignAll();
 }
 
 let telemetryBusy = false;
@@ -339,16 +520,21 @@ setInterval(pollTelemetry, 1000);
 pollTelemetry();
 
 // Rules editor: the live set is loaded on request, so typing is never overwritten.
-const GLOBAL_TIPS = {hb_timeout: "cycles; the runtime fills it when 0", bucket_period: "cycles per token; 0 is off",
-  poison_period: "cycles per poison", max_outstanding: "per flow; 0 is no cap", max_quantity: "per order; 0 is no limit",
-  max_notional: "quantity times price; 0 is no limit", disarm_ports: "bit mask", deadline_margin: "cycles"};
+const GLOBAL_NAMES = {arm_all: "Arm all", hb_timeout: "Heartbeat timeout", bucket_period: "Throttle refill period",
+  bucket_burst: "Throttle burst", poison_period: "Poison refill period", poison_burst: "Poison burst",
+  max_outstanding: "Max outstanding orders", max_quantity: "Max order quantity", max_notional: "Max order notional",
+  disarm_ports: "Disarm on link loss", deadline_margin: "Deadline margin"};
+const GLOBAL_TIPS = {hb_timeout: "Cycles; the runtime fills it in when 0", bucket_period: "Cycles per token; 0 is off",
+  bucket_burst: "Tokens", poison_period: "Cycles per poisoned frame allowed", poison_burst: "Poisoned frames",
+  max_outstanding: "Per flow; 0 is no cap", max_quantity: "Per order; 0 is no limit",
+  max_notional: "Quantity times price; 0 is no limit", disarm_ports: "Bit mask of ports", deadline_margin: "Cycles"};
 
 function showProposal(proposal, applied) {
   const d = $("r_result"); d.replaceChildren();
   const line = (text, cls) => { const p = document.createElement("div"); p.textContent = text; if (cls) p.className = cls; d.appendChild(p); };
   if (proposal.problems.length) {
     line(applied ? "Refused:" : "Problems:", "bad");
-    for (const p of proposal.problems) line(`${p.rule || "the set"}: ${p.message}`, "bad");
+    for (const p of proposal.problems) line(`${p.rule || "The set"}: ${p.message}`, "bad");
   } else line(applied ? "Applied." : "No problems.", "good");
   for (const c of proposal.changes || []) {
     line(c.change === "changed" ? `${c.rule} ${c.field}: ${JSON.stringify(c.old)} to ${JSON.stringify(c.new)}` : `${c.rule}: ${c.change}`, "mono");
@@ -358,7 +544,7 @@ function showProposal(proposal, applied) {
 function drawGlobals(globals) {
   const t = $("r_globals"); t.replaceChildren();
   for (const [k, v] of Object.entries(globals)) {
-    const tr = t.insertRow(); cell(tr, k.replaceAll("_", " "));
+    const tr = t.insertRow(); cell(tr, GLOBAL_NAMES[k] || enumName(k));
     const input = document.createElement("input"); input.id = "g_" + k;
     if (typeof v === "boolean") { input.type = "checkbox"; input.checked = v; } else { input.type = "number"; input.min = "0"; input.value = v; }
     tr.insertCell().appendChild(input); cell(tr, GLOBAL_TIPS[k] || "", "muted");
@@ -367,7 +553,7 @@ function drawGlobals(globals) {
 
 function editedRules() {
   try { return JSON.parse($("r_text").value); }
-  catch (e) { showProposal({problems: [{rule: "", message: `not JSON: ${e.message}`}], changes: []}); return null; }
+  catch (e) { showProposal({problems: [{rule: "", message: `Not JSON: ${e.message}`}], changes: []}); return null; }
 }
 
 // One request of the editor's: the answer, or null after showing what went wrong.
@@ -381,7 +567,7 @@ async function rulesCall(method, path, body) {
     if (!r.ok) { $("error").textContent = answer.error || r.statusText; return null; }
     $("error").textContent = "";
     return answer;
-  } catch (e) { $("error").textContent = `the console did not answer: ${e.message}`; return null; }
+  } catch (e) { $("error").textContent = `The console did not answer: ${e.message}`; return null; }
 }
 
 async function loadLive() {
@@ -409,7 +595,7 @@ $("g_apply").onclick = async () => {
   for (const input of $("r_globals").querySelectorAll("input")) {
     const name = input.id.substring(2);
     if (input.type !== "checkbox" && input.value.trim() === "") {
-      showProposal({problems: [{rule: "", message: `globals: ${name} is empty`}], changes: []}, true); return;
+      showProposal({problems: [{rule: "", message: `${GLOBAL_NAMES[name] || name} is empty`}], changes: []}, true); return;
     }
     globals[name] = input.type === "checkbox" ? input.checked : Number(input.value);
   }
@@ -420,7 +606,7 @@ $("r_rearm_all").onclick = () => post("/api/rules/rearm", {});
 $("r_topup").onclick = () => post("/api/rules/topup", {name: $("r_name").value, credits: Number($("r_credits").value)});
 
 // Capture: polled by cursor, so it never holds more than the rows on screen.
-const DIRECTION = {to_card: "to card", from_card: "from card", to_host: "to host"};
+const DIRECTION = {to_card: "To card", from_card: "From card", to_host: "To host"};
 const CAP_ROWS = 300;
 const cap = {after: null, rows: [], picked: null, paused: false, busy: false, filter: 0};
 
@@ -460,14 +646,15 @@ async function capPoll() {
 
 function drawCapture() {
   const t = $("cap_rows"); t.replaceChildren();
-  header(t, ["#", "time", "direction", "protocol", "bytes", "summary"]);
+  header(t, ["#", "Time", "Direction", "Protocol", "Bytes", "Summary"]);
   for (const row of cap.rows.slice().reverse()) {
     const tr = t.insertRow();
     if (cap.picked && cap.picked.index === row.index) tr.className = "picked";
     cell(tr, row.index, "num"); cell(tr, seconds(row.time_ns), "mono"); cell(tr, DIRECTION[row.direction] || row.direction);
-    cell(tr, row.protocol); cell(tr, row.length, "num"); cell(tr, (row.bad ? "bad FCS: " : "") + row.summary, row.bad ? "summary bad" : "summary");
+    cell(tr, PROTOCOL[row.protocol] || row.protocol); cell(tr, row.length, "num"); cell(tr, (row.bad ? "Bad FCS: " : "") + row.summary, row.bad ? "summary bad" : "summary");
     tr.onclick = () => { cap.picked = row; drawCapture(); };
   }
+  alignHeads(t);
   drawDetail(cap.picked);
 }
 
@@ -504,8 +691,8 @@ setInterval(capPoll, 500);
 capPoll();
 
 const stream = new EventSource("/api/stream?token=" + encodeURIComponent(token));
-stream.addEventListener("snapshot", e => { $("error").textContent = ""; draw(JSON.parse(e.data)); });
-stream.onerror = () => { $("error").textContent = "Connection lost. Reconnecting."; };
+stream.addEventListener("snapshot", e => { $("error").textContent = ""; linkState("Live", "good"); draw(JSON.parse(e.data)); });
+stream.onerror = () => { $("error").textContent = "Connection lost. Reconnecting."; linkState("Lost", "bad"); };
 </script>
 </body>
 </html>

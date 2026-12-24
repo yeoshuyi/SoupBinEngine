@@ -6,11 +6,12 @@
 #
 # up moves IFACE (ens16f0 or a veth end) into the namespace, or with --tap creates IFACE there as a
 # persistent TAP device, for the card model's cable (the daemon hands its file descriptor to the
-# console). Either way IFACE gets the exchange's address and a route for the feed's multicast group. IPv6 is switched off, so nothing but the
-# lab's traffic goes out, and rx-all must be off: a kernel that took bad-FCS frames would execute
-# an order the card poisoned. up refuses the interface that carries the default route. down
-# deletes the namespace, which hands a physical interface back to the root namespace and deletes a
-# veth pair; it refuses while anything still runs in there.
+# console). Either way IFACE gets the exchange's address and a route for the feed's multicast
+# group. IPv6 is switched off, so nothing but the lab's traffic goes out, and rx-all must be off:
+# a kernel that took bad-FCS frames would execute an order the card poisoned. up refuses the
+# interface that carries the default route. down deletes the namespace, which hands a physical
+# interface back to the root namespace and deletes a veth pair or a TAP; it refuses while
+# anything still runs in there.
 #
 # Run it as root. The defaults are the lab profile's: namespace exch, 10.10.0.1/24, 239.1.1.1.
 set -Eeuo pipefail # -E: the ERR trap below covers failures inside functions too

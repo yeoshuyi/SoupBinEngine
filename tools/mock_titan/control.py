@@ -44,6 +44,7 @@ QUANTITY = (1, 1_000_000)
 PRICE = (1, 2**31 - 1)
 TIME_IN_FORCE = (0, 99_999)
 SEND_TIMEOUT = 1.0  # seconds a client gets to take an answer
+IFNAMSIZ = 16  # with the terminating NUL
 FILLS = 10_000  # fills kept for `poll`
 POLL_FILLS = 1000  # fills per `poll` answer
 DEPTH = (0, 50)
@@ -117,6 +118,15 @@ class ControlServer:
         self.players = kx.players
         self.path = path
         self.stopped = False
+        if tap is not None:  # opening a TAP that is not there would make a new one, unplugged
+            if len(tap.encode()) >= IFNAMSIZ:
+                raise ControlError(f"{tap!r} is too long for an interface name")
+            try:
+                socket.if_nametoindex(tap)
+            except OSError as e:
+                raise ControlError(
+                    f"no interface {tap}: make it with exch_netns.sh up --tap"
+                ) from e
         self.capture = capture
         self.tap = tap
         self.tally = Tally(list(kx.exchange.accounts))
@@ -298,6 +308,8 @@ class ControlServer:
             out["frames"] = [[f.seq, f.time_ns, f.outgoing, f.frame.hex()] for f in taken]
             out["frames_next"] = cursor
             out["frames_lost"] = lost
+            out["capture_errors"] = self.capture.errors
+            out["capture_truncated"] = self.capture.truncated
         return out
 
     def status(self) -> dict[str, object]:
@@ -407,12 +419,12 @@ class ControlClient:
         # nothing else is in flight, so the buffer holds nothing
         data, fds, _, _ = socket.recv_fds(self.sock, MAX_LINE, 1)
         line = bytearray(data)
-        while line and not line.endswith(b"\n"):
-            more = self.sock.recv(MAX_LINE)
-            if not more:
-                break
-            line += more
         try:
+            while line and not line.endswith(b"\n"):
+                more = self.sock.recv(MAX_LINE)
+                if not more:
+                    break
+                line += more
             if not line:
                 raise ConnectionError("the daemon closed the control channel")
             _result(bytes(line))

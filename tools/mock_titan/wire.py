@@ -73,19 +73,25 @@ class WireCapture:
             self.sock.close()
             raise
         self.sock.setblocking(False)
+        self.errors = 0
+        self.truncated = 0  # frames longer than SNAP, kept cut (GRO on a physical NIC)
 
     def read(self) -> int:
         """Take what the kernel holds, up to READS frames; the frames taken."""
         for n in range(READS):
             try:
-                data, ancillary, _, address = self.sock.recvmsg(SNAP, socket.CMSG_SPACE(16))
+                data, ancillary, flags, address = self.sock.recvmsg(SNAP, socket.CMSG_SPACE(16))
             except BlockingIOError:
+                return n
+            except OSError:  # e.g. the interface went down: count it, and keep the exchange up
+                self.errors += 1
                 return n
             stamp = time.time_ns()
             for level, kind, value in ancillary:
                 if (level, kind) == (socket.SOL_SOCKET, SO_TIMESTAMPNS):
                     sec, nsec = TIMESPEC.unpack_from(value)
                     stamp = sec * 1_000_000_000 + nsec
+            self.truncated += bool(flags & socket.MSG_TRUNC)
             self.ring.add(stamp, address[2] == PACKET_OUTGOING, data)
         return READS
 

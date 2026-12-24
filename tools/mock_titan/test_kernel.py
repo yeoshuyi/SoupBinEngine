@@ -37,7 +37,7 @@ from tools.mock_titan.netns import (
     sudo,
 )
 from tools.mock_titan.test_session import ACCOUNTS, SPECS, login, order
-from tools.mock_titan.wire import FrameRing
+from tools.mock_titan.wire import FrameRing, WireCapture
 
 TIMEOUT = 5.0
 
@@ -312,13 +312,13 @@ def test_the_tap_is_handed_over_with_the_answer(
         return os.dup(write_end)
 
     monkeypatch.setattr(control, "open_tap", fake_open)
-    d = Daemon(tmp_path, tap="sbe9")
+    d = Daemon(tmp_path, tap="lo")  # an interface that is there, as the check wants
     try:
         c = d.client()
         fd = c.take_tap()
         os.write(fd, b"frame")
         os.close(fd)
-        assert os.read(read_end, 10) == b"frame" and opened == ["sbe9"]
+        assert os.read(read_end, 10) == b"frame" and opened == ["lo"]
         assert c.call("status")["ports"] == d.kx.ports  # the channel carries on as lines
         c.close()
     finally:
@@ -340,7 +340,7 @@ def test_a_tap_that_cannot_be_opened_is_an_error(
 
     monkeypatch.setattr(control, "open_tap", busy)
     (tmp_path / "b").mkdir()
-    d = Daemon(tmp_path / "b", tap="sbe9")
+    d = Daemon(tmp_path / "b", tap="lo")
     try:
         c = d.client()
         with pytest.raises(ControlError, match="busy"):
@@ -348,6 +348,23 @@ def test_a_tap_that_cannot_be_opened_is_an_error(
         c.close()
     finally:
         d.stop()
+
+
+def test_a_tap_that_is_not_there_is_refused_at_the_start(tmp_path: Path) -> None:
+    # opening it would make a new TAP, which nothing answers on
+    for name, why in (("sbe-none", "no interface"), ("x" * 16, "too long")):
+        with pytest.raises(ControlError, match=why):
+            Daemon(tmp_path, tap=name)
+
+
+def test_a_capture_that_fails_to_read_counts_it_and_keeps_the_daemon_up() -> None:
+    class Down:
+        def recvmsg(self, *args: object) -> None:
+            raise OSError(100, "Network is down")
+
+    capture = WireCapture.__new__(WireCapture)  # the real socket needs root
+    capture.sock, capture.errors, capture.truncated = Down(), 0, 0  # type: ignore[assignment]
+    assert capture.read() == 0 and capture.errors == 1
 
 
 def test_the_control_channel_refuses_what_would_wedge_or_split_the_exchange(daemon: Daemon) -> None:

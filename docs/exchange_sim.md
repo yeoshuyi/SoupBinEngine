@@ -205,8 +205,8 @@ The socket is mode 0600, and the daemon hands it to the user who ran sudo.
 ### The namespace
 
 `scripts/exch_netns.sh up IFACE` moves the exchange's interface (`ens16f0` or a veth end) into
-network namespace `exch`, or with `--tap` creates IFACE in there as a TAP device, so the kernel cannot short-circuit the lab's traffic and nothing
-else on the host (NetworkManager, Docker, Tailscale) touches the interface:
+network namespace `exch`, or with `--tap` creates IFACE in there as a TAP device. In the
+namespace the kernel cannot short-circuit the lab's traffic, and nothing else on the host (NetworkManager, Docker, Tailscale) touches the interface:
 - the address is 10.10.0.1/24, with a route for the feed's group;
 - IPv6 is off, so nothing but the lab's traffic goes out;
 - `rx-all` must be off. A kernel that took bad-FCS frames would execute an order the card

@@ -1,20 +1,24 @@
 // A table in two banks: the hot path reads the live one, the host fills the other and swaps.
 //
 // The host side runs one command at a time in its own clock: write a word of the shadow bank,
-// read a word of either bank, or swap. Its fields need only be valid in the cycle of h_go. Commands cross into the datapath clock through cdc_cmd, so
-// both banks live in that clock (each its own ram_sdp, which may be UltraRAM). A swap waits for
-// swap_ok, which the hot path raises between frames, so no frame reads from two banks. Nothing is
-// copied on a swap: the bank that was live becomes the shadow with its old contents, and the host
-// writes a whole image before each swap.
+// read a word of either bank, or swap. Its fields need only be valid in the cycle of h_go.
+// Commands cross into the datapath clock through cdc_cmd, so both banks live in that clock (each
+// its own ram_sdp, which may be UltraRAM). A swap waits for swap_ok, which the hot path raises
+// between frames, so no frame reads from two banks. Nothing is copied on a swap: the bank that was
+// live becomes the shadow with its old contents, and the host writes a whole image before each
+// swap. Tables that must change together need one swap for all of them, not a command each, or
+// a frame could see one table's new image with another's old one.
 // The hot path owns the live bank's read port. A host read of the live bank takes a cycle in
-// which rd_en is low; a host read of the shadow bank and every host write use the shadow bank's
-// ports, which the hot path never touches.
+// which rd_en is low, and holds the command channel (swaps included) until it gets one, so the
+// hot path must leave gaps, as it does between frames. A host read of the shadow bank and every
+// host write use the shadow bank's ports, which the hot path never touches.
+// rd_data is valid exactly 1 + OUT_REG cycles after rd_en and may change in any other cycle.
 // Parameters : W (bits per word), DEPTH (words per bank), STYLE (ram_sdp's), OUT_REG (ram_sdp's)
-// Latency    : rd_data 1 + OUT_REG cycles after rd_en. h_busy falls 7 to 10 cycles of the slower
-//              clock after h_go for a write (more for a read of the live bank while the hot path
-//              reads every cycle, and for a swap until swap_ok)
+// Latency    : rd_data 1 + OUT_REG cycles after rd_en. For a write, h_busy reads low 4 to 5 clk
+//              cycles plus 3 to 4 h_clk cycles after the h_clk edge that takes h_go; a read of
+//              the live bank adds its wait for a free cycle, and a swap its wait for swap_ok
 // Back-press.: h_busy (h_go while busy is dropped and counted in h_lost)
-// Resources  : 2 x DEPTH x W bits of RAM, about 3W + 2 log2(DEPTH) + 50 flip-flops
+// Resources  : 2 x DEPTH x W bits of RAM, about 5W + 70 flip-flops (393 at W 64, DEPTH 64)
 
 `default_nettype none
 
@@ -70,9 +74,12 @@ module lut_banked #(
     );
 
     // ------------------------------------------------------------------ host commands, datapath side
+    // cdc_cmd holds dst_cmd until the next command, so it is decoded in place
     op_e           op;
     logic [AW-1:0] addr;
     logic [W-1:0]  wdata;
+    assign {op, addr, wdata} = {op_e'(c_cmd[CW-1 -: 2]), c_cmd[W +: AW], c_cmd[W-1:0]};
+
     logic          pending;            // a command waits for its turn
     logic [LAT-1:0] reading;           // a host read in flight, one bit per cycle of latency
     logic          read_bank;          // the bank that read went to
@@ -86,10 +93,7 @@ module lut_banked #(
 
     always_ff @(posedge clk) begin
         swapped <= 1'b0;
-        if (c_valid) begin
-            {op, addr, wdata} <= {op_e'(c_cmd[CW-1 -: 2]), c_cmd[W +: AW], c_cmd[W-1:0]};
-            pending <= 1'b1;
-        end
+        if (c_valid) pending <= 1'b1;
         if (issue_read) begin
             pending   <= 1'b0;
             read_bank <= hit_live ? live : !live;

@@ -41,12 +41,14 @@ module ram_sdp #(
             if (wr_en) mem[wr_addr] <= wr_data;
             if (rd_en) word <= mem[rd_addr];
         end
-    end else begin : g_block
+    end else if (STYLE == "block") begin : g_block
         (* ram_style = "block" *) logic [W-1:0] mem [DEPTH];
         always_ff @(posedge clk) begin
             if (wr_en) mem[wr_addr] <= wr_data;
             if (rd_en) word <= mem[rd_addr];
         end
+    end else begin : g_bad_style
+        $error("ram_sdp: STYLE must be \"block\", \"ultra\" or \"distributed\"");
     end
 
     if (OUT_REG) begin : g_out_reg

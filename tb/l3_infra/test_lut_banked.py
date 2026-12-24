@@ -9,14 +9,18 @@ from typing import Any
 import cocotb
 import pytest
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
+from cocotb.utils import get_sim_time
 
 from tb.runner import run
 
 DEPTH = 32
 W = 36
+CLK_NS = 6.2
 WRITE, READ_SHADOW, READ_LIVE, SWAP = range(4)
-BUSY_LIMIT = 12  # host clock cycles a write may take; the header says 7 to 10 of the slower clock
+BUSY_LIMIT = (
+    12  # host cycles any write may take at the test clocks; the exact bound is tested below
+)
 
 
 def latency_of(dut: Any) -> int:
@@ -24,7 +28,7 @@ def latency_of(dut: Any) -> int:
 
 
 async def start(dut: Any, host_ns: float = 10) -> None:
-    Clock(dut.clk, 6.2, unit="ns").start()
+    Clock(dut.clk, CLK_NS, unit="ns").start()
     Clock(dut.h_clk, host_ns, unit="ns").start()
     dut.rd_en.value = dut.rd_addr.value = dut.swap_ok.value = 0
     dut.h_go.value = dut.h_op.value = dut.h_addr.value = dut.h_wdata.value = 0
@@ -108,6 +112,29 @@ async def writes_fill_the_shadow_and_a_swap_waits_for_swap_ok(dut: Any) -> None:
     assert pulses == 1 and int(dut.live.value) == 0 and int(dut.h_live.value) == 0
     for addr in (0, 7, DEPTH - 1):
         assert await hot_read(dut, addr) == b[addr]
+
+
+@cocotb.test()
+@cocotb.parametrize(host_ns=[2.0, 4.0, 6.2, 10.0, 20.0])
+async def a_write_is_busy_for_the_stated_cycles(dut: Any, host_ns: float) -> None:
+    """4 to 5 clk cycles plus 3 to 4 h_clk cycles, from the h_clk edge that takes h_go to the
+    h_clk edge at which h_busy reads low, over many phases of the two clocks."""
+    await start(dut, host_ns)
+    low, high = 4 * CLK_NS + 3 * host_ns, 5 * CLK_NS + 4 * host_ns
+    seen: list[float] = []
+    for i in range(60):
+        await FallingEdge(dut.h_clk)
+        await Timer(100 + 370 * (i % 7), unit="ps")  # walk the phase between the clocks
+        await FallingEdge(dut.h_clk)
+        dut.h_go.value, dut.h_op.value, dut.h_addr.value = 1, WRITE, i % DEPTH
+        await RisingEdge(dut.h_clk)
+        t0 = get_sim_time("ns")
+        await FallingEdge(dut.h_clk)
+        dut.h_go.value = 0
+        while int(dut.h_busy.value):
+            await RisingEdge(dut.h_clk)
+        seen.append(get_sim_time("ns") - t0)
+    assert low - 0.01 <= min(seen) and max(seen) <= high + 0.01, (low, high, min(seen), max(seen))
 
 
 @cocotb.test()
@@ -214,6 +241,7 @@ async def random_commands_match_a_model(dut: Any) -> None:
         dut.swap_ok.value = 1
         await host(dut, SWAP)
     live = 0
+    hot = cocotb.start_soon(hot_reads(dut, random.Random(8)))  # contend for the live bank's port
     for _ in range(400):
         op, addr, data = (
             rng.choice((WRITE, WRITE, READ_SHADOW, READ_LIVE, SWAP)),
@@ -233,8 +261,16 @@ async def random_commands_match_a_model(dut: Any) -> None:
         else:
             assert word == banks[live][addr]
         assert h_live == live == int(dut.live.value)
+    hot.cancel()
     for addr in range(DEPTH):
         assert await hot_read(dut, addr) == banks[live][addr]
+
+
+async def hot_reads(dut: Any, rng: random.Random) -> None:
+    """The hot path reading in bursts, with gaps as between frames."""
+    while True:
+        await FallingEdge(dut.clk)
+        dut.rd_en.value, dut.rd_addr.value = int(rng.random() < 0.6), rng.randrange(DEPTH)
 
 
 @pytest.mark.parametrize("out_reg", [0, 1])

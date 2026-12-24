@@ -31,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import cast
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 from sw.apps.t2tctl.image import Problem
@@ -39,6 +39,7 @@ from sw.apps.t2tctl.ruleset import RuleSet
 from sw.apps.t2tsession.session import SessionError
 from sw.flow.tcp import TcpError
 from sw.hal.t2t import CREDIT_MAX, T2tError
+from tools.mock_titan.control import ControlClient, ControlError
 
 from .capture import Filter
 from .page import PAGE
@@ -136,6 +137,7 @@ def _order(body: dict[str, object]) -> tuple[int, str, int, int, int]:
     )
 
 
+DAEMON_TIMEOUT = 1.0  # seconds: the telemetry poll must not wait long on a daemon
 MAX_ROWS = 1000
 PUTS = ("/api/rules", "/api/rules/globals")  # the paths that also take a PUT
 TOKEN_ENV = "CONSOLE_TOKEN"  # keeps the page's link across restarts, out of ps
@@ -223,6 +225,7 @@ class Console:
 
     config: Config
     speed: float = 1.0
+    exchange: str = ""  # an exchange daemon's control socket, to show its status
 
     def __post_init__(self) -> None:
         self.lock = threading.Lock()
@@ -247,6 +250,19 @@ class Console:
             new.capture.follow(old.capture.total)
             self.config, self.runtime = config, new
             new.start(self.speed)
+
+    def daemon(self) -> dict[str, object] | None:
+        """The exchange daemon's status, or why it could not be read."""
+        if not self.exchange:
+            return None
+        try:
+            client = ControlClient(self.exchange, timeout=DAEMON_TIMEOUT)
+            try:
+                return {"path": self.exchange, "status": client.call("status")}
+            finally:
+                client.close()
+        except (OSError, ValueError, ControlError) as e:
+            return {"path": self.exchange, "error": str(e) or type(e).__name__}
 
     def close(self) -> None:
         self.runtime.stop()
@@ -296,7 +312,7 @@ def make_server(
             elif url.path == "/api/rules":
                 self._query(GetRules())
             elif url.path == "/api/telemetry":
-                self._query(GetTelemetry())
+                self._query(GetTelemetry(), with_daemon=True)
             elif url.path in ("/api/capture", "/api/capture.pcap"):
                 self._capture(url.path, parse_qs(url.query))
             else:
@@ -393,8 +409,8 @@ def make_server(
             path = urlsplit(getattr(self, "path", "")).path  # none if the request line was bad
             sys.stderr.write(f"{self.address_string()} {getattr(self, 'command', '-')} {path}\n")
 
-        def _query(self, command: Command) -> None:
-            """A read the owner thread answers."""
+        def _query(self, command: Command, with_daemon: bool = False) -> None:
+            """A read the owner thread answers; the daemon's status is read here, outside it."""
             try:
                 view = console.runtime.submit(command).wait()
             except ConsoleError as e:  # stopped, failed, or between two in a restart
@@ -402,8 +418,10 @@ def make_server(
             except TimeoutError:
                 self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "the runtime is busy"})
             else:
-                plain = view if isinstance(view, dict) else _plain(view)
-                self._json(HTTPStatus.OK, cast(dict[str, object], plain))
+                plain = cast(dict[str, Any], view if isinstance(view, dict) else _plain(view))
+                if with_daemon:
+                    plain["exchange"]["daemon"] = console.daemon()
+                self._json(HTTPStatus.OK, plain)
 
         def _capture(self, path: str, query: dict[str, list[str]]) -> None:
             try:
@@ -475,6 +493,10 @@ def prepare(
         help="run a console of its own on localhost for 10 s of model time, check every "
         "endpoint, and exit 0 if all pass",
     )  # fmt: skip
+    parser.add_argument(
+        "--exchange", metavar="unix:PATH",
+        help="an exchange daemon's control socket: its status shows in the telemetry",
+    )  # fmt: skip
     parser.add_argument("--host", help="address to listen on (default: the Tailscale IPv4)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument(
@@ -500,7 +522,14 @@ def prepare(
         raise ConsoleError("Tailscale is not up; give --host (127.0.0.1 with an SSH tunnel)")
     if _every_address(host) and not args.allow_any:
         raise ConsoleError("refusing to listen on every address without --allow-any")
-    console = Console(Config(executor=ExecutorKind(args.executor), seed=args.seed), args.speed)
+    exchange = ""
+    if args.exchange:
+        if not args.exchange.startswith("unix:") or len(args.exchange) == len("unix:"):
+            raise ConsoleError("--exchange is unix:PATH, the daemon's control socket")
+        exchange = args.exchange.removeprefix("unix:")
+    console = Console(
+        Config(executor=ExecutorKind(args.executor), seed=args.seed), args.speed, exchange
+    )
     token = args.token or os.environ.get(TOKEN_ENV) or secrets.token_urlsafe(16)
     try:
         server = make_server(console, host, args.port, token, tuple(args.allow_host))

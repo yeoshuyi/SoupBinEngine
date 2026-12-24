@@ -11,6 +11,7 @@ python -m sw.apps.console                         # mock mode, on this machine's
 python -m sw.apps.console --host 127.0.0.1        # local only; reach it through an SSH tunnel
 python -m sw.apps.console --executor host --seed 7 --speed 2
 python -m sw.apps.console --mock --self-test      # check it all on localhost, then exit
+python -m sw.apps.console --exchange unix:/run/soupbin/exch.sock  # show a daemon's status
 ```
 
 It prints the address to open, with an access token. The token is random unless the
@@ -71,10 +72,17 @@ second while it is shown:
 - **Exchange:** its checks, each participant's orders, fills and traded quantity, ours marked,
   and the partner's receive CRC errors.
 
+With `--exchange unix:PATH` the exchange part also carries the status of an exchange daemon
+(`docs/exchange_sim.md`), read from its control socket outside the runtime's thread, or why it
+could not be read. The console's card still trades its in-process lab, and the bot and order
+controls drive that lab, not the daemon. The daemon becomes the counterparty once the card's
+port reaches it through a TAP in the daemon's namespace.
+
 In mock mode the card and the timing are models, and the view says so (`"modelled": true`): the
 log's cycles come from the card model, and the lab steps a millisecond at a time, so the wire
 tick-to-trade is a whole number of steps. The partner's CRC errors there are the cable model's
-count of the poisoned frames it dropped. In hw mode they come from the partner interface's statistics.
+count of the poisoned frames it dropped. In hw mode they come from the partner interface's
+statistics.
 
 The card counts each committed order of a flow as outstanding until the host reports it done,
 and with `max_outstanding` set it stops firing at that count. The runtime reports each order

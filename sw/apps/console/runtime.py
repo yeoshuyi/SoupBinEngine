@@ -40,7 +40,7 @@ from sw.hal.flows import FlowTag
 from sw.hal.nic import RxFrame
 from sw.hal.t2t import CREDIT_MAX, Reason, T2t
 from sw.strategy.api import BboLifter, Book, Runner
-from tools.mock_titan.bots import MarketMaker, Noise, Players, Seller, Taker
+from tools.mock_titan.bots import Players, standard_bots
 from tools.mock_titan.engine import DAY, Event, Fill, InstrumentSpec
 from tools.mock_titan.exchange import Account, Exchange
 from tools.mock_titan.lab import T0, Lab
@@ -369,16 +369,7 @@ class Runtime:
             t2t=c.executor is ExecutorKind.MODEL,
         )
         specs = list(c.instruments)
-        self.players = Players(
-            self.lab.exchange,
-            [
-                MarketMaker("MM", specs, rate_hz=20, seed=c.seed),
-                Taker("TAKER", specs, rate_hz=2, seed=c.seed + 1),
-                Noise("NOISE", specs, rate_hz=10, seed=c.seed + 2),
-                Seller("SELLER", specs, rate_hz=1, seed=c.seed + 3),
-            ],
-            self.lab.t,
-        )
+        self.players = Players(self.lab.exchange, standard_bots(specs, c.seed), self.lab.t)
         for spec in specs:
             self.players.set_mid(spec.order_book_id, c.mid)
         self.lab.before_step.append(self.players.step)

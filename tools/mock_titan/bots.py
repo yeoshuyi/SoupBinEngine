@@ -226,3 +226,14 @@ class Players:
         events = self.exchange.engine.cancel(now_ns, MANUAL, token)
         self.exchange.apply(events)
         return events
+
+
+def standard_bots(specs: list[InstrumentSpec], seed: int) -> list[Bot]:
+    """The other players the lab and the daemon run: a market maker, a taker, noise, and a seller
+    of cheap offers, each from its own seed."""
+    return [
+        MarketMaker("MM", specs, rate_hz=20, seed=seed),
+        Taker("TAKER", specs, rate_hz=2, seed=seed + 1),
+        Noise("NOISE", specs, rate_hz=10, seed=seed + 2),
+        Seller("SELLER", specs, rate_hz=1, seed=seed + 3),
+    ]

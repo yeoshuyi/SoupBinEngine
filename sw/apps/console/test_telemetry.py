@@ -3,6 +3,7 @@ the self-test."""
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -10,11 +11,12 @@ import pytest
 
 from sw.apps.console import selftest
 from sw.apps.console.capture import Layer, Row
-from sw.apps.console.runtime import Config, GetTelemetry, Runtime, SetHeartbeat
-from sw.apps.console.server import Server
+from sw.apps.console.runtime import Config, ConsoleError, GetTelemetry, Runtime, SetHeartbeat
+from sw.apps.console.server import Console, Server, make_server, prepare
 from sw.apps.console.telemetry import Latency, Spread, ns, read_net_stat, read_pci
-from sw.apps.console.test_server import call, runtime, server
+from sw.apps.console.test_server import TOKEN, call, runtime, server
 from sw.hal.t2t import LogRecord, Reason
+from tools.mock_titan.test_kernel import Daemon
 
 __all__ = ["server"]  # the fixture
 
@@ -158,3 +160,47 @@ def test_the_telemetry_endpoint(server: Server) -> None:
 
 def test_the_self_test_passes() -> None:
     assert selftest.run(seconds=3) == 0
+
+
+def test_the_telemetry_shows_an_exchange_daemons_status(tmp_path: Path) -> None:
+    daemon = Daemon(tmp_path)
+    console = Console(Config(seed=3), speed=10, exchange=daemon.path)
+    try:
+        status = console.daemon()
+        assert status is not None and status["path"] == daemon.path
+        assert status["status"]["ports"] == daemon.kx.ports  # type: ignore[index]
+        daemon.stop()
+        gone = console.daemon()
+        assert gone is not None and "error" in gone and "status" not in gone
+    finally:
+        daemon.stop()
+        console.close()
+
+
+def test_the_telemetry_endpoint_carries_the_daemon(tmp_path: Path) -> None:
+    daemon = Daemon(tmp_path)
+    console = Console(Config(seed=3), speed=10, exchange=daemon.path)
+    srv = make_server(console, "127.0.0.1", 0, TOKEN)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        status, body = call(srv, "GET", "/api/telemetry")
+        assert status == 200 and isinstance(body, dict)
+        shown = body["exchange"]["daemon"]  # type: ignore[index]
+        assert shown["status"]["ports"] == daemon.kx.ports
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        console.close()
+        daemon.stop()
+
+
+def test_without_a_daemon_the_telemetry_says_none(server: Server) -> None:
+    status, body = call(server, "GET", "/api/telemetry")
+    assert status == 200 and isinstance(body, dict)
+    assert body["exchange"]["daemon"] is None  # type: ignore[index]
+
+
+@pytest.mark.parametrize("value", ["tcp:1.2.3.4", "unix:", "/tmp/x.sock"])
+def test_the_exchange_flag_takes_a_unix_socket(value: str) -> None:
+    with pytest.raises(ConsoleError, match="unix:PATH"):
+        prepare(["--exchange", value, "--host", "127.0.0.1"])

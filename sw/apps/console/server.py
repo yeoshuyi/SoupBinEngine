@@ -31,15 +31,18 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
+from sw.apps.t2tctl.image import Problem
 from sw.apps.t2tctl.ruleset import RuleSet
 from sw.apps.t2tsession.session import SessionError
 from sw.flow.tcp import TcpError
-from sw.hal.t2t import T2tError
+from sw.hal.t2t import CREDIT_MAX, T2tError
 
 from .capture import Filter
 from .page import PAGE
+from .rules import problem_dict
 from .runtime import (
     ApplyRules,
     Command,
@@ -47,15 +50,20 @@ from .runtime import (
     ConsoleError,
     DisarmAll,
     ExecutorKind,
+    GetRules,
     Kill,
     PlayerOrder,
+    Rearm,
     Runtime,
     SessionCancel,
     SessionOrder,
     SetBot,
+    SetGlobals,
     SetHeartbeat,
     SetStrategy,
+    TopUp,
     Unkill,
+    ValidateRules,
 )
 
 DEFAULT_PORT = 8410
@@ -128,6 +136,7 @@ def _order(body: dict[str, object]) -> tuple[int, str, int, int, int]:
 
 
 MAX_ROWS = 1000
+PUTS = ("/api/rules", "/api/rules/globals")  # the paths that also take a PUT
 TOKEN_ENV = "CONSOLE_TOKEN"  # keeps the page's link across restarts, out of ps
 FILTERS = {
     "protocol": ("itch", "ouch", "soupbintcp", "mold", "tcp", "udp", "arp", "other"),
@@ -176,12 +185,28 @@ def command_for(path: str, body: dict[str, object]) -> Command:
     if path == "/api/cancel":
         return SessionCancel(_int(body, "partition", 0, 15), _str(body, "token"))
     if path == "/api/rules":
-        try:
-            rules = RuleSet.from_dict(body.get("rules"))
-        except ValueError as e:
-            raise BadRequest(str(e)) from e
-        return ApplyRules(rules)
+        return ApplyRules(_rules(body.get("rules")))
+    if path == "/api/rules/validate":
+        return ValidateRules(_rules(body.get("rules")))
+    if path == "/api/rules/globals":
+        return SetGlobals(_rules({"globals": body.get("globals")}).globals)
+    if path == "/api/rules/rearm":
+        names = body.get("names")
+        if names is not None and not (
+            isinstance(names, list) and names and all(isinstance(n, str) for n in names)
+        ):
+            raise BadRequest("names must be a non-empty list of rule names")
+        return Rearm(None if names is None else tuple(names))
+    if path == "/api/rules/topup":
+        return TopUp(_str(body, "name"), _int(body, "credits", 1, CREDIT_MAX))
     raise LookupError(path)
+
+
+def _rules(data: object) -> RuleSet:
+    try:
+        return RuleSet.from_dict(data)
+    except ValueError as e:
+        raise BadRequest(str(e)) from e
 
 
 # ---------------------------------------------------------------------------- the server
@@ -263,10 +288,16 @@ def make_server(
                 self._json(HTTPStatus.FORBIDDEN, {"error": "missing or wrong token"})
             elif url.path == "/api/snapshot":
                 self._json(HTTPStatus.OK, console.runtime.snapshot().to_dict())
+            elif url.path == "/api/rules":
+                view = console.runtime.submit(GetRules()).wait()
+                self._json(HTTPStatus.OK, cast(dict[str, object], _plain(view)))
             elif url.path in ("/api/capture", "/api/capture.pcap"):
                 self._capture(url.path, parse_qs(url.query))
             else:
                 self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+        def do_PUT(self) -> None:
+            self.do_POST()  # the same checks; only the rules take a PUT
 
         def do_POST(self) -> None:
             path = urlsplit(self.path).path
@@ -275,6 +306,9 @@ def make_server(
                 return
             if not self._authorised(query=False):
                 self._json(HTTPStatus.FORBIDDEN, {"error": "missing or wrong token"})
+                return
+            if self.command == "PUT" and path not in PUTS:
+                self._json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "PUT is for the rules"})
                 return
             try:
                 body = json.loads(self._read_body() or b"{}")
@@ -402,8 +436,9 @@ def _plain(value: object) -> object:
     if value is None or isinstance(value, str | int | float | bool):
         return value
     if isinstance(value, list):
-        return [getattr(v, "message", str(v)) for v in value]
-    return str(value)
+        return [problem_dict(v) if isinstance(v, Problem) else str(v) for v in value]
+    to_dict = getattr(value, "to_dict", None)
+    return to_dict() if callable(to_dict) else str(value)
 
 
 def prepare(

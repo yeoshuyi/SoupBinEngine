@@ -42,11 +42,31 @@ shows:
 - each order book from the host's copy and from the exchange, side by side, with a match flag
   and a depth chart;
 - the latest trades, with the owner on each side;
-- the sessions, the rules and the trigger's outcome counters;
+- the sessions, the rules and the trigger's outcome counters, with re-arm and top-up for a rule;
+- the rules editor, described below;
 - an order form: as the other player at the exchange, or from our own session;
 - the bots, each with a switch and a rate, and a restart with a new seed or executor;
 - the capture, described below;
 - the exchange's checks, the console's log and the errors.
+
+## Rules editor
+
+The editor works on the rule set as JSON, in the format `t2tctl` reads ([format](t2tctl.md)).
+- **Load live** fills it with the live set: the strategy's, or the last fixed set applied.
+- **Validate** runs the same checks as applying, against the card as it is now (the flows whose
+  session is open, the books, the block's limits), and changes nothing. It shows each problem
+  with the rule it belongs to, and what the set would change against the live one: rules added
+  or removed, and each field that differs (`order.price`, `credits`, a global).
+- **Apply** makes the set live in one bank swap and turns the strategy off. A set with problems
+  is refused and nothing changes; the page shows the validator's reasons.
+- **Globals** is a form of the live set's globals. Applying it applies the live rules with the
+  new globals, checked like any set.
+
+A set without a watchdog (`hb_timeout` 0) gets the runtime's, since the runtime is the heartbeat.
+
+The rules table picks a rule to re-arm (its configured credits again) or top up (credits added
+to what it has left, up to the card's 255). Re-arm, top-up and the globals form work on a fixed
+set only: while the strategy owns the rules, it sets their credits itself.
 
 ## Capture
 
@@ -104,7 +124,12 @@ GETs answer JSON. POSTs take a JSON object and answer `{"ok": true, "result": ..
 | `POST /api/player_order` | `{"order_book_id", "side", "quantity", "price", "time_in_force"?}` | An order from the other player |
 | `POST /api/order` | the same, with `"partition"` | An order of our own; the result is its token |
 | `POST /api/cancel` | `{"partition", "token"}` | Cancels one of ours |
-| `POST /api/rules` | `{"rules": <rule set JSON>}` | A fixed rule set ([format](t2tctl.md)) |
+| `GET /api/rules` | | The live rule set: `{"source": "strategy" \| "fixed" \| "none", "rules", "stats"}`, with each rule's credits, triggers, committed and poisoned counts |
+| `PUT /api/rules` (or `POST`) | `{"rules": <rule set JSON>}` | Applies a fixed rule set ([format](t2tctl.md)); 409 with its `problems` if refused |
+| `POST /api/rules/validate` | `{"rules": ...}` | Checks a set without applying it: `{"problems", "changes"}` against the live set |
+| `PUT /api/rules/globals` | `{"globals": {...}}` | The live fixed set with new globals |
+| `POST /api/rules/rearm` | `{"names"?: [...]}` | Gives rules (all, without `names`) their configured credits |
+| `POST /api/rules/topup` | `{"name", "credits"}` | Adds credits to a rule |
 | `POST /api/reset` | `{"seed", "executor": "model" \| "host"}` | A new runtime. The old one carries on if the new one cannot be built, and a restart is refused while KILL is set. Snapshot versions carry on from the old runtime's, so the stream follows across it |
 
 Errors:
@@ -112,7 +137,8 @@ Errors:
 - a bad value gives 400;
 - an unknown path gives 404;
 - a command the runtime refuses gives 409 with its `error`. For a rule set, that includes its
-  `problems`;
+  `problems`, each `{"rule", "message"}`;
+- a PUT to a path other than the rules gives 405;
 - anything else gives 500, and its traceback goes to the server's log.
 
 ## One owner thread
@@ -148,6 +174,9 @@ refused ones too.
 | `Unkill(confirm)` | Clears KILL; `confirm` must be the typed text `CLEAR KILL`. |
 | `DisarmAll` | Takes every rule's credits. |
 | `ApplyRules(rules)` | A fixed rule set in place of the strategy. A set that fails validation changes nothing: the result is its problems. A set without a watchdog gets the runtime's; one with a watchdog no longer than the heartbeat period is refused. |
+| `ValidateRules(rules)` | The checks `ApplyRules` runs, without applying: a `Proposal` of problems and changes against the live set. |
+| `GetRules` | The live set, where it came from, and each rule's counts. |
+| `Rearm(names)`, `TopUp(name, credits)`, `SetGlobals(globals)` | Credits and globals of a fixed set; refused while the strategy owns the rules. |
 | `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. Off disarms every rule, so nothing trades at a limit the strategy no longer moves. On puts its rules back at once, from the current books and with a new budget, in place of any fixed set; a book not in continuous trading stays disarmed until it is. If the rules are refused (a flow down, no two-sided book), the strategy stays off, the rules on the block stay as they were, and the command fails with the reasons. |
 | `SetBot(name, enabled, rate_hz)` | Switches a bot, or changes its rate. A refused command changes nothing. |
 | `PlayerOrder(...)` | A manual order from the other player, entered at the exchange. |
@@ -192,6 +221,10 @@ and checks the host's copies against the cable's. It also covers:
 - TCP reassembly: split packets, several in one segment, resent and overlapping segments, gaps
   and connections joined midway;
 - the ring, its numbering and filters, and the pcap file.
+
+`sw/apps/console/test_rules_api.py` drives the rules editor's API: validation without a change,
+problems with their rule, the diff, applying and a refused apply, top-up and re-arm and their
+limits, the globals, and refusals while the strategy owns the rules.
 
 `sw/apps/console/test_server.py` runs the server on localhost. It covers:
 - the token rules and the Host check;

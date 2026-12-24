@@ -120,7 +120,8 @@ nic-tap:
 	$(PYTHON) -m sw.pktio.tap --serial "$(JTAG_SERIAL)" --bitstream $(NIC_OUT)/top_nic.bit
 
 hw-port0-duplex:
-	$(PYTHON) -m tests.hw.port0_duplex --serial "$(JTAG_SERIAL)" --log docs/evidence/port0_duplex_jtag.log
+	$(PYTHON) -m tests.hw.port0_duplex --serial "$(JTAG_SERIAL)" --log docs/evidence/port0_duplex_jtag.log \
+		--pcap build/port0_duplex.pcap
 
 hw-eth-ll:
 	@$(VIVADO_BATCH) -source $(CURDIR)/tests/hw/eth_ll.tcl -tclargs $(ETH_LL_OUT)/top_eth_ll.bit 2>&1 \

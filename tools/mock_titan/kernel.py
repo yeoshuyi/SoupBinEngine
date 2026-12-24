@@ -29,6 +29,7 @@ from tools.mock_titan.exchange import Exchange, ServerSession
 MS = 1_000_000
 MAX_PENDING = 4 << 20  # bytes queued for one client before it is dropped
 RECV = 65536
+LINGER_NS = 5_000_000_000  # a closed session's last bytes wait this long for a reader
 FEED_TTL = 1  # the feed stays on the link
 
 
@@ -39,6 +40,7 @@ class _Conn:
     session: ServerSession
     out: bytearray = field(default_factory=bytearray)
     ended: bool = False  # the peer closed or reset: flush nothing more
+    closed_ns: int | None = None  # when the session closed; its last bytes get LINGER_NS
 
 
 class KernelExchange:
@@ -65,7 +67,7 @@ class KernelExchange:
         self.ports: list[int] = []
         self.feed_packets = 0
         self.dropped_slow = 0
-        self.before_tick: list[Callable[[int], None]] = []  # e.g. the control channel
+        self.feed_errors = 0  # packets the kernel would not send, e.g. with the link down
         self._listeners: list[socket.socket] = []
         for partition, port in enumerate(session_ports or profile.session_ports):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -105,8 +107,6 @@ class KernelExchange:
 
     def tick(self) -> None:
         now = self.clock()
-        for hook in self.before_tick:
-            hook(now)
         if self.players is not None:
             self.players.step(now)
         for c in self.conns:
@@ -118,12 +118,18 @@ class KernelExchange:
                 self.dropped_slow += 1
                 c.session.close(now, "slow consumer")
                 c.ended = True
-            if c.ended or (c.session.closed and not c.out):
+            if c.session.closed and c.closed_ns is None:
+                c.closed_ns = now
+            lingered = c.closed_ns is not None and now - c.closed_ns > LINGER_NS
+            if c.ended or lingered or (c.session.closed and not c.out):
                 self._drop(c, now)
         self.conns = [c for c in self.conns if c.sock.fileno() != -1]
         for packet in self.exchange.publisher.flush():
-            self.feed.sendto(packet.encode(), self.feed_to)
-            self.feed_packets += 1
+            try:
+                self.feed.sendto(packet.encode(), self.feed_to)
+                self.feed_packets += 1
+            except OSError:  # a lost packet, which MoldUDP64's sequence numbers show
+                self.feed_errors += 1
 
     def close(self) -> None:
         now = self.clock()
@@ -139,7 +145,7 @@ class KernelExchange:
     def _accept(self, listener: socket.socket, partition: int) -> None:
         try:
             sock, _ = listener.accept()
-        except BlockingIOError:
+        except OSError:  # gone before it was taken, or out of descriptors: the next can come
             return
         sock.setblocking(False)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # an order goes out at once

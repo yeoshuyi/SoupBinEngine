@@ -74,8 +74,9 @@ second while it is shown:
 
 With `--exchange unix:PATH` the exchange part also carries the status of an exchange daemon
 (`docs/exchange_sim.md`), read from its control socket outside the runtime's thread, or why it
-could not be read. The console's card still trades its in-process lab. The daemon becomes the
-counterparty once the card's port reaches it through a TAP in the daemon's namespace.
+could not be read. The console's card still trades its in-process lab, and the bot and order controls drive that
+lab, not the daemon. The daemon becomes the counterparty once the card's port reaches it through
+a TAP in the daemon's namespace.
 
 In mock mode the card and the timing are models, and the view says so (`"modelled": true`): the
 log's cycles come from the card model, and the lab steps a millisecond at a time, so the wire

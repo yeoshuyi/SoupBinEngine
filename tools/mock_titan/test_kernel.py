@@ -228,8 +228,8 @@ def test_the_control_channel(daemon: Daemon) -> None:
     c.call("cancel", token=token)
     with pytest.raises(ControlError, match="side"):
         c.call("order", order_book_id=7, side="X", quantity=1, price=1)
-    with pytest.raises(ControlError, match="rejected"):
-        c.call("order", order_book_id=7, side="B", quantity=0, price=1)
+    with pytest.raises(ControlError, match="rejected"):  # the engine takes day and IOC only
+        c.call("order", order_book_id=7, side="B", quantity=1, price=1, time_in_force=5)
     c.call("mid", order_book_id=7, price=1200)
     assert daemon.kx.players.mids[7] == 1200
     with pytest.raises(ControlError, match="no command"):
@@ -245,6 +245,44 @@ def test_the_control_channel(daemon: Daemon) -> None:
     c.call("stop")
     daemon.thread.join(TIMEOUT)
     assert not daemon.thread.is_alive() and not os.path.exists(daemon.path)
+
+
+def test_the_control_channel_refuses_what_would_wedge_or_split_the_exchange(daemon: Daemon) -> None:
+    c = daemon.client()
+    for rate in (1e9, 0.001):  # a bot due every nanosecond would never let the loop return
+        with pytest.raises(ControlError, match="rate_hz"):
+            c.call("bot", name="NOISE", rate_hz=rate)
+    too_big = (("quantity", 2**70), ("quantity", 0), ("price", 2**31), ("price", 0),
+               ("time_in_force", 2**40))  # fmt: skip
+    for key, value in too_big:
+        fields = {"order_book_id": 7, "side": "B", "quantity": 1, "price": 5, key: value}
+        with pytest.raises(ControlError, match=key):
+            c.call("order", **fields)
+    assert c.call("status")["books"]["7"]["bid"] is None  # nothing booked
+    c.sock.sendall(b"[" * 100_000 + b"\n")  # nested past the parser's recursion limit
+    assert b'"ok": false' in c._file.readline()
+    assert c.call("status")["ports"] == daemon.kx.ports  # still serving
+    c.close()
+
+
+def test_a_closed_session_whose_peer_never_reads_is_let_go(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(kernel, "LINGER_NS", 0)
+    monkeypatch.setattr(kernel, "MAX_PENDING", 1 << 30)  # not dropped as a slow reader
+    ex = Exchange(SPECS, ACCOUNTS)
+    kx = KernelExchange(ex, Profile(), "127.0.0.1", feed_to=("127.0.0.1", 9), session_ports=(0, 0))
+    client = socket.socket()
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    client.connect(("127.0.0.1", kx.ports[0]))
+    until(lambda: bool(kx.conns), "the connection", kx.serve_once)
+    c = kx.conns[0]
+    c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    c.session.out += b"x" * (1 << 20)  # last bytes far past what the buffers hold, never read
+    c.session.close(kx.clock(), "test")
+    until(lambda: not kx.conns, "the connection to be let go", kx.serve_once)
+    client.close()
+    kx.close()
 
 
 def test_a_client_that_stops_reading_is_dropped(
@@ -331,3 +369,30 @@ def test_the_daemon_in_a_namespace_serves_a_client_across_a_veth(tmp_path: Path)
         sudo("ip", "link", "del", card_end, check=False)
     assert ns not in sudo("ip", "netns", "list").stdout
     assert sudo("ip", "link", "show", card_end, check=False).returncode != 0  # the pair is gone
+
+
+@pytest.mark.skipif(not NETNS, reason="needs SOUPBIN_NETNS=1 and sudo -n")
+def test_the_netns_script_leaves_nothing_half_set_up() -> None:
+    tag = f"{os.getpid() % 100000}"
+    ns, ex_end, card_end = f"exch-h{tag}", f"shx{tag}", f"shc{tag}"
+    script = str(ROOT / "scripts" / "exch_netns.sh")
+    sudo("ip", "link", "add", ex_end, "type", "veth", "peer", "name", card_end)
+    sleeper: subprocess.Popen[bytes] | None = None
+    try:
+        bad = sudo(script, "up", ex_end, "--ns", ns, "--group", "300.1.1.1", check=False)
+        assert bad.returncode != 0 and ns not in sudo("ip", "netns", "list").stdout
+        assert sudo("ip", "link", "show", card_end, check=False).returncode != 0  # pair gone too
+        sudo("ip", "link", "add", ex_end, "type", "veth", "peer", "name", card_end)
+        sudo(script, "up", ex_end, "--ns", ns, "--addr", "10.99.8.1/24")
+        sleeper = subprocess.Popen(["sudo", "-n", "ip", "netns", "exec", ns, "sleep", "30"])
+        until(lambda: bool(sudo("ip", "netns", "pids", ns).stdout.strip()), "the sleeper")
+        busy = sudo(script, "down", "--ns", ns, check=False)
+        assert busy.returncode != 0 and "stop what runs" in busy.stderr
+        assert ns in sudo("ip", "netns", "list").stdout
+    finally:
+        if sleeper is not None:
+            sudo("ip", "netns", "exec", ns, "pkill", "-x", "sleep", check=False)
+            sleeper.wait(TIMEOUT)
+        sudo(script, "down", "--ns", ns, check=False)
+        sudo("ip", "link", "del", card_end, check=False)
+    assert ns not in sudo("ip", "netns", "list").stdout

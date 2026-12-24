@@ -178,16 +178,20 @@ kernel's TCP/UDP stack, which is a more realistic counterparty than the lab's us
 - **Order sessions:** a TCP listener per partition on the profile's session ports. Each
   connection becomes an order session on its partition. A connection that ends or resets ends
   its session as a lost connection, which cancels its orders, as on the cable. A client that
-  stops reading is dropped once 4 MiB wait for it.
+  stops reading is dropped once 4 MiB wait for it, and a closed session's last bytes wait 5 s
+  for a reader.
 - **Feed:** a UDP socket sends each MoldUDP64 packet to the profile's multicast group, out of the
-  bound address, with TTL 1.
+  bound address, with TTL 1. A packet the kernel will not send, with the link down for example,
+  is counted and lost, and the receiver sees the gap in the sequence numbers.
 - **Players:** the standard bots (`bots.standard_bots`, the same as the console's lab), stepped
   on the wall clock.
 
 `control.ControlServer` serves control and telemetry as JSON lines on a Unix socket:
 - `status`: the exchange's checks, the sessions, each participant (our accounts with their
   resting orders), the bots, the book tops and the feed;
-- `bot`, `order`, `cancel` and `mid` drive the players;
+- `bot`, `order`, `cancel` and `mid` drive the players. Rates, quantities and prices are held
+  to the ranges the console takes, and checked before the engine books an order, so the feed
+  can always carry what is booked;
 - `stop` ends the daemon.
 
 A Unix socket crosses network namespaces, so a console outside the daemon's namespace reaches it.
@@ -203,8 +207,13 @@ else on the host (NetworkManager, Docker, Tailscale) touches the interface:
 - `rx-all` must be off. A kernel that took bad-FCS frames would execute an order the card
   poisoned. A veth or a TAP has no such feature, and takes no bad-FCS frames anyway.
 
-`scripts/exch_netns.sh down` deletes the namespace. That hands a physical interface back to the
-root namespace and deletes a veth pair. Then run the daemon inside the namespace:
+`up` refuses the interface that carries the default route, so a typo cannot cut off the host.
+If a step fails, `up` deletes the namespace again. `scripts/exch_netns.sh down` deletes the
+namespace, which hands a physical interface back to the root namespace and deletes a veth pair.
+It refuses while anything still runs in the namespace: a namespace with processes in it outlives
+its name and keeps the interface. Stop the daemon first.
+
+Run the daemon inside the namespace. It makes the control socket's directory if needed:
 
 ```
 sudo scripts/exch_netns.sh up ens16f0
@@ -213,11 +222,12 @@ sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve --control /ru
 
 `tools/mock_titan/test_kernel.py` tests the daemon on loopback without privileges:
 - sessions, trading and token checks over kernel TCP;
-- the feed in sequence;
-- lost connections and slow readers;
-- the control channel.
+- the feed in sequence, and the bots on the wall clock;
+- lost connections, slow readers, and closed sessions nobody reads;
+- the control channel, including the input it refuses.
 
 With `SOUPBIN_NETNS=1` it also checks the namespace through `sudo -n`. A veth pair has one end
 moved into a namespace by the script, the daemon serves in there, and a client in the root
 namespace logs in, trades, and receives the multicast feed. Then the namespace and the pair are
-gone. With `SOUPBIN_NETNS=1` set, a failed setup fails the test rather than skipping it.
+gone. It also checks that a failed `up` leaves no namespace, and that `down` refuses while a
+process runs inside. With `SOUPBIN_NETNS=1` set, a failed setup fails the test rather than skipping it.

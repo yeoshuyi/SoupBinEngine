@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import stat
 from collections import Counter
 from dataclasses import asdict
 from typing import Any
@@ -30,6 +31,10 @@ from tools.mock_titan.engine import DAY, Accepted, Event, Fill, Rejected
 from tools.mock_titan.kernel import KernelExchange
 
 MAX_LINE = 1 << 16
+RATE_HZ = (0.01, 1000.0)  # as the console takes them
+QUANTITY = (1, 1_000_000)
+PRICE = (1, 2**31 - 1)
+TIME_IN_FORCE = (0, 99_999)
 SEND_TIMEOUT = 1.0  # seconds a client gets to take an answer
 
 
@@ -64,7 +69,9 @@ class ControlServer:
         self.stopped = False
         self.tally = Tally(list(kx.exchange.accounts))
         kx.exchange.listeners.append(self.tally)
-        if os.path.exists(path):  # a stale socket from a daemon that died
+        if os.path.lexists(path):  # a stale socket from a daemon that died, and nothing else
+            if not stat.S_ISSOCK(os.lstat(path).st_mode):
+                raise ControlError(f"{path} exists and is not a socket")
             os.unlink(path)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old = os.umask(0o177)
@@ -106,14 +113,15 @@ class ControlServer:
             return
         buf = self.clients[client]
         buf += data
-        while b"\n" in buf:
-            line, _, rest = bytes(buf).partition(b"\n")
-            buf[:] = rest
+        start = 0
+        while (end := buf.find(b"\n", start)) != -1:
+            line, start = bytes(buf[start:end]), end + 1
             try:
                 client.sendall(json.dumps(self._answer(line)).encode() + b"\n")
             except OSError:
                 self._drop(client)
                 return
+        del buf[:start]
         if len(buf) > MAX_LINE:
             self._drop(client)
 
@@ -128,7 +136,7 @@ class ControlServer:
             if not isinstance(request, dict):
                 raise ControlError("a request is a JSON object")
             return {"ok": True, "result": self.handle(request)}
-        except (ControlError, ValueError, KeyError, TypeError) as e:
+        except (ControlError, ValueError, KeyError, TypeError, RecursionError) as e:
             return {"ok": False, "error": str(e) or type(e).__name__}
 
     def handle(self, r: dict[str, Any]) -> object:
@@ -144,16 +152,23 @@ class ControlServer:
                 bot.enabled = _bool(r, "enabled")
             if "rate_hz" in r:
                 rate = r["rate_hz"]
-                if not isinstance(rate, int | float) or isinstance(rate, bool) or rate <= 0:
-                    raise ControlError("rate_hz is a positive number")
+                low, high = RATE_HZ
+                if (
+                    not isinstance(rate, int | float)
+                    or isinstance(rate, bool)
+                    or not (low <= rate <= high)
+                ):  # a bot due every nanosecond would never let the loop return
+                    raise ControlError(f"rate_hz is a number from {low} to {high}")
                 bot.rate_hz = float(rate)
             return {"name": bot.name, "enabled": bot.enabled, "rate_hz": bot.rate_hz}
         if cmd == "order":
             book, side = _int(r, "order_book_id"), _str(r, "side")
             if book not in self.kx.exchange.engine.books or side not in ("B", "S"):
                 raise ControlError("no such book, or a side that is not B or S")
-            tif = _int(r, "time_in_force") if "time_in_force" in r else DAY
-            events = self.players.enter(now, book, side, _int(r, "quantity"), _int(r, "price"), tif)
+            # in range before the engine books it: the feed must be able to carry what it books
+            tif = _int(r, "time_in_force", *TIME_IN_FORCE) if "time_in_force" in r else DAY
+            qty, price = _int(r, "quantity", *QUANTITY), _int(r, "price", *PRICE)
+            events = self.players.enter(now, book, side, qty, price, tif)
             for e in events:
                 if isinstance(e, Rejected):
                     raise ControlError(f"rejected: {e.code.name}")
@@ -164,7 +179,7 @@ class ControlServer:
             self.players.cancel(now, _str(r, "token"))
             return {}
         if cmd == "mid":
-            self.players.set_mid(_int(r, "order_book_id"), _int(r, "price"))
+            self.players.set_mid(_int(r, "order_book_id"), _int(r, "price", *PRICE))
             return {}
         if cmd == "stop":
             self.stopped = True
@@ -180,6 +195,7 @@ class ControlServer:
             "feed": {
                 "to": list(self.kx.feed_to),
                 "packets": self.kx.feed_packets,
+                "errors": self.kx.feed_errors,
                 "next_sequence": ex.publisher.next_sequence,
             },
             "stats": asdict(ex.stats),
@@ -232,10 +248,10 @@ def _str(r: dict[str, Any], key: str) -> str:
     return v
 
 
-def _int(r: dict[str, Any], key: str) -> int:
+def _int(r: dict[str, Any], key: str, low: int = 0, high: int = 2**32 - 1) -> int:
     v = r[key]
-    if not isinstance(v, int) or isinstance(v, bool):
-        raise ControlError(f"{key} is an integer")
+    if not isinstance(v, int) or isinstance(v, bool) or not low <= v <= high:
+        raise ControlError(f"{key} is an integer from {low} to {high}")
     return v
 
 

@@ -18,7 +18,7 @@ from types import FrameType
 
 from sw.pktio.profile import Profile
 from tools.mock_titan.bots import Players, standard_bots
-from tools.mock_titan.control import ControlServer
+from tools.mock_titan.control import ControlError, ControlServer
 from tools.mock_titan.engine import InstrumentSpec
 from tools.mock_titan.exchange import Account, Exchange
 from tools.mock_titan.kernel import KernelExchange
@@ -44,6 +44,8 @@ def serve(args: argparse.Namespace) -> int:
         kx.players.set_mid(spec.order_book_id, MID)
     for name in args.bots_off:
         kx.players.bots[name].enabled = False
+    # the socket is 0600: its directory only needs to let its owner through
+    os.makedirs(os.path.dirname(os.path.abspath(args.control)), mode=0o755, exist_ok=True)
     control = ControlServer(kx, args.control, _owner())
     stopping = False
 
@@ -76,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return serve(args)
-    except OSError as e:
+    except (OSError, ControlError) as e:
         print(f"exchange: {e}", file=sys.stderr)
         return 1
 

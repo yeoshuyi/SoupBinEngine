@@ -23,6 +23,9 @@ MAX_FRAME = HEADER_BYTES + TEMPLATE_BYTES
 CREDIT_MAX = 255
 
 
+DONE_MAX = 0xFF  # outstanding_cmd.done is 8 bits
+
+
 class T2tError(RuntimeError):
     pass
 
@@ -302,8 +305,11 @@ class T2t:
 
     def report_done(self, flow: int, orders: int) -> None:
         """Orders of a flow the exchange has finished with, so they no longer count as
-        outstanding."""
-        self.regs.write("outstanding_cmd", word("outstanding_cmd", flow=flow, done=orders))
+        outstanding. More than the command's field holds goes in several writes."""
+        while orders > 0:
+            chunk = min(orders, DONE_MAX)
+            self.regs.write("outstanding_cmd", word("outstanding_cmd", flow=flow, done=chunk))
+            orders -= chunk
 
     def outstanding(self, flow: int) -> int:
         return self.regs.read("outstanding", index=flow)

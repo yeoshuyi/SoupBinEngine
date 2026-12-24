@@ -78,6 +78,21 @@ def test_the_outstanding_cap_and_the_host_reporting_done() -> None:
     assert card.t2t.outstanding(0) == 0
 
 
+def test_reporting_more_done_than_one_command_holds() -> None:
+    card = Card(credits=10)
+    done: list[int] = []
+    write = card.t2t.regs.write
+
+    def spy(name: str, value: int, **index: int) -> None:
+        if name == "outstanding_cmd":
+            done.append(value >> 8 & 0xFF)
+        write(name, value, **index)
+
+    card.t2t.regs.write = spy  # type: ignore[method-assign,assignment]
+    card.t2t.report_done(0, 600)
+    assert done == [255, 255, 90]
+
+
 def test_the_poison_limiter() -> None:
     card = Card(credits=10, rule=Rule(price_max=0))  # speculative: every order is poisoned
     card.t2t.regs.update("limits", poison_burst=2)

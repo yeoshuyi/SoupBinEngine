@@ -24,6 +24,7 @@ from collections import Counter, deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
+from itertools import islice
 
 from sw.apps.console.capture import Capture
 from sw.apps.console.rules import Change, diff, problem_dict
@@ -48,11 +49,7 @@ CARD_HZ = 161_130_000
 UDP_PAYLOAD_AT = 42
 TOKEN_RANGE = 10**12  # each partition's share of the day's tokens
 UNKILL_CONFIRM = "CLEAR KILL"  # typed to clear the kill switch
-ENDED = {
-    OrderStatus.DONE,
-    OrderStatus.REJECTED,
-    OrderStatus.UNSENT,
-}  # an order with nothing to come
+ENDED = {OrderStatus.DONE, OrderStatus.REJECTED}  # a trigger order with nothing to come
 SPECS = (InstrumentSpec(7, "SIMA", partition=0), InstrumentSpec(9, "SIMB", partition=1))
 ACCOUNTS = (Account("CARD01", "pw", 0), Account("CARD02", "pw", 1))
 
@@ -581,7 +578,7 @@ class Runtime:
         """The card counts each committed order of a flow until the host reports it done: tell
         it as each one the trigger sent ends, or a `max_outstanding` cap would hold for good."""
         if len(s.orders) > self._orders_seen[flow]:
-            new = list(s.orders.values())[self._orders_seen[flow] :]
+            new = islice(s.orders.values(), self._orders_seen[flow], None)
             self._open_fires[flow].update(o.token for o in new if o.by_trigger)
             self._orders_seen[flow] = len(s.orders)
         ended = {t for t in self._open_fires[flow] if s.orders[t].status in ENDED}

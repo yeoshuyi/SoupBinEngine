@@ -31,13 +31,13 @@ foreach m [list gt_sfp_pair $top] {
     lappend sources [file join $root rtl board $m.sv]
 }
 set infra {csr_axil cdc_hold_bus fifo_sync ram_dp ring_writer ring_reader ring_index_cdc \
-           ring_reset_bridge axil_ring_port ts_counter cdc_cmd}
+           ring_reset_bridge axil_ring_port ts_counter cdc_cmd cdc_snapshot}
 if {$host eq "pcie"} { lappend infra axi_to_axil axil_arbiter }
 foreach m $infra {
     lappend sources [file join $root rtl l3_infra $m.sv]
 }
 lappend sources [file join $root rtl csr nic_csr.sv]
-foreach m {bsp_sync_bit bsp_cdc_gray_count bsp_crc32_word bsp_axil_demux} {
+foreach m {bsp_sync_bit bsp_cdc_gray_count bsp_crc32_word bsp_axil_demux bsp_axil_drp} {
     lappend sources [file join $root bsp lib rtl $m.sv]
 }
 set gt_ip [file join $root ip [expr {$bypass ? "gt_sfp_byp.tcl" : "gt_sfp.tcl"}]]

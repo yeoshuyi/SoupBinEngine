@@ -17,8 +17,8 @@ from cocotb.task import bridge, resume
 from cocotb.triggers import ClockCycles
 
 from sw.hal.csr import BusError, CsrBlock, CsrBus
-from sw.hal.mock_nic import MockNic
-from sw.hal.nic import HEADER_BYTES, SLOTS, Nic, Ring, RxFrame, window
+from sw.hal.mock_nic import SYSMON_CODES, MockNic
+from sw.hal.nic import HEADER_BYTES, SLOTS, SYSMON_BASE, Nic, Ring, RxFrame, Sysmon, window
 from sw.hal.regmaps.nic import BLOCK
 from sw.hal.sim import SimBus
 from tb.lib.nic_bench import feed_and_mixed_frames, start_nic_core
@@ -41,6 +41,7 @@ def _answers(bus: CsrBus) -> list[int | str]:
         if r.name != "status"
         for i in range(r.count)
     ]
+    out += [bus.read32(SYSMON_BASE + 4 * n) for n in (0x00, 0x01, 0x02, 0x06, 0x40, 0x100)]
     for address in ERROR_ADDRESSES:
         try:
             bus.read32(address)
@@ -95,9 +96,16 @@ async def pcap_round_trip_on_both_cages(dut: Any) -> None:
                 got[p] += nic.receive(p)
             if all(len(got[1 - p]) == len(to_send[p]) for p in (0, 1)):
                 break
+        wait(100)  # the counters' snapshots cross
         for p in (0, 1):
             counters = nic.counters(p)
             assert counters.rx_drops == 0 and counters.tx_bad == 0
+            traffic, other = nic.traffic(p), nic.traffic(1 - p)
+            assert traffic is not None and other is not None
+            sent = to_send[p]
+            assert (traffic.tx_frames, traffic.tx_bytes) == (len(sent), sum(map(len, sent)))
+            assert (other.rx_frames, other.rx_bytes) == (len(sent), sum(map(len, sent)))
+            assert traffic.tx_fcs_errors == other.rx_fcs_errors == 0
         return got
 
     got = await host()
@@ -193,6 +201,25 @@ async def a_line_reset_mid_traffic_keeps_the_rings(dut: Any) -> None:
     assert tail == len(frames), "every queued frame went out once the line was back"
     assert _is_subsequence(good, frames) and len(set(good)) == len(good), "none sent twice"
     assert len(good) >= len(frames) - 3, "at most the frames on the wire at the reset are lost"
+
+
+@cocotb.test()
+async def sysmon_reads_through_the_drp_window(dut: Any) -> None:
+    bus = await _start(dut)
+
+    @bridge
+    def host() -> tuple[Sysmon | None, int, int]:
+        nic = Nic(bus)
+        bus.write32(SYSMON_BASE + 4 * 0x40, 0x12345)  # configuration register 0; 16 bits wide
+        return nic.sysmon(), bus.read32(SYSMON_BASE + 4 * 0x40), bus.read32(SYSMON_BASE + 0x400)
+
+    sysmon, config, repeat = await host()
+    assert sysmon is not None
+    assert round(sysmon.temperature_c, 1) == 45.0
+    assert (round(sysmon.vccint_v, 2), round(sysmon.vccaux_v, 2)) == (0.85, 1.80)
+    assert round(sysmon.vccbram_v, 2) == 0.85
+    assert config == 0x2345, "a DRP write lands, 16 bits of it"
+    assert repeat == SYSMON_CODES[0x00], "the DRP repeats every 1 KB"
 
 
 def test_nic_core() -> None:

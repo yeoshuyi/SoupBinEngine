@@ -5,7 +5,9 @@ description: >
   and these registers hold the ring indices (frames, wrapping at twice the slot count). The match
   table routes received frames: entry e (port e / 4, entry e % 4 of that port, lowest first) sends a
   matching frame to its sinks (bit 0 the host ring, bit 1 the hot path), plus the host ring if
-  mirror is set; a frame no entry matches goes to the host ring. Counters run freely from reset.
+  mirror is set; a frame no entry matches goes to the host ring. Counters run freely from reset
+  and wrap; the port counters (0x380 + 0x20 p) and preemptions are snapshots a few cycles behind
+  the line.
 address_bits: 10
 registers:
   - name: id
@@ -17,7 +19,7 @@ registers:
     offset: 0x004
     description: Register map version, 0xMMMMmmmm.
     fields:
-      - {name: value, bits: [31, 0], access: const, reset: 0x00010000}
+      - {name: value, bits: [31, 0], access: const, reset: 0x00010001}
   - name: design
     offset: 0x008
     description: Design, "NIC1".
@@ -246,5 +248,61 @@ registers:
   - name: flow_lost
     offset: 0x31C
     description: Commands sent while busy, and so ignored.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: rx_frames
+    offset: 0x380
+    count: 2
+    stride: 0x20
+    description: Frames received, the bad ones included.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: rx_bytes_lo
+    offset: 0x384
+    count: 2
+    stride: 0x20
+    description: "Bytes received, without the FCS, bits 31..0. Read rx_bytes_hi, this, then rx_bytes_hi again; if it changed, read again."
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: rx_bytes_hi
+    offset: 0x388
+    count: 2
+    stride: 0x20
+    description: Bytes received, bits 63..32.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: rx_fcs_errors
+    offset: 0x38C
+    count: 2
+    stride: 0x20
+    description: Frames received with a bad FCS, or cut short.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: tx_frames
+    offset: 0x390
+    count: 2
+    stride: 0x20
+    description: Frames sent, the bad ones included.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: tx_bytes_lo
+    offset: 0x394
+    count: 2
+    stride: 0x20
+    description: Bytes sent, without the FCS, bits 31..0 (read as rx_bytes_lo).
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: tx_bytes_hi
+    offset: 0x398
+    count: 2
+    stride: 0x20
+    description: Bytes sent, bits 63..32.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: tx_fcs_errors
+    offset: 0x39C
+    count: 2
+    stride: 0x20
+    description: "Frames sent with a bad FCS on purpose: poisoned or cut."
     fields:
       - {name: value, bits: [31, 0], access: ro}

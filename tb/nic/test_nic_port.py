@@ -51,7 +51,7 @@ async def _start(dut: Any, preempt: bool) -> None:
     dut.rst.value = dut.ring_rst.value = dut.rx_rst.value = dut.host_rst.value = 1
     cocotb.start_soon(serial_loopback(dut.clk, dut.serdes_tx_data, dut.serdes_rx_data, 29))
     cocotb.start_soon(_time(dut))
-    await ClockCycles(dut.host_clk, 3)
+    await ClockCycles(dut.host_clk, 20)  # long enough for the index crossings to settle
     dut.rst.value = dut.ring_rst.value = dut.rx_rst.value = dut.host_rst.value = 0
     for _ in range(3000):
         await RisingEdge(dut.clk)
@@ -116,6 +116,15 @@ async def _host_receive(dut: Any, count: int, got: list[tuple[bytes, int, int, i
         got.append((data[:length], h >> 16 & 1, h >> 18 & 3, h >> 64))
         tail = (tail + 1) % (2 * SLOTS)
         dut.rx_tail.value = tail
+
+
+COUNTERS = ("rx_frames", "rx_bytes", "rx_fcs_errors", "tx_frames", "tx_bytes", "tx_fcs_errors")
+
+
+async def _counted(dut: Any) -> dict[str, int]:
+    """The counters once the line is quiet and the snapshot has crossed."""
+    await Timer(1, unit="us")
+    return {name: int(getattr(dut, name).value) for name in COUNTERS}
 
 
 async def _hot_watch(dut: Any, got: list[bytes]) -> None:
@@ -189,6 +198,15 @@ async def host_frames_loop_back_through_the_rings(dut: Any) -> None:
     feed = [f for f in host_order if route(TABLE, f, 0)[0] & 0b10]
     assert hot_seen == feed, "market data also reaches the hot output, in order"
     assert not int(dut.demux_overflow.value) and not int(dut.cdc_overflow.value)
+    sent = frames + hot_frames
+    assert await _counted(dut) == {
+        "rx_frames": len(sent),
+        "rx_bytes": sum(map(len, sent)),
+        "rx_fcs_errors": 0,
+        "tx_frames": len(sent),
+        "tx_bytes": sum(map(len, sent)),
+        "tx_fcs_errors": 0,
+    }, "the counters see every frame each way, without the FCS"
 
 
 @cocotb.test()
@@ -203,6 +221,12 @@ async def hot_frames_cut_host_frames_on_the_wire(dut: Any) -> None:
         assert any(f.startswith(g) for f in frames), "a cut frame is a prefix of a host frame"
     whole = [g for g, bad, _, _ in got if not bad]
     assert all(h in whole for h in hot_frames), "hot frames are never cut"
+    counts = await _counted(dut)
+    assert counts["tx_fcs_errors"] == counts["rx_fcs_errors"] == len(cut), "cut frames are bad"
+    assert counts["tx_frames"] == counts["rx_frames"] == len(got)
+    assert counts["rx_bytes"] == sum(len(g) for g, *_ in got)
+    # the receive side strips a cut frame's last 4 bytes as its FCS
+    assert counts["tx_bytes"] - counts["rx_bytes"] == 4 * len(cut)
 
 
 def test_nic_port() -> None:

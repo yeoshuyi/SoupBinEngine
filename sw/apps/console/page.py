@@ -290,9 +290,13 @@ function drawTelemetry(t) {
   const c = t.card;
   kv("t_card", [["NIC registers", c.nic.version], ["trigger", `${c.trigger.version}, ${c.trigger.cam_entries} rules, ${c.trigger.flows} flows`],
     ["QPLL0 lock", yes(c.pll.qpll0_lock)], ["transceivers", yes(c.pll.tx_done && c.pll.rx_done)],
-    ["SYSMON", c.sysmon ? JSON.stringify(c.sysmon) : "not on this build yet"],
+    ["FPGA", c.sysmon ? `${c.sysmon.temperature_c.toFixed(1)} °C` : "no SYSMON on this bitstream"],
+    ["supplies", c.sysmon ? `VCCINT ${c.sysmon.vccint_v.toFixed(3)} V, VCCAUX ${c.sysmon.vccaux_v.toFixed(3)} V, VCCBRAM ${c.sysmon.vccbram_v.toFixed(3)} V` : "-"],
     ["PCIe", c.pcie ? `${c.pcie.address} ${c.pcie.current_link_speed} x${c.pcie.current_link_width} (${c.pcie.driver || "no driver"})` : "-"]]);
   rows("t_ports", [["port", p => p.port], ["up", p => yes(p.up)], ["LOS", p => yes(p.los)], ["module", p => p.mod_abs ? "absent" : "in"],
+    ["rx frames", p => p.traffic && p.traffic.rx_frames], ["rx bytes", p => p.traffic && p.traffic.rx_bytes],
+    ["rx FCS errors", p => p.traffic && p.traffic.rx_fcs_errors], ["tx frames", p => p.traffic && p.traffic.tx_frames],
+    ["tx bytes", p => p.traffic && p.traffic.tx_bytes], ["tx bad FCS", p => p.traffic && p.traffic.tx_fcs_errors],
     ["rx drops", p => p.rx_drops], ["oversize", p => p.rx_oversize], ["tx bad", p => p.tx_bad], ["tx free", p => p.tx_free], ["rx waiting", p => p.rx_waiting]],
     c.ports, p => p.up ? "" : "bad");
   rows("t_flows", [["flow", f => f.flow], ["session", f => f.session], ["on", f => yes(f.enable)], ["card owns", f => yes(f.fpga)], ["pending", f => yes(f.pending)]], t.flows);

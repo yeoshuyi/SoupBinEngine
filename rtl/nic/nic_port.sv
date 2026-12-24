@@ -18,12 +18,14 @@
 // Resets: rst resets the line side (the MAC and the frame state); the host rings' indices reset
 // only with ring_rst and host_rst, which come together from ring_reset_bridge, so a reset of the
 // line side alone keeps the rings.
+// The traffic counters (port_stats: frames, bytes and bad frames each way, on the stripped receive
+// stream and the MAC's transmit input) and preemptions reach the host as snapshots (cdc_snapshot).
 // Parameters : PORT (port number in the ring headers), ENTRIES (match table), SLOTS and SLOT_WORDS
 //              (each host ring), SYNC_STAGES (receive clock crossing), FLOWS (0, or 1..16)
 // Latency    : not on the hot path except hot_tx (one register stage, see line_mux)
 // Back-press.: hot_tx_tready; none on receive
-// Resources  : the MAC/PCS, line_demux, line_mux, two host rings; with FLOWS, flow_table,
-//              flow_host and flow_stamper
+// Resources  : the MAC/PCS, line_demux, line_mux, two host rings, port_stats and its crossing;
+//              with FLOWS, flow_table, flow_host and flow_stamper
 
 `default_nettype none
 
@@ -74,11 +76,17 @@ module nic_port
     output logic                       block_lock,
     output logic                       cdc_overflow,
     output logic                       demux_overflow,
-    output logic [31:0]                preemptions,
 
     // ------------------------------------------------------------------ host side (host_clk)
     input  wire                        host_clk,
     input  wire                        host_rst,
+    output logic [31:0]                preemptions,
+    output logic [31:0]                rx_frames,
+    output logic [63:0]                rx_bytes,
+    output logic [31:0]                rx_fcs_errors,
+    output logic [31:0]                tx_frames,
+    output logic [63:0]                tx_bytes,
+    output logic [31:0]                tx_fcs_errors,
     input  wire                        rx_rd_en,
     input  wire  [AW-1:0]              rx_rd_addr,
     output logic [63:0]                rx_rd_data,
@@ -238,6 +246,7 @@ module nic_port
     logic [7:0]  mux_tkeep;
     logic        mux_tvalid, mux_tready_out, mux_tlast, mux_tuser, mux_tstart;
     logic [6:0]  mux_tag;
+    logic [31:0] line_preemptions;
 
     line_mux #(.N(2), .TAG_W(7)) mux_i (
         .clk(clk), .rst(rst), .preempt_en(preempt_en),
@@ -251,7 +260,7 @@ module nic_port
         .m_axis_tready(mux_tready_out), .m_axis_tlast(mux_tlast), .m_axis_tuser(mux_tuser),
         .m_axis_ttag(mux_tag), .m_axis_tstart(mux_tstart), .m_started(tx_started),
         .m_aborted(tx_aborted),
-        .stall_cycles(), .preemptions(preemptions)
+        .stall_cycles(), .preemptions(line_preemptions)
     );
 
     assign hot_tx_tready  = mux_tready[0];
@@ -326,6 +335,30 @@ module nic_port
         wire unused_flows = &{1'b0, mux_tag, flow_go, flow_op, flow_flow, flow_field, flow_value,
                               host_tx_stamp, 1'b0};
     end
+
+    // ------------------------------------------------------------------ counters
+    // Counted in clk, and carried to the host as whole snapshots (the byte counts step by up to 8
+    // a cycle, too fast for a Gray crossing). They keep counting through a line reset, like the
+    // rings' indices.
+    logic [31:0] l_rx_frames, l_rx_fcs_errors, l_tx_frames, l_tx_fcs_errors;
+    logic [63:0] l_rx_bytes, l_tx_bytes;
+
+    port_stats stats_i (
+        .clk(clk), .rst(ring_rst), .frame_rst(rst),
+        .rx_tkeep(rx_tkeep), .rx_tvalid(rx_tvalid), .rx_tlast(rx_tlast), .rx_tuser(rx_tuser),
+        .tx_tkeep(tx_tkeep), .tx_tvalid(tx_tvalid), .tx_tready(tx_tready), .tx_tlast(tx_tlast),
+        .tx_tuser(tx_tuser), .tx_aborted(tx_aborted),
+        .rx_frames(l_rx_frames), .rx_bytes(l_rx_bytes), .rx_fcs_errors(l_rx_fcs_errors),
+        .tx_frames(l_tx_frames), .tx_bytes(l_tx_bytes), .tx_fcs_errors(l_tx_fcs_errors)
+    );
+
+    cdc_snapshot #(.W(5 * 32 + 2 * 64)) stats_cdc_i (
+        .src_clk(clk),
+        .d({line_preemptions, l_rx_frames, l_rx_bytes, l_rx_fcs_errors, l_tx_frames, l_tx_bytes,
+            l_tx_fcs_errors}),
+        .dst_clk(host_clk),
+        .q({preemptions, rx_frames, rx_bytes, rx_fcs_errors, tx_frames, tx_bytes, tx_fcs_errors})
+    );
 
     wire unused_ok = &{1'b0, ts_full, ts_empty, 1'b0};
 

@@ -57,9 +57,11 @@ shows:
 `GET /api/telemetry` gathers one view in the runtime's thread, and the page polls it once a
 second while it is shown:
 - **Card:** the NIC's and the trigger's register map versions and geometry, the transceivers'
-  PLL, and each port's link (block lock, LOS, module, TX fault) and counters (receive drops,
-  oversize frames, bad transmits, preemptions), with the free and waiting ring slots. SYSMON
-  comes with the telemetry RTL (#117); in hw mode PCIe identity and link come from sysfs.
+  PLL, the FPGA's temperature and supplies (SYSMON), and each port's link (block lock, LOS,
+  module, TX fault), traffic (frames, bytes and FCS errors each way) and counters (receive drops,
+  oversize frames, bad transmits, preemptions), with the free and waiting ring slots. A bitstream
+  without the traffic counters and SYSMON shows them as absent. In hw mode PCIe identity and link
+  come from sysfs.
 - **Flows:** each order session's flow, and whether the card owns it.
 - **Our orders:** each session's latest orders, their status and whether the trigger sent them.
 - **Risk:** KILL, arm-all, the watchdog and the time since its last kick, the poison limiter,

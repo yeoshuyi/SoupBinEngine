@@ -35,7 +35,12 @@ def test_the_view_after_a_run_with_the_bots_and_rules() -> None:
     t = telemetry(rt)
     assert t["mode"] == "mock" and t["modelled"]
     assert t["card"]["ports"][0]["up"] and t["card"]["pll"]["qpll0_lock"]
-    assert t["card"]["sysmon"] is None and t["card"]["pcie"] is None
+    assert t["card"]["pcie"] is None
+    sysmon = {"temperature_c": 44.999, "vccint_v": 0.85, "vccaux_v": 1.8, "vccbram_v": 0.85}
+    assert t["card"]["sysmon"] == sysmon, "the mock card's readings"
+    traffic = t["card"]["ports"][0]["traffic"]
+    assert traffic["tx_frames"] > 0 and traffic["rx_frames"] > 0, "orders out, feed and replies in"
+    assert traffic["rx_bytes"] > 60 * traffic["rx_frames"] - 1 and traffic["tx_fcs_errors"] == 0
     assert [f["session"] for f in t["flows"]] == ["CARD01", "CARD02"]
     assert all(f["fpga"] for f in t["flows"])  # the card model owns both
     committed = t["triggers"]["COMMITTED"]

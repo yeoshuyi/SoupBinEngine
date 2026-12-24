@@ -12,7 +12,7 @@
 //              TCP flows, 0 for none; see nic_core)
 // Latency    : n/a (board top)
 // Back-press.: n/a (board top)
-// Resources  : nic_core, the transceivers, JTAG-to-AXI
+// Resources  : nic_core, the transceivers, SYSMONE4, JTAG-to-AXI
 
 `default_nettype none
 
@@ -114,6 +114,9 @@ module top_nic #(
     end
 
     logic       qpll0_lock_s, tx_done_s;
+    logic        drp_en, drp_we, drp_rdy;
+    logic [7:0]  drp_addr;
+    logic [15:0] drp_di, drp_do;
     logic [1:0] rx_done_s, power_good_s, mod_abs_s, los_s, tx_fault_s;
 
     nic_core #(.SYNC_STAGES(SYNC_STAGES), .FLOWS(FLOWS)) nic_i (
@@ -133,7 +136,33 @@ module top_nic #(
         .gt_reset(gt_reset), .sfp0_loopback(sfp0_loopback), .sfp1_loopback(sfp1_loopback),
         .tx_polarity(tx_polarity), .rx_polarity(rx_polarity),
         .qpll0_lock(qpll0_lock_s), .tx_done(tx_done_s), .rx_done(&rx_done_s),
-        .power_good(power_good_s), .mod_abs(mod_abs_s), .los(los_s), .tx_fault(tx_fault_s)
+        .power_good(power_good_s), .mod_abs(mod_abs_s), .los(los_s), .tx_fault(tx_fault_s),
+        .drp_en(drp_en), .drp_we(drp_we), .drp_addr(drp_addr), .drp_di(drp_di), .drp_do(drp_do),
+        .drp_rdy(drp_rdy)
+    );
+
+    // ------------------------------------------------------------------ SYSMON
+    // Continuous sequence of calibration, temperature, VCCINT, VCCAUX and VCCBRAM (UG580), read
+    // through nic_core's DRP window. INIT_42 divides DCLK (100 MHz) by 32: the ADC clock must stay
+    // at or below 5.2 MHz.
+    SYSMONE4 #(
+        .INIT_41(16'h2000),
+        .INIT_42(16'h2000),
+        .INIT_46(16'h0000),
+        .INIT_48(16'h4701),
+        .SYSMON_VUSER0_BANK(0), .SYSMON_VUSER0_MONITOR("NONE"),
+        .SYSMON_VUSER1_BANK(0), .SYSMON_VUSER1_MONITOR("NONE"),
+        .SYSMON_VUSER2_BANK(0), .SYSMON_VUSER2_MONITOR("NONE"),
+        .SYSMON_VUSER3_BANK(0), .SYSMON_VUSER3_MONITOR("NONE")
+    ) sysmon_i (
+        .DCLK(clk), .DEN(drp_en), .DWE(drp_we), .DADDR(drp_addr), .DI(drp_di), .DO(drp_do),
+        .DRDY(drp_rdy), .RESET(rst), .CONVST(1'b0), .CONVSTCLK(1'b0),
+        .VP(1'b0), .VN(1'b0), .VAUXP(16'h0000), .VAUXN(16'h0000),
+        .I2C_SCLK(1'b0), .I2C_SDA(1'b0), .I2C_SCLK_TS(), .I2C_SDA_TS(),
+        .SMBALERT_TS(), .ALM(), .OT(),
+        .ADC_DATA(), .CHANNEL(), .MUXADDR(),
+        .EOC(), .EOS(), .BUSY(),
+        .JTAGBUSY(), .JTAGLOCKED(), .JTAGMODIFIED()
     );
 
     // ------------------------------------------------------------------ status and LEDs

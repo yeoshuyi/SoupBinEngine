@@ -47,7 +47,8 @@ The host bus is 32-bit AXI-Lite, in 128 KB windows:
 
 | Address | Contents |
 |---|---|
-| `0x00000` | Registers (`sw/hal/regmaps/nic.py`; the 1 KB block repeats through its window) |
+| `0x00000` | Registers (`sw/hal/regmaps/nic.py`; the 1 KB block repeats up to `0x10000`) |
+| `0x10000` | The SYSMONE4's DRP: DRP register `n` at `0x10000 + 4 n`, low 16 bits (repeats every 1 KB) |
 | `0x20000 + p × 0x80000` | Port `p` receive ring data: slot `s`, word `k` at `8 × (256 s + k)` (read) |
 | `0x40000 + p × 0x80000` | Port `p` receive ring headers: slot `s` at `16 s` (read) |
 | `0x60000 + p × 0x80000` | Port `p` transmit ring data (write) |
@@ -90,6 +91,25 @@ longer than 2 KB is dropped and counted in `rx_oversize[p]`.
 
 The frame goes out with no gap inside it. `tx_tail[p]` shows when its slot is free again. A slot
 with a length of 0, or more than 2 KB, is skipped and counted in `tx_bad[p]`.
+
+## Traffic counters and SYSMON
+
+From register map version `0x00010001`, each port counts frames, bytes and bad frames each way
+(`rx_frames`, `rx_bytes`, `rx_fcs_errors`, `tx_frames`, `tx_bytes`, `tx_fcs_errors`, at
+`0x380 + 0x20 p`). The receive side counts every frame past the MAC, before the match table, so a
+frame the ring drops still counts; bytes leave out the FCS. `rx_fcs_errors` counts frames with a bad
+FCS or cut short. The transmit side counts what enters the MAC: `tx_fcs_errors` counts poisoned
+frames and frames cut for the hot path, and a cut frame's bytes stop at the cut. The 32-bit
+counters wrap; the byte counters are 64 bits in two halves, read high, low, then high again until
+the high half holds still (`Nic.traffic`).
+
+The counters live in the line clock and reach the host as whole snapshots (`cdc_snapshot`, a
+toggle handshake), a few cycles behind. A Gray-coded crossing cannot carry a byte counter, which
+steps by up to 8 a cycle. `preemptions` crosses the same way.
+
+The board tops tie a SYSMONE4 to the DRP window, in its default continuous sequence. Registers
+`0x00`, `0x01`, `0x02` and `0x06` hold the temperature, VCCINT, VCCAUX and VCCBRAM (UG580);
+`Nic.sysmon` converts them. On an older bitstream both return `None`.
 
 `sw/hal/nic.py` does exactly this over any bus ([host.md](host.md)). `tb/nic/test_nic_core.py` runs it
 against the RTL for a pcap round trip between the two cages.

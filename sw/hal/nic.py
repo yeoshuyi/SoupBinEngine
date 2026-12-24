@@ -28,6 +28,12 @@ ENTRIES_PER_PORT = 4
 HOST_SINK, HOT_SINK = 0, 1  # match table sink bits
 NEAR_END_PMA = 2  # ctrl.sfpN_loopback value
 RING_RESET_POLLS = 1000
+TELEMETRY_MINOR = 1  # register map minor version that adds the traffic counters and SYSMON
+# The register window's upper half is the top's SYSMONE4 DRP: DRP register n at SYSMON_BASE + 4 n.
+SYSMON_BASE = 0x10000
+# DRP addresses of the current readings (UG580): temperature, VCCINT, VCCAUX, VCCBRAM.
+SYSMON_REGS = {"temperature_c": 0x00, "vccint_v": 0x01, "vccaux_v": 0x02, "vccbram_v": 0x06}
+WIDE_READS = 3
 
 
 class NicError(RuntimeError):
@@ -161,6 +167,33 @@ class PortCounters:
     preemptions: int
 
 
+@dataclass(frozen=True)
+class Traffic:
+    """A port's traffic counters, from reset; bytes without the FCS. The 32-bit ones wrap."""
+
+    rx_frames: int
+    rx_bytes: int
+    rx_fcs_errors: int
+    tx_frames: int
+    tx_bytes: int
+    tx_fcs_errors: int
+
+
+@dataclass(frozen=True)
+class Sysmon:
+    temperature_c: float
+    vccint_v: float
+    vccaux_v: float
+    vccbram_v: float
+
+
+def sysmon_value(key: str, code: int) -> float:
+    """A SYSMONE4 register code as degrees or volts (UG580 transfer functions)."""
+    if key == "temperature_c":
+        return code * 509.3140064 / 65536 - 280.23087870
+    return code * 3.0 / 65536
+
+
 def _pair(word: int, lsb: int) -> tuple[bool, bool]:
     return bool(word >> lsb & 1), bool(word >> (lsb + 1) & 1)
 
@@ -249,6 +282,40 @@ class Nic:
             tx_bad=self.regs.read("tx_bad", port),
             preemptions=self.regs.read("preemptions", port),
         )
+
+    @property
+    def has_telemetry(self) -> bool:
+        """The card has the traffic counters and SYSMON (older bitstreams do not)."""
+        return self.version & 0xFFFF >= TELEMETRY_MINOR
+
+    def _wide(self, name: str, port: int) -> int:
+        """A 64-bit counter from its two halves: hi, lo, then hi again until it holds still."""
+        for _ in range(WIDE_READS):
+            hi = self.regs.read(f"{name}_hi", port)
+            lo = self.regs.read(f"{name}_lo", port)
+            if self.regs.read(f"{name}_hi", port) == hi:
+                return hi << 32 | lo
+        raise NicError(f"{name} of port {port} kept carrying into its high half")
+
+    def traffic(self, port: int) -> Traffic | None:
+        """The port's traffic counters, or None on a card without them."""
+        if not self.has_telemetry:
+            return None
+        return Traffic(
+            rx_frames=self.regs.read("rx_frames", port),
+            rx_bytes=self._wide("rx_bytes", port),
+            rx_fcs_errors=self.regs.read("rx_fcs_errors", port),
+            tx_frames=self.regs.read("tx_frames", port),
+            tx_bytes=self._wide("tx_bytes", port),
+            tx_fcs_errors=self.regs.read("tx_fcs_errors", port),
+        )
+
+    def sysmon(self) -> Sysmon | None:
+        """The FPGA's temperature and supplies, or None on a card without SYSMON."""
+        if not self.has_telemetry:
+            return None
+        codes = {k: self.bus.read32(SYSMON_BASE + 4 * r) & 0xFFFF for k, r in SYSMON_REGS.items()}
+        return Sysmon(**{k: sysmon_value(k, c) for k, c in codes.items()})
 
     # Match table
 

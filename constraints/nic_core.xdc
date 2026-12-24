@@ -52,6 +52,14 @@ set_bus_skew -from [get_cells {nic_i/g_port[1].port_i/host_tx_i/tail_cdc_i/src_g
 set_bus_skew -from [get_cells {nic_i/g_port[1].port_i/host_tx_i/bad_cdc_i/src_gray_reg[*]}] \
     -to [get_cells {nic_i/g_port[1].port_i/host_tx_i/bad_cdc_i/dst_gray_meta_reg[*]}] 4.0
 
+# The traffic counters' snapshots (cdc_snapshot): hold is still from the request until the
+# destination has taken it, at least two synchroniser cycles later, so every bit within one period
+# of the faster host clock is safe. The request and acknowledgement cross through ASYNC_REG pairs.
+set_bus_skew -from [get_cells {nic_i/g_port[0].port_i/stats_cdc_i/hold_reg[*]}] \
+    -to [get_cells {nic_i/g_port[0].port_i/stats_cdc_i/snap_reg[*]}] 4.0
+set_bus_skew -from [get_cells {nic_i/g_port[1].port_i/stats_cdc_i/hold_reg[*]}] \
+    -to [get_cells {nic_i/g_port[1].port_i/stats_cdc_i/snap_reg[*]}] 4.0
+
 # The receive clock crossing's pointers; their sources come from the synchroniser's fan-in, because
 # synthesis may merge a pointer's Gray MSB with its binary MSB.
 set_bus_skew -from [all_fanin -startpoints_only -only_cells -flat [get_pins {nic_i/g_port[0].port_i/mac_i/rx_i/cdc_i/wr_sync_reg[0][*]/D}]] \

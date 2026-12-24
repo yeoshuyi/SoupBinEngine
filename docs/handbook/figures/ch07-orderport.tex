@@ -1,0 +1,19 @@
+\begin{tikzpicture}[x=1cm,y=1cm,>={Stealth[length=2mm]},
+  b/.style={draw,rounded corners,minimum height=0.9cm,align=center,font=\scriptsize,fill=blue!5}]
+\node[b,minimum width=2.4cm] (hot) at (0,1.2) {hot input\\ (tag: hot, flow, ctr)};
+\node[b,minimum width=2.4cm] (ring) at (0,-0.4) {host transmit ring\\ (tag from header)};
+\node[b,minimum width=2.0cm] (mux) at (4,0.4) {transmit\\ mux};
+\node[b,minimum width=2.4cm,fill=yellow!20] (st) at (7.4,0.4) {\module{flow\_stamper}};
+\node[b,minimum width=1.6cm] (mac) at (10.4,0.4) {MAC};
+\node[b,minimum width=2.4cm,fill=orange!15] (tbl) at (7.4,-2.0) {\module{flow\_table}};
+\node[b,minimum width=2.4cm,fill=gray!15] (fh) at (3.2,-2.0) {\module{flow\_host}};
+\node[b,minimum width=2.4cm,fill=gray!15] (regs) at (0,-2.0) {\sig{flow\_*}\\ registers};
+\draw[->] (hot) -- (mux);
+\draw[->] (ring) -- (mux);
+\draw[->] (mux) -- (st);
+\draw[->] (st) -- (mac);
+\draw[<-] ([xshift=-0.6cm]tbl.north) -- node[left,font=\scriptsize]{state} ([xshift=-0.6cm]st.south);
+\draw[->] ([xshift=0.6cm]st.south) -- node[right,font=\scriptsize]{\sig{frm\_begin}, \sig{frm\_end}} ([xshift=0.6cm]tbl.north);
+\draw[->] (regs) -- (fh);
+\draw[->] (fh) -- node[above,font=\scriptsize]{\module{cdc\_cmd}} (tbl);
+\end{tikzpicture}

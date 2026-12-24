@@ -1,0 +1,36 @@
+\begin{tikzpicture}[
+    blk/.style={draw, rounded corners=1pt, minimum height=0.75cm, align=center, font=\footnotesize, fill=white},
+    arr/.style={-{Latex[length=2mm]}, thick},
+    darr/.style={{Latex[length=2mm]}-{Latex[length=2mm]}, thick},
+    lbl/.style={font=\scriptsize\itshape, text=black!70}]
+  \draw[dashed, rounded corners=3pt] (-6.4,-0.2) rectangle (6.4,7.2);
+  \node[lbl, anchor=south east] at (6.4,7.2) {\module{nic\_\allowbreak{}core}};
+  \node[blk, minimum width=12.8cm] (host) at (0,8.4) {Host: AXI4-Lite master (JTAG-to-AXI at 100\,MHz, or XDMA at 250\,MHz)};
+  \node[blk, minimum width=11.6cm, fill=blue!6] (dmx) at (0,6.5) {\module{bsp\_\allowbreak{}axil\_\allowbreak{}demux}: nine 128\,KB windows};
+  \draw[darr] (host) -- (dmx);
+  \node[blk, minimum width=2.7cm] (csr) at (-4.5,4.6) {\module{nic\_\allowbreak{}csr}\\ registers, 64\,KB};
+  \node[blk, minimum width=2.7cm] (drp) at (-1.5,4.6) {\module{bsp\_\allowbreak{}axil\_\allowbreak{}drp}\\ $\rightarrow$ SYSMONE4};
+  \node[blk, minimum width=2.7cm] (rrb) at (1.5,4.6) {\module{ring\_\allowbreak{}reset\_\allowbreak{}bridge}};
+  \node[blk, minimum width=2.7cm] (tsc) at (4.5,4.6) {\module{ts\_\allowbreak{}counter}\\ \sig{now}, 64 bit};
+  \foreach \n in {csr,drp} { \draw[darr] (\n.north |- dmx.south) -- (\n.north); }
+  \draw[arr] (rrb.north |- dmx.south) -- (rrb.north) node[midway, right, lbl] {\sig{host\_\allowbreak{}rst}};
+  \draw[thick] (-4.5,3.5) -- (4.5,3.5);
+  \draw (csr.south) -- (-4.5,3.5) node[pos=0.5, right, lbl] {match table, \sig{preempt\_\allowbreak{}en}};
+  \draw (rrb.south) -- (1.5,3.5) node[pos=0.5, right, lbl] {\sig{ring\_\allowbreak{}rst}};
+  \draw (tsc.south) -- (4.5,3.5) node[pos=0.5, right, lbl] {\sig{now}};
+  \node[blk, minimum width=5.4cm, minimum height=1.9cm, fill=green!7] (p0) at (-3.2,1.0)
+    {\module{nic\_\allowbreak{}port} 0 (SFP0)\\[2pt] \scriptsize MAC/PCS, \module{line\_\allowbreak{}ts}, \module{line\_\allowbreak{}demux}\\[-1pt]
+     \scriptsize \module{host\_\allowbreak{}pkt\_\allowbreak{}rx}, \module{host\_\allowbreak{}pkt\_\allowbreak{}tx}\\[-1pt] \scriptsize \module{line\_\allowbreak{}mux}, \module{port\_\allowbreak{}stats}};
+  \node[blk, minimum width=5.4cm, minimum height=1.9cm, fill=green!7] (p1) at (3.2,1.0)
+    {\module{nic\_\allowbreak{}port} 1 (SFP1)\\[2pt] \scriptsize MAC/PCS, \module{line\_\allowbreak{}ts}, \module{line\_\allowbreak{}demux}\\[-1pt]
+     \scriptsize \module{host\_\allowbreak{}pkt\_\allowbreak{}rx}, \module{host\_\allowbreak{}pkt\_\allowbreak{}tx}\\[-1pt] \scriptsize \module{line\_\allowbreak{}mux}, \module{port\_\allowbreak{}stats}};
+  \draw[arr] (-3.2,3.5) -- (p0.north);
+  \draw[arr] (3.2,3.5) -- (p1.north);
+  \node[blk, minimum width=2.5cm] (sfp0) at (-3.2,-1.5) {SFP0 (GTY)};
+  \node[blk, minimum width=2.5cm] (sfp1) at (3.2,-1.5) {SFP1 (GTY)};
+  \draw[darr] (p0) -- (sfp0);
+  \draw[darr] (p1) -- (sfp1);
+  \draw[darr] (-5.9,6.2) -- (-5.9,2.0);
+  \node[lbl, rotate=90] at (-6.15,4.1) {ring windows (data, headers)};
+  \node[lbl] at (0,-2.6) {\sig{clk} 161.13\,MHz in the ports; \sig{host\_\allowbreak{}clk} 100 or 250\,MHz in the bus, the registers and the host side of the rings};
+\end{tikzpicture}

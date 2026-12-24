@@ -1,0 +1,972 @@
+\chapter{Verification, build and timing closure}\label{ch:verif}
+
+A design that is meant to run at line rate with a cycle-exact latency budget needs checks at every level.
+This chapter describes them from the bottom up.
+It starts with the simulation setup and the rules that keep every module tested.
+It then covers lint, the generators that keep RTL and software in step, and CI.
+After that it follows the Vivado flow, the constraints, and the techniques used at every clock-domain crossing.
+It ends with the reports of the real builds and the logs of the real board runs.
+All numbers in the results sections are read from files that the text names.
+
+\section{The simulation setup}\label{sec:ver-sim}
+
+Simulation uses cocotb for the testbenches and Verilator for the simulator.
+The testbench language is Python, so the same code can build a frame, drive the RTL, and compare against a software model.
+The repository has 77 SystemVerilog files under \file{rtl/}, of which 9 are packages, and 75 test files under \file{tb/}.
+\Cref{tab:ver-tb} lists the directories of \file{tb/}.
+
+\begin{table}[tbp]
+  \centering
+  \caption{The testbench tree.}
+  \label{tab:ver-tb}
+  \begin{tabularx}{\textwidth}{@{}lX@{}}
+    \toprule
+    Path & Contents \\
+    \midrule
+    \file{tb/runner.py} & Builds one top level with Verilator and runs a cocotb test module against it \\
+    \file{tb/<layer>/test\_<name>.py} & One test file per RTL module, mirroring \file{rtl/<layer>/<name>.sv} \\
+    \file{tb/top/} & Tests of several modules together: the latency harness, the flow path, the feed copy \\
+    \file{tb/board/} & Board tops and the bring-up test port, with the Xilinx primitives stubbed \\
+    \file{tb/csr/} & Generated register-block tests, and one that exercises every register access type \\
+    \file{tb/bsp\_check/} & The BSP's MAC and PCS as a reference for latency comparisons \\
+    \file{tb/lib/} & Shared models: Ethernet and CRC (\file{eth.py}, \file{baser.py}), frames, checksums, serial-link models, field-tap model, NIC bench \\
+    \file{tb/stubs/} & Port stubs of this repository's IP cores, for lint and simulation \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{The runner}
+
+Each test file holds its cocotb coroutines and one pytest function that calls \texttt{run()} from \file{tb/runner.py}.
+pytest is the entry point, so \cmd{make sim} is \cmd{pytest -n auto tb} and the cases run in parallel through pytest-xdist.
+\texttt{run()} compiles the top level with Verilator, passes every RTL directory with \texttt{-y} so that other modules are found by name, and starts cocotb on the compiled model.
+Each parameter set gets its own build directory, named from a hash of the parameters, so parallel runs do not collide.
+Board tops instantiate Xilinx primitives and IP cores, so simulation and lint compile port stubs from the BSP and from \file{tb/stubs/ip\_stubs.sv}.
+
+\begin{lstlisting}[language=Python,caption={Building a testbench with Verilator (\file{tb/runner.py}). Packages compile first; every RTL directory is a library path.},label=lst:ver-runner]
+    params = dict(parameters or {})
+    test_path = Path(test_file).resolve()
+    sources = [*packages(), *extra_sources]
+    if not any(Path(s).stem == toplevel for s in extra_sources):
+        sources.append(find_module(toplevel))
+    build_args = [str(LINT_CONFIG), "-Wno-fatal", "--timing"]
+    for d in rtl_dirs():
+        build_args += ["-y", str(d)]
+    ...
+    runner = get_runner(os.environ.get("SIM", "verilator"))
+    runner.build(
+        sources=[str(s) for s in sources],
+        hdl_toplevel=toplevel,
+        build_dir=build_dir,
+        parameters=params,
+        build_args=build_args,
+        always=True,
+        waves=waves,
+    )
+\end{lstlisting}
+
+The runner ends with a guard: if a test filter leaves no cocotb test to run, it raises, so a renamed test cannot pass quietly.
+Setting \texttt{WAVES=1} makes the build write waveforms.
+
+\subsection{A typical test}
+
+A test starts the clocks, resets the module, drives a long random stimulus with a fixed seed, collects the outputs on a watcher coroutine, and compares them with a Python model.
+\Cref{lst:ver-test-tail} shows the end of such a test for \module{csum16}, the checksum helper (\file{tb/l2\_pkt/test\_csum16.py}).
+The checks are exact: every range must give the model's value, all eight byte alignments must occur, and every way of arming the range must occur.
+The last two assertions guard the stimulus itself, so a change to the random generator cannot silently stop covering a case.
+
+\begin{lstlisting}[language=Python,caption={The end of a randomised test and its pytest entry (\file{tb/l2\_pkt/test\_csum16.py}).},label=lst:ver-test-tail]
+    for _ in range(3):
+        await FallingEdge(dut.clk)
+    assert got == want, next(
+        (i, g, w) for i, (g, w) in enumerate(zip(got, want, strict=False)) if g != w
+    )
+    assert alignments == set(range(8))
+    assert {w for w in when if not isinstance(w, int) or w < 0} == {-1, "last"}
+
+
+def test_csum16() -> None:
+    run("csum16", __file__)
+\end{lstlisting}
+
+Modules with parameters run once per interesting parameter set.
+The receive clock crossing runs four builds:
+
+\begin{lstlisting}[language=Python,caption={Parametrised builds of the receive clock crossing (\file{tb/l0\_eth/test\_eth\_rx\_cdc.py}).},label=lst:ver-param]
+@pytest.mark.parametrize(("depth", "sync_stages"), [(16, 2), (16, 1), (8, 2), (8, 1)])
+def test_eth_rx_cdc(depth: int, sync_stages: int) -> None:
+    run("eth_rx_cdc", __file__, {"DEPTH": depth, "SYNC_STAGES": sync_stages})
+\end{lstlisting}
+
+That test also shows how a clock-crossing test is built.
+It starts the write clock at 6206 ps and the read clock at an offset period (1\,\% fast, 2\,\% slow, and 2 ps slow), writes blocks in a gearbox-like pattern with an idle cycle in every 33, and counts the read edges between a block being written and being consumed.
+It then asserts the latency in read edges for each clock offset, as \cref{sec:ver-latency} describes.
+
+\subsection{The one-test-per-module rule}\label{sec:ver-tbmap}
+
+The repository enforces two structural rules with \file{tools/check\_tb\_map/check\_tb\_map.py}, which \cmd{make lint} and CI run.
+For every \file{rtl/<dir>/<name>.sv}:
+
+\begin{itemize}
+  \item the file declares exactly one module or package, and it is called \texttt{<name>};
+  \item a module (anything that is not a \texttt{*\_pkg} package) has a cocotb test at \file{tb/<dir>/test\_<name>.py}.
+\end{itemize}
+
+Packages are covered through the modules that use them, and generated register and protocol packages through the generator tests.
+The check strips comments first, so a commented-out module does not count, and it reports every violation at once.
+Its own tests (\file{tools/check\_tb\_map/test\_check\_tb\_map.py}) build small fake trees to show that each rule fails when it should.
+
+\begin{lstlisting}[language=Python,caption={The core of the test-map check (\file{tools/check\_tb\_map/check\_tb\_map.py}).},label=lst:ver-tbmap]
+        kind, name = decls[0]
+        ...
+        test = root / "tb" / rel.parent / f"test_{name}.py"
+        if not test.is_file():
+            problems.append(f"rtl/{rel}: no testbench at {test.relative_to(root)}")
+\end{lstlisting}
+
+The rule has a design consequence that is easy to miss: a block that has separable functions is split into sub-modules so that each part is small enough to test alone.
+The receive path of \cref{ch:mac} is an example.
+It is one stage per file (gearbox, block lock, descrambler, deframer, FCS check, FCS strip), and each stage has a test that can be read in a few minutes.
+
+\section{Latency is asserted in cycles}\label{sec:ver-latency}
+
+Every hot-path module states its latency in its header, in cycles from a named input event to a named output event.
+Its test then measures that latency in simulation and asserts it.
+A change that adds a register to the path changes the number, the assertion fails, and the author has to state a new figure on purpose.
+
+\subsection{A fixed latency}
+
+\module{eth\_rx\_fcs} checks the Ethernet FCS beside the data path.
+Its header promises a verdict exactly two cycles after the last beat.
+The test sends 300 frames of random length with a good or bad FCS, random gaps between beats, and asserts that every verdict arrives with delay 2.
+
+\begin{lstlisting}[language=Python,caption={A fixed latency asserted for every frame (\file{tb/l0\_eth/test\_eth\_rx\_fcs.py}).},label=lst:ver-fcs]
+    verdicts = await _run(dut, frames, gap_rate=0.2)
+    assert len(verdicts) == len(frames)
+    assert all(delay == 2 for delay, _ in verdicts), (
+        "the verdict comes exactly 2 cycles after tlast"
+    )
+    expected = [f[0][-4:] != with_fcs(f[0][:-4])[-4:] for f in frames]
+    assert [bad for _, bad in verdicts] == expected
+\end{lstlisting}
+
+\subsection{A phase-dependent latency}
+
+A clock crossing has a range, not a number.
+The header of \module{eth\_rx\_cdc} says ``write edge to \sig{rd\_valid} after SYNC\_STAGES to SYNC\_STAGES+1 read edges (phase)''.
+The test counts read edges per block over many blocks, builds a histogram, and asserts the set of observed latencies for each read-clock offset.
+With a read clock 1\,\% fast, the latencies must lie in $\{S+1, S+2\}$ read edges, where $S$ is the number of synchroniser stages, and the lower value must account for more than 90\,\% of blocks.
+With the read clock 2\,\% slow, the maximum is $S+3$.
+Those bounds follow from the pointer round trip, and a regression in the pointer logic shows up as a longer tail.
+
+\subsection{An end-to-end budget}
+
+The tick-to-trade budget spans several modules, so \file{tb/top/test\_latency\_harness.py} measures it as a whole.
+It instantiates the real MAC and PCS on both sides, models the decision stages register by register in Python, feeds frames at the line rate, and records three spans per trigger.
+The span definitions are in the test's own docstring and in \file{docs/latency\_budget.md}: \emph{wire}, \emph{trigger} and \emph{fabric}.
+Each run repeats at four read-clock offsets against the recovered receive clock (1\,\% fast, $\pm$320 ppm, 0.5\,\% slow).
+The test asserts the measured maxima against a table of limits:
+
+\begin{lstlisting}[language=Python,caption={[Latency bounds asserted by the harness]Latency bounds that fail the build when a register is added (\file{tb/top/test\_latency\_harness.py}).},label=lst:ver-limits]
+LIMITS = {
+    ("ll", True): {"wire": 20.0, "trigger": 7.0, "fabric": 16.0},
+    ("ll", False): {"wire": 21.0, "trigger": 8.0, "fabric": 17.0},
+    ("bsp", True): {"wire": 38.0, "trigger": 25.0, "fabric": 19.1},
+    ("bsp", False): {"wire": 38.0, "trigger": 25.0, "fabric": 19.1},
+}
+# Ingress frames up to this length (FCS included) get their FCS verdict before a 171-byte order's
+# last beat, so speculation is safe for them.
+ELIGIBLE_INGRESS_BYTES = 229
+\end{lstlisting}
+
+\Cref{tab:ver-limits} restates them in time.
+The harness also runs the BSP's MAC and PCS under the same traffic, so the saving of the low-latency design is a measured difference and not a claim.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Asserted bounds in cycles (\file{tb/top/test\_latency\_harness.py}) and their time at 6.206 ns.}
+  \label{tab:ver-limits}
+  \begin{tabular}{@{}llrrr@{}}
+    \toprule
+    MAC/PCS & Read clock & wire & trigger & fabric \\
+    \midrule
+    Low-latency & within spec & 20.0 (124 ns) & 7.0 (43 ns) & 16.0 (99 ns) \\
+    Low-latency & 0.5\,\% slow & 21.0 (130 ns) & 8.0 (50 ns) & 17.0 (105 ns) \\
+    BSP & either & 38.0 (236 ns) & 25.0 (155 ns) & 19.1 (119 ns) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Beyond the limits, the harness asserts that every matching frame fires exactly once, and that the eligible ingress length of 229 bytes does not shrink.
+The helper \texttt{span()} in \file{tb/lib/stats.py} returns the (min, max) of a list of cycle counts and refuses an empty list, so a test that measured nothing fails instead of passing on an empty set.
+
+\section{Reference models}\label{sec:ver-models}
+
+A test compares the RTL against something that was written independently.
+The repository uses three kinds of reference.
+
+\paragraph{Pure Python models in \file{tb/lib/}.}
+They compute what a module should output from its input alone.
+\file{tb/lib/csum.py} is the Internet checksum.
+\file{tb/lib/taps.py} predicts when a field tap armed in a given cycle completes or is missed, from the arrival cycles of the frame's blocks.
+\file{tb/lib/eth.py} and \file{tb/lib/baser.py} build Ethernet frames and 64b/66b blocks with the correct CRC, so the PCS tests do not depend on the RTL that they test.
+\file{tb/lib/serdes.py} models a serial link: it feeds a transmit word back into a receive word with a fixed bit offset, so a receiver sees the block boundary anywhere within a word, as a real link would.
+
+\paragraph{The mock card against the RTL.}
+\module{MockNic} (\file{sw/hal/mock\_nic.py}) is a software model of the whole NIC as host software sees it: the register block, the frame rings, the match table, the counters and the error responses.
+Its own header says it is exact about what the host can observe and not about timing.
+The same driver code runs against the mock and against the RTL in simulation, and the test asserts that both give the same answers.
+\Cref{lst:ver-mock} is the core of that test.
+
+\begin{lstlisting}[language=Python,caption={[RTL against the mock card]The RTL must answer every register read as the model does (\file{tb/nic/test\_nic\_core.py}).},label=lst:ver-mock]
+@cocotb.test()
+async def registers_answer_as_the_mock_card_does(dut: Any) -> None:
+    bus = await _start(dut)
+
+    @bridge
+    def host() -> list[int | str]:
+        nic = Nic(bus)  # checks identity and version
+        regs = CsrBlock(bus, BLOCK)
+        regs.write("scratch", 0x12345678)
+        assert regs.read("scratch") == 0x12345678
+        ...
+        return _answers(bus)
+
+    assert await host() == _answers(MockNic())
+\end{lstlisting}
+
+The \texttt{bridge} decorator runs the blocking host driver in a thread while cocotb advances the clock, so unmodified driver code drives the simulated card through a bus object (\file{sw/hal/sim.py}).
+The same mock card powers the console in mock mode (\cref{ch:software}), so a defect found in the model is found in the demo too.
+A second test in the same file sends frames in both directions on both cages and compares what was received with what was sent.
+
+\paragraph{External libraries and cross-checks.}
+The README states that the synthetic feed and the packet helpers are cross-checked with scapy and with Python models.
+The exchange simulator's book is checked against the host's book rebuilt from the published packets, level by level, after every event of a random run (\file{docs/exchange\_sim.md}).
+
+\subsection{Hardware tests}
+
+Tests that need the board live in \file{tests/hw/} and reach the card over JTAG.
+\file{tests/hw/eth\_ll.tcl} runs the link test of \cref{sec:ver-evidence}.
+\file{tests/hw/eth\_ll\_latency.tcl} resets the transceivers 20 times and measures the loop latency of every frame.
+Both are Vivado Tcl, and both read register offsets from the generated register map through a short Python call, so a register that moves in the YAML moves in the test.
+\file{tests/hw/port0\_duplex.py} (\cmd{make hw-port0-duplex}) is Python on the host register model: it runs the JTAG NIC's port~0 against the exchange daemon on the partner NIC, and \cref{ch:captures} decodes its capture.
+All three load bitstreams over JTAG only and never touch the configuration flash.
+
+\section{Lint and the source checks}\label{sec:ver-lint}
+
+\cmd{make lint} runs four steps in sequence.
+
+\begin{enumerate}
+  \item \texttt{tb-map}: the structural rules above.
+  \item \texttt{lint-sv}: \file{tools/lint\_sv/lint\_sv.py}, which lints every module as its own top level with \cmd{verilator --lint-only -Wall}.
+    Packages compile first, other modules are found by library path, and board tops also get the primitive stubs.
+    Any warning fails the run.
+    A waiver file, \file{rtl/verilator.vlt}, is the shared place for warnings that are silenced on purpose.
+  \item \texttt{lint-py}: ruff check and format, and mypy over \file{tools}, \file{sw} and \file{tb}.
+  \item \texttt{lint-sh}: shellcheck over every tracked shell script.
+\end{enumerate}
+
+Verilator accepts some constructs that Vivado rejects, so \file{lint\_sv.py} also runs a source check.
+It currently flags two.
+A bit or part select on a function call, such as \texttt{f(x)[3:0]}, violates IEEE 1800 syntax and Vivado refuses it.
+A bitwise complement inside a width cast, such as \texttt{17'(\~{}x)}, widens the operand before the complement applies, so the added upper bits come out as ones.
+That second rule exists because the pattern broke two checksums (the comment in the source says so).
+
+\begin{lstlisting}[language=Python,caption={[Source rule for casts before a complement]The source rule for casts that widen before a complement (\file{tools/lint\_sv/lint\_sv.py}).},label=lst:ver-castnot]
+# A bitwise complement anywhere inside a width cast, such as 17'(~x) or N'(c ? ~x : y): the cast
+# widens x before ~ applies, so the added upper bits come out as ones. It broke two checksums.
+_CAST_NOT = re.compile(r"(?:\b\d+|\b[A-Za-z_]\w*|\))\s*'\((?:[^();]|\([^();]*\))*?~")
+\end{lstlisting}
+
+The summary line of the run is \texttt{lint\_sv: N/N modules clean}.
+A module that does not lint cleanly fails CI whatever its tests say.
+
+\section{Generators}\label{sec:ver-gen}
+
+Two generators keep the RTL and the software on the same numbers.
+
+\paragraph{Register blocks.}
+\file{tools/csrgen/csrgen.py} reads each \file{csr/<block>.yaml} and writes three files.
+The first is an AXI4-Lite register block in \file{rtl/csr/<block>\_csr.sv}.
+The second is a Python register map in \file{sw/hal/regmaps/<block>.py}.
+The third is the block's own cocotb test in \file{tb/csr/test\_<block>\_csr.py}.
+Every field becomes a port: read-write fields are outputs, read-only fields inputs, write-one-to-clear fields an output and a \texttt{\_set} input, write-only fields an output and a strobe per register.
+A separate test (\file{tb/csr/test\_csrgen\_access\_types.py}) generates a block at test time from a YAML with every access type and checks it through AXI4-Lite.
+
+\paragraph{Protocol layouts.}
+\file{tools/protogen/protogen.py} reads each \file{proto/<protocol>.yaml} and writes a SystemVerilog package of offsets and sizes in \file{rtl/proto/<protocol>\_pkg.sv}, and the same layouts for Python in \file{sw/proto/fields/<protocol>.py}.
+The RTL's field taps, the host codecs, the order book and the test models all read these.
+No offset is written as a literal anywhere else.
+
+Both tools support \texttt{--check}, which writes nothing and exits 1 if any generated file differs from what it would generate, or if a generated file has no YAML behind it.
+\cmd{make gen-check} runs both checks and CI runs it, so a hand edit of a generated file or a forgotten \cmd{make gen} fails the build.
+
+\begin{lstlisting}[language=bash,caption={Generator targets (\file{Makefile}).},label=lst:ver-gen]
+gen:
+	$(PYTHON) -m tools.csrgen.csrgen
+	$(PYTHON) -m tools.protogen.protogen
+
+gen-check:
+	$(PYTHON) -m tools.csrgen.csrgen --check
+	$(PYTHON) -m tools.protogen.protogen --check
+\end{lstlisting}
+
+\section{Continuous integration}\label{sec:ver-ci}
+
+CI is one GitHub Actions workflow (\file{.github/workflows/ci.yml}) with one job.
+It runs in the \texttt{verilator/verilator:v5.050} container, installs Python through uv from the locked environment, and runs, in order: \cmd{make lint}, \cmd{make gen-check}, \cmd{make sim} and \cmd{make test-sw}.
+It runs on every pull request and on pushes to \texttt{main}.
+A second workflow (\file{commitlint.yml}) checks the commit-message format.
+
+CI needs no Vivado and no hardware, so it cannot check timing.
+Timing closure is therefore a separate step that the author runs and that leaves its reports in \file{build/hw/<variant>/}, described next.
+The latency bounds of \cref{sec:ver-latency} are asserted in CI, because they come from simulation, so a change that adds a register fails there without a synthesis run.
+
+\section{The Vivado flow}\label{sec:ver-vivado}
+
+The design builds with Vivado 2025.1 in batch mode.
+The flow is non-project: Tcl scripts read the sources, synthesise, place and route, and write reports and a bitstream.
+No GUI project is kept, so every build is reproducible from the repository and a variable list.
+\Cref{tab:ver-make} lists the Makefile targets.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Makefile targets for builds and board runs.}
+  \label{tab:ver-make}
+  \begin{tabularx}{\textwidth}{@{}lX@{}}
+    \toprule
+    Target & What it does \\
+    \midrule
+    \cmd{make ooc MOD=<m>} & Out-of-context synthesis, place and route of one module at 161.13 MHz (\file{scripts/ooc\_timing.tcl}) \\
+    \cmd{make eth-ll-bit} & Bring-up bitstream with the low-latency MAC and PCS, both cages (\file{scripts/build\_eth\_ll.tcl}); \texttt{SYNC\_STAGES=1|2}, \texttt{GT\_BYPASS=1|0} \\
+    \cmd{make nic-bit} & Two-port NIC with JTAG host channel (\file{scripts/build\_nic.tcl}); \texttt{FLOWS=16} makes port 0 an order port \\
+    \cmd{make nic-pcie-bit} & The NIC with PCIe (XDMA) as host channel \\
+    \cmd{make hw-eth-ll} & Load over JTAG and run the PMA loopback link test (about one minute) \\
+    \cmd{make hw-eth-ll-latency} & Measure loop latency over 20 transceiver resets (\texttt{RESETS=20}, about two minutes) \\
+    \cmd{make nic-tap} & Load the NIC and bridge its ports to Linux TAP devices \\
+    \cmd{make hw-port0-duplex} & Port~0 of the JTAG NIC against the exchange daemon on the partner NIC: ARP, ping, a SoupBinTCP session handed to a card flow and back, poisoned frames, the host book (about one minute) \\
+    \cmd{make hw-scan} & List JTAG cables and find the board, read only \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+Build output goes to \file{build/hw/<variant>/}, and the directory name encodes the parameters.
+The variant \texttt{nic\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} is the NIC (not PCIe) with a one-flop receive synchroniser, transceiver buffers bypassed, and 16 flows on port 0.
+The names \texttt{eth\_\allowbreak ll\_\allowbreak sync2} and \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp} follow the same pattern.
+
+\subsection{The NIC build script}
+
+\file{scripts/build\_nic.tcl} wraps the BSP's non-project flow.
+It assembles the source list (packages first, then each layer's modules, then the board top and the infrastructure modules the top needs), selects the transceiver IP (with or without buffer bypass) and the host IP (JTAG-to-AXI or XDMA), passes the parameters as generics, adds the shared and top-specific constraint files, and calls \texttt{bsp::build}.
+After the build it calls \texttt{signoff}.
+
+\begin{lstlisting}[language=tcl,caption={The build call and its sign-off (\file{scripts/build\_nic.tcl}).},label=lst:ver-buildnic]
+bsp::build -top $top \
+    -generics [list SYNC_STAGES=$sync GT_BUFFER_BYPASS=$bypass FLOWS=$flows] \
+    -sources $sources \
+    -xdc [concat {clk_sys clk_sfp_ref sfp_gt sfp_ctrl} $host_xdc] \
+    -extra_xdc [list [file join $root constraints nic_core.xdc] \
+                     [file join $root constraints [expr {$host eq "pcie" ? "nic_pcie.xdc" : "nic.xdc"}]]] \
+    -ips [list $host_ip $gt_ip] \
+    -out $out
+
+signoff $out $sync $tag
+\end{lstlisting}
+
+\subsection{Sign-off}
+
+\file{scripts/signoff.tcl} runs three steps after the build and fails the build if one fails.
+
+\begin{enumerate}
+  \item It reads \file{bus\_skew.rpt} and errors if it contains ``No bus skew paths found''.
+    A \texttt{set\_bus\_skew} constraint that matches no path constrains nothing, so an empty match is a build error.
+  \item It writes the checkpoint \file{routed.dcp}, the CDC report \file{cdc.rpt} and the MTBF report \file{mtbf.rpt}, using \texttt{report\_cdc} and \texttt{report\_synchronizer\_mtbf}.
+  \item It computes the metastability MTBF of the receive clock crossing from its routed settling time, writes \file{settle.rpt}, and fails below 1000 years.
+\end{enumerate}
+
+Step 3 exists because \texttt{report\_synchronizer\_mtbf} only recognises chains of two or more flops.
+The one-flop build, which saves a cycle on every received block, would not be covered by it.
+\Cref{sec:ver-mtbf} derives the computation.
+
+\subsection{Out-of-context timing}
+
+\file{scripts/ooc\_timing.tcl} places and routes one module alone, for example \cmd{make ooc MOD=csum16}.
+Every clock port gets the 161.13 MHz period.
+Inputs and outputs are constrained as if a register sat on the other side, with a 1.0 ns delay, against the clocks of the registers each port reaches, so paths through the ports are timed in every clock domain.
+Ports that reach no register are listed as untimed.
+The script prints \texttt{OOC: <top> WNS=... TNS=...} and fails if the worst negative slack is below zero.
+The README records that the packet helpers met timing this way before they were wired into a larger design.
+
+\section{Constraints}\label{sec:ver-xdc}
+
+Timing constraints live in \file{constraints/}.
+The BSP supplies pins and board clocks, and this repository adds the cross-domain constraints on top.
+\Cref{tab:ver-xdc} lists the files.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Constraint files.}
+  \label{tab:ver-xdc}
+  \begin{tabularx}{\textwidth}{@{}lX@{}}
+    \toprule
+    File & Content \\
+    \midrule
+    \file{constraints/nic\_core.xdc} & Shared by both NIC tops: clock groups, one-period bounds, bus skew on every Gray crossing, settling bound, waivers \\
+    \file{constraints/nic.xdc} & JTAG top: LED pins, false paths on slow sideband signals \\
+    \file{constraints/nic\_pcie.xdc} & PCIe top: LED pins, and the asynchronous group that adds the PCIe reference clock \\
+    \file{constraints/eth\_ll.xdc} & The bring-up design's equivalents, with per-port Gray crossings of its counters \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Clocks and asynchronous groups}
+
+The top declares three kinds of unrelated clocks, as \cref{sec:ovw-clocks} describes: the system clock, the shared transmit clock, and each channel's recovered receive clock.
+The PCIe top adds the XDMA's reference clock.
+\texttt{set\_clock\_groups -asynchronous} tells the timer that paths between groups need no setup or hold analysis, because the design handles them by construction.
+
+\begin{lstlisting}[language=tcl,caption={Clock groups and one-period bounds of the NIC (\file{constraints/nic\_core.xdc}).},label=lst:ver-groups]
+set_clock_groups -asynchronous \
+    -group [get_clocks -include_generated_clocks clk_100m] \
+    -group [get_clocks -include_generated_clocks [list $gt_tx_clk $gt_rx_clk0 $gt_rx_clk1]]
+set_clock_groups -asynchronous -group $gt_rx_clk0 -group $gt_rx_clk1
+set_max_delay -datapath_only -from $gt_rx_clk0 -to $gt_tx_clk 6.206
+set_max_delay -datapath_only -from $gt_rx_clk1 -to $gt_tx_clk 6.206
+set_max_delay -datapath_only -from $gt_tx_clk -to $gt_rx_clk0 6.206
+set_max_delay -datapath_only -from $gt_tx_clk -to $gt_rx_clk1 6.206
+\end{lstlisting}
+
+The two recovered clocks are asynchronous to each other, and the system clock is asynchronous to all transceiver clocks.
+The transmit clock and the recovered clocks are \emph{not} put in an asynchronous group.
+Instead, every path between them is bounded to one period (6.206 ns) with \texttt{set\_max\_delay -datapath\_only}.
+The reason is in the file's own comment: the receive clock crossing carries LUTRAM data that the read side uses as soon as the write pointer has crossed, possibly after a single synchroniser flop.
+Those data paths must stay timed.
+Asynchronous clock groups would override any max delay on them, so the constraint uses max delays and no group, in the same way as Xilinx's asynchronous FIFO treats its distributed RAM.
+
+\subsection{set\_bus\_skew and set\_max\_delay}
+
+The two constraints answer different questions.
+
+\begin{description}
+  \item[\texttt{set\_max\_delay}] bounds how long one path may take.
+    It is the right constraint for a single signal, or for a bus whose bits are sampled together after a handshake.
+  \item[\texttt{set\_bus\_skew}] bounds the \emph{difference} between the arrival times of the bits of a bus.
+    It is the right constraint for a Gray-coded value, whose only safety property is that the destination never sees two bits from different source values.
+\end{description}
+
+A Gray pointer changes one bit per step.
+If the destination samples while that bit is in flight, it reads either the old or the new value, both valid.
+If a second bit changed in a later step and arrived earlier than the first, the destination could see a combination that is neither.
+\texttt{set\_bus\_skew} bounds exactly that spread.
+The design sets it to 4.0 ns for the host rings' indices and counters, one period of the faster host clock (250 MHz over PCIe; the JTAG top uses the same bound with its 100 MHz clock), and to 5.0 ns for the receive clock crossing's pointers.
+
+\begin{lstlisting}[language=tcl,caption={A bus-skew constraint on one ring index crossing, and the settling bound on the receive pointers (\file{constraints/nic\_core.xdc}).},label=lst:ver-skew]
+set_bus_skew -from [get_cells {nic_i/g_port[0].port_i/host_rx_i/head_cdc_i/src_gray_reg[*]}] \
+    -to [get_cells {nic_i/g_port[0].port_i/host_rx_i/head_cdc_i/dst_gray_meta_reg[*]}] 4.0
+...
+set_bus_skew -from [all_fanin -startpoints_only -only_cells -flat [get_pins {nic_i/g_port[0].port_i/mac_i/rx_i/cdc_i/wr_sync_reg[0][*]/D}]] \
+    -to [get_cells {nic_i/g_port[0].port_i/mac_i/rx_i/cdc_i/wr_sync_reg[0][*]}] 5.0
+...
+set_max_delay -from [get_cells {nic_i/g_port[0].port_i/mac_i/rx_i/cdc_i/wr_sync_reg[0][*]}] 3.2
+\end{lstlisting}
+
+The second constraint uses \texttt{all\_fanin -startpoints\_only} because synthesis may merge a pointer's Gray most significant bit with its binary most significant bit, so the source register of a Gray bit is not always named \texttt{gray}.
+The third constraint bounds the path \emph{after} the first synchroniser flop to 3.2 ns, which leaves at least 3.0 ns of the 6.206 ns period for the flop to settle.
+Without the bound, placement alone moved the worst bit between builds from 3.02 ns to 2.28 ns, and the MTBF from about $10^{12}$ to $10^{6}$ years (\file{docs/latency\_budget.md}).
+
+\subsection{Waivers}
+
+\texttt{report\_cdc} flags the receive clock crossing's FIFO data as an unknown crossing, because the data is read straight out of LUTRAM and is not synchronised.
+That is correct by construction: the read side only looks at an address after its write pointer has crossed.
+The constraint file records this with \texttt{create\_waiver -type CDC}, a description string, and the same one-period bound as above.
+It also waives the one-flop pointer synchroniser, which \texttt{report\_cdc} does not recognise, and names \file{settle.rpt} as its sign-off.
+
+\section{Clock-domain-crossing techniques}\label{sec:ver-cdc}
+
+The design has more crossings than a short list suggests: the CDC report of the JTAG NIC counts 2004 one-bit synchronised crossings (\cref{tab:ver-cdc}).
+They fall into seven patterns, each used where its assumptions hold.
+\Cref{tab:ver-cdc-tech} summarises them, and the subsections explain the ones that need more than a line.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Crossing patterns and where each is used.}
+  \label{tab:ver-cdc-tech}
+  \begin{tabularx}{\textwidth}{@{}p{3.0cm}p{4.0cm}X@{}}
+    \toprule
+    Pattern & Module & Use and constraint \\
+    \midrule
+    Flop chain per bit & \module{bsp\_sync\_bit} & Level signals: status, polarity, reset-done, SFP sideband. \texttt{ASYNC\_REG} \\
+    Held bus & \module{cdc\_hold\_bus} & Settings that are static while used. Two flops per bit; \sig{q} is meaningful after three destination cycles \\
+    Gray pointer & \module{eth\_rx\_cdc}, \module{bsp\_cdc\_gray\_count} & Values that step by one: FIFO pointers, counters. \texttt{set\_bus\_skew} \\
+    Follower plus Gray & \module{ring\_index\_cdc} & An index the other side can advance by many steps. A follower counts one step per cycle, so the Gray crossing only sees unit steps \\
+    Toggle snapshot & \module{cdc\_snapshot} & A multi-bit value that changes all the time: the traffic counters. Request and acknowledge toggles; bus skew on the held copy \\
+    Toggle command & \module{cdc\_cmd} & One command and its result at a time \\
+    Four-phase reset & \module{ring\_reset\_bridge} & Resetting both sides of a ring together \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{The receive clock crossing}
+
+\module{eth\_rx\_cdc} moves every received 66-bit block from the recovered clock to the transmit clock.
+It is the only crossing on the hot path, so it is the one that gets the most care.
+It is a FIFO in LUTRAM (distributed RAM built from the slice look-up tables, read without a clock) of 16 entries by default, with Gray-coded pointers, and its read side has no \sig{ready}: a block is presented first-word-fall-through as soon as its write pointer has crossed, and the consumer takes it in that cycle.
+The consumer's first register is therefore the only register after the crossing.
+
+The FIFO cannot fill in normal use, because blocks arrive at most 32 in 33 cycles of a clock within $\pm$200 ppm of the read clock, so occupancy returns to zero or one at every gearbox gap.
+\sig{overflow} is a sticky diagnostic.
+Reset is also unusual.
+\sig{wr\_rst} only stops writes, and the pointers are never reset across the crossing.
+\sig{rd\_rst} flushes the read side by jumping to the synchronised write pointer.
+Either side can reset alone, which matters because the recovered clock stops when the link drops.
+
+\texttt{SYNC\_STAGES} selects one or two synchroniser flops per pointer bit.
+One flop saves one cycle of latency and needs the MTBF sign-off of \cref{sec:ver-mtbf}.
+
+\subsection{Held values and the single-bit chain}
+
+The simplest crossing is a chain of two flops with \texttt{ASYNC\_REG}, which tells the placer to put them in the same slice and tells \texttt{report\_cdc} to treat them as a synchroniser (rule CDC-3 in the reports).
+\module{bsp\_sync\_bit} is a single-bit synchroniser of this kind.
+\module{cdc\_hold\_bus} applies the same chain to every bit of a bus.
+
+\begin{lstlisting}[language=SystemVerilog,caption={A held bus: two flops per bit (\file{rtl/l3\_infra/cdc\_hold\_bus.sv}).},label=lst:ver-holdbus]
+    (* ASYNC_REG = "TRUE" *) logic [W-1:0] meta = '0;
+    (* ASYNC_REG = "TRUE" *) logic [W-1:0] sync = '0;
+
+    always_ff @(posedge dst_clk) begin
+        meta <= d;
+        sync <= meta;
+    end
+
+    assign q = sync;
+\end{lstlisting}
+
+The bits are not sampled together, so \sig{q} is only meaningful once \sig{d} has been stable for at least three destination cycles.
+While \sig{d} changes, \sig{q} may briefly show a mix of old and new bits.
+The same limitation applies to the match table of the receive classifier, which crosses into the line clock through per-bit synchronisers, which is why \file{rtl/nic/nic\_core.sv} tells the host to change table entries while the traffic they match is quiet.
+
+\subsection{The toggle handshake and the snapshot}\label{sec:ver-snapshot}
+
+A byte counter that changes every cycle cannot cross as a held bus, and a Gray crossing needs a value that steps by at most one.
+A counter that adds the frame length each time steps by more.
+\module{cdc\_snapshot} carries such a value as a series of whole snapshots, so \sig{q} is always a value that \sig{d} had and never a mix of two.
+
+The mechanism is a \emph{toggle handshake}.
+The source copies \sig{d} into a \sig{hold} register and flips \sig{req}.
+The destination sees \sig{req} flip through a synchroniser, copies \sig{hold} into \sig{snap}, and sets \sig{ack} equal to \sig{req}.
+The source sees \sig{ack} through its own synchroniser and takes the next snapshot.
+\sig{hold} is still while the destination samples it, because the source does not touch it until the acknowledgement has come back.
+Only the two toggles cross asynchronously, so each is a single bit through a flop chain.
+The multi-bit \sig{hold} to \sig{snap} path needs only a bus-skew bound of one destination period, because \sig{hold} has been still for at least $\texttt{STAGES}-1$ destination cycles before \sig{snap} takes it.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The snapshot handshake (\file{rtl/l3\_infra/cdc\_snapshot.sv}).},label=lst:ver-snapshot]
+    // ------------------------------------------------------------------ source
+    always_ff @(posedge src_clk) begin
+        ack_sync <= {ack_sync[STAGES-2:0], ack};
+        if (ack_sync[STAGES-1] == req) begin  // the last snapshot was taken: take the next
+            hold <= d;
+            req  <= !req;
+        end
+    end
+
+    // ------------------------------------------------------------------ destination
+    always_ff @(posedge dst_clk) begin
+        req_sync <= {req_sync[STAGES-2:0], req};
+        if (req_sync[STAGES-1] != ack) begin
+            snap <= hold;
+            ack  <= req_sync[STAGES-1];
+        end
+    end
+
+    assign q = snap;
+\end{lstlisting}
+
+\Cref{fig:ver-handshake} draws one snapshot with a source clock of period 2 and a destination clock of period 3, in arbitrary time units, and two synchroniser stages.
+The module header gives the real bound: \sig{q} is at most about $2\times\texttt{STAGES}+2$ cycles of the slower clock behind \sig{d}.
+
+\begin{figure}[tbp]
+  \centering
+  \begin{tikzpicture}[x=8.2mm, y=0.9mm, font=\scriptsize,
+      sig/.style={thick, blue!50!black},
+      clk/.style={thick, gray!70!black},
+      lab/.style={anchor=east},
+      ev/.style={-{Stealth[length=1.6mm]}, thick, red!60!black}]
+    \def\yA{70}\def\yB{60}\def\yC{50}\def\yD{40}\def\yE{30}\def\yF{20}\def\yG{10}\def\yH{0}\def\yI{-10}\def\yJ{-20}
+    \def\h{5}
+    \node[lab] at (-0.2,\yA+2.5) {src\_clk};
+    \node[lab] at (-0.2,\yB+2.5) {hold};
+    \node[lab] at (-0.2,\yC+2.5) {req};
+    \node[lab] at (-0.2,\yD+2.5) {dst\_clk};
+    \node[lab] at (-0.2,\yE+2.5) {req\_sync[0]};
+    \node[lab] at (-0.2,\yF+2.5) {req\_sync[1]};
+    \node[lab] at (-0.2,\yG+2.5) {snap};
+    \node[lab] at (-0.2,\yH+2.5) {ack};
+    \node[lab] at (-0.2,\yI+2.5) {ack\_sync[0]};
+    \node[lab] at (-0.2,\yJ+2.5) {ack\_sync[1]};
+    \foreach \k in {0,...,6} {
+      \draw[clk] (2*\k,\yA) -- (2*\k+1,\yA) -- (2*\k+1,\yA+\h) -- (2*\k+2,\yA+\h) -- (2*\k+2,\yA);
+    }
+    \foreach \k in {0,...,4} {
+      \draw[clk] (3*\k,\yD) -- (3*\k+1.5,\yD) -- (3*\k+1.5,\yD+\h) -- (3*\k+3,\yD+\h) -- (3*\k+3,\yD);
+    }
+    % hold: three values
+    \draw[sig] (0,\yB) -- (1,\yB) (0,\yB+\h) -- (1,\yB+\h);
+    \draw[sig] (1,\yB) -- (1.25,\yB+\h/2) -- (1,\yB+\h) (1,\yB) -- (13,\yB) (1,\yB+\h) -- (13,\yB+\h);
+    \draw[sig] (13,\yB) -- (13.25,\yB+\h/2) -- (13,\yB+\h) (13,\yB) -- (14,\yB) (13,\yB+\h) -- (14,\yB+\h);
+    \node at (7,\yB+2.5) {value $n$ (held still)};
+    % req
+    \draw[sig] (0,\yC) -- (1,\yC) -- (1,\yC+\h) -- (13,\yC+\h) -- (13,\yC) -- (14,\yC);
+    % request synchroniser
+    \draw[sig] (0,\yE) -- (1.5,\yE) -- (1.5,\yE+\h) -- (13.5,\yE+\h) -- (13.5,\yE) -- (14,\yE);
+    \draw[sig] (0,\yF) -- (4.5,\yF) -- (4.5,\yF+\h) -- (14,\yF+\h);
+    % snap
+    \draw[sig] (0,\yG) -- (7.5,\yG) (0,\yG+\h) -- (7.5,\yG+\h);
+    \draw[sig] (7.5,\yG) -- (7.75,\yG+\h/2) -- (7.5,\yG+\h) (7.5,\yG) -- (14,\yG) (7.5,\yG+\h) -- (14,\yG+\h);
+    \node at (4,\yG+2.5) {value $n-1$};
+    \node at (11,\yG+2.5) {value $n$};
+    % ack path
+    \draw[sig] (0,\yH) -- (7.5,\yH) -- (7.5,\yH+\h) -- (14,\yH+\h);
+    \draw[sig] (0,\yI) -- (9,\yI) -- (9,\yI+\h) -- (14,\yI+\h);
+    \draw[sig] (0,\yJ) -- (11,\yJ) -- (11,\yJ+\h) -- (14,\yJ+\h);
+    % cause and effect
+    \draw[ev] (1,\yC+\h/2) -- (1.5,\yE+\h/2);
+    \draw[ev] (1.5,\yE+\h) -- (4.5,\yF+\h/2);
+    \draw[ev] (4.5,\yF+\h) -- (7.5,\yG+\h);
+    \draw[ev] (7.5,\yH+\h/2) -- (9,\yI+\h/2);
+    \draw[ev] (9,\yI+\h) -- (11,\yJ+\h/2);
+    \draw[ev] (11,\yJ+\h) .. controls (12,\yJ+25) and (12,\yC-20) .. (13,\yC+\h/2);
+    % guides
+    \draw[dashed, gray] (7.5,\yJ-3) -- (7.5,\yA+\h+3);
+    \draw[dashed, gray] (13,\yJ-3) -- (13,\yA+\h+3);
+    \draw[dashed, gray] (1,\yJ-3) -- (1,\yA+\h+3);
+    \node[anchor=north, fill=white, inner sep=1pt] at (1,\yJ-4) {request};
+    \node[anchor=north, fill=white, inner sep=1pt] at (7.5,\yJ-4) {capture};
+    \node[anchor=north, fill=white, inner sep=1pt] at (13,\yJ-4) {next request};
+  \end{tikzpicture}
+  \caption{One snapshot of \module{cdc\_snapshot}, two synchroniser stages, source period 2 and destination period 3 in arbitrary units. Red arrows show cause and effect. \sig{hold} does not change between the request and the capture.}
+  \label{fig:ver-handshake}
+\end{figure}
+
+The test (\file{tb/l3\_infra/test\_cdc\_snapshot.py}) checks three properties.
+Every value of \sig{q} is a value \sig{d} had, in order.
+The snapshots keep being taken, with a lag no greater than $(2\times2+4)$ slow-clock periods plus two source periods.
+And every capture of \sig{hold} into \sig{snap} happens at least $\texttt{STAGES}-1$ destination periods after \sig{hold} last changed, which is the property the bus-skew constraint relies on.
+There is no reset on purpose: a reset of one side would add a toggle to the loop, after which \sig{hold} could change as the destination samples it.
+To clear the value, the source clears \sig{d}, and the next snapshot carries the zero.
+
+\subsection{Gray crossings of ring indices}
+
+The host rings are circular buffers of 64 slots, with indices that wrap at 128 so that a full ring and an empty ring differ.
+The line side owns the receive ring's head and the host owns its tail.
+Each side needs the other's index.
+
+A head that advances by one frame crosses as a Gray code with a \texttt{set\_bus\_skew} bound.
+A tail that the host may advance by many slots at once does not step by one, so \module{ring\_index\_cdc} puts a \emph{follower} in the source clock.
+The follower counts one step per cycle towards the written value, so the Gray crossing only sees unit steps.
+The destination may lag by the distance plus the crossing time, which for a consumer index only delays freeing slots, never loses one.
+The constraint file lists fourteen of these crossings (head, drops, oversize and tail of each receive ring, and head, tail and bad of each transmit ring, on both ports), each with its own \texttt{set\_bus\_skew}.
+The CDC report lists their Gray source registers as the CDC-6 warnings: Vivado sees a multi-bit crossing with synchronisers and cannot prove it safe, and the bus-skew report is what covers it.
+
+\subsection{Resetting both sides of a ring}
+
+An index must never jump on one side only, so a host reset also resets the line side's index, and the host stays in reset until the line side has reset and released.
+\module{ring\_reset\_bridge} does this with a four-phase handshake through two synchronisers: request up, acknowledge up, request down, acknowledge down.
+The line side holds its reset from seeing the request until the acknowledgement has gone round and fallen.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The two halves of the reset handshake (\file{rtl/l3\_infra/ring\_reset\_bridge.sv}).},label=lst:ver-resetbridge]
+    wire winding_down = host_q && !req;
+    always_ff @(posedge host_clk) begin
+        if (host_rst && !winding_down) req <= 1'b1;
+        else if (ack_s)                req <= 1'b0;
+        if (host_rst)                  host_q <= 1'b1;
+        else if (!req && !ack_s)       host_q <= 1'b0;
+    end
+    assign host_ring_rst = host_q;
+
+    always_ff @(posedge line_clk) begin
+        ack    <= req_s;
+        line_q <= req_s || ack;
+    end
+    assign line_ring_rst = line_q;
+\end{lstlisting}
+
+The power-up values hold both sides in reset until the first handshake completes.
+A host reset that arrives while the handshake is winding down raises no new request, because a short request could reach the line side after the host side has released.
+If the line clock is stopped, \sig{host\_ring\_rst} waits for it.
+The latency from \sig{host\_rst} to the end of \sig{host\_ring\_rst} is about 3 line cycles plus 5 host cycles (module header).
+Its tests start from power-up, run with a faster and a slower host clock, and stop the line clock.
+
+\subsection{Commands across clocks}
+
+\module{cdc\_cmd} carries one command at a time into another clock domain and its result back.
+The request and the answer are toggles through two-flop synchronisers, like the snapshot's, and the command and result buses are sampled only after their toggle has crossed.
+\sig{dst\_valid} appears 3 to 4 destination cycles after \sig{src\_go}, and \sig{src\_busy} falls 3 to 4 source cycles after \sig{dst\_done}.
+A \sig{src\_go} while busy is ignored and counted.
+The module header states a requirement that no constraint enforces: a bus is sampled two to three sampling-clock cycles after its toggle starts to cross, so its routing delay must stay below two of them, and under asynchronous clock groups that path is unconstrained.
+
+\section{MTBF of the one-flop synchroniser}\label{sec:ver-mtbf}
+
+The metastability mean time between failures of a synchroniser is
+\begin{equation}
+  \mathrm{MTBF} = \frac{e^{\,t_\mathrm{settle}/\tau}}{T_0 \, f_\mathrm{clk} \, f_\mathrm{data}},
+\end{equation}
+where $t_\mathrm{settle}$ is the time available for a flop to resolve before the next stage samples it, $\tau$ is a technology constant of the flop, $T_0$ is a window constant, and $f_\mathrm{clk}$ and $f_\mathrm{data}$ are the sampling and toggle rates.
+Vivado evaluates this for every chain of two or more flops that carry \texttt{ASYNC\_REG}.
+A one-flop crossing has no second stage to give time, so the time left of the clock period after the first flop's own path is the whole $t_\mathrm{settle}$.
+
+\file{scripts/signoff.tcl} computes this for every pointer bit of the receive clock crossing.
+For each first-stage flop it reads the setup slack of the path leaving it, adds the period, and subtracts the requirement, which gives the time the flop has to settle.
+It then sums $\lambda = w\,T_0\,f_\mathrm{clk}\,f_\mathrm{data}\,e^{-(t_\mathrm{settle}-m)/\tau}$ over all bits and reports $1/\lambda$ in years.
+The constants are fitted to Vivado's own rows for the 161 MHz domains of a two-flop build: $\tau = 51.0$ ps and $T_0 = 1.46\times10^{-13}$ s, with every row within a factor of 74 of the fit.
+That factor of 74 is applied against the design as a derating $w$, every bit is assumed to toggle at $f_\mathrm{data} = 80$ M/s, and $m = 0.05$ ns is taken off every settling time.
+The build fails if the result is below 1000 years.
+
+The 3.2 ns bound on the path after the first flop (\cref{lst:ver-skew}) is what keeps $t_\mathrm{settle}$ above 3.0 ns.
+\Cref{tab:ver-mtbf} lists the results of the build reports.
+
+\section{Results of the builds}\label{sec:ver-results}
+
+This section reports the real builds.
+Each number is read from a report in \file{build/hw/<variant>/}, and each table names the report.
+The variants are those of \cref{sec:ver-vivado}.
+\file{build/hw/} holds eight build directories, and this section uses six of them: \texttt{nic\_\allowbreak sync1\_\allowbreak byp} and \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp} are earlier builds without the order flows.
+The six reports were written on different dates, from 2026-12-09 to 2026-12-24, so they do not all contain the same revision of the source.
+\Cref{tab:ver-dates} lists the dates.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Build variants and the date of their \file{timing\_summary.rpt}.}
+  \label{tab:ver-dates}
+  \begin{tabular}{@{}p{4.6cm}lll@{}}
+    \toprule
+    Variant (\file{build/hw/...}) & Top & Synchroniser, buffers & Report date \\
+    \midrule
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync1} & \module{top\_eth\_ll} & one flop, used & 2026-12-09 \\
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync1\_\allowbreak byp} & \module{top\_eth\_ll} & one flop, bypassed & 2026-12-10 \\
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync2} & \module{top\_eth\_ll} & two flops, used & 2026-12-10 \\
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync2\_\allowbreak byp} & \module{top\_eth\_ll} & two flops, bypassed & 2026-12-09 \\
+    \texttt{nic\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & \module{top\_nic} & one flop, bypassed, 16 flows & 2026-12-24 \\
+    \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & \module{top\_nic\_pcie} & one flop, bypassed, 16 flows & 2026-12-14 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Timing and utilisation}
+
+\Cref{tab:ver-timing} gives the worst setup slack (WNS), the worst hold slack (WHS) and the worst pulse-width slack (WPWS) from the \emph{Design Timing Summary} of \file{timing\_summary.rpt}, and the resource use from \file{utilization.rpt}.
+All six reports end with ``All user specified timing constraints are met'', and each has zero failing endpoints in setup, hold and pulse width.
+The percentages are of the XCKU3P's 162\,720 LUTs, 325\,440 flip-flops and 360 block RAM tiles.
+
+\begin{table}[tbp]
+  \centering
+  \caption[Timing and resources of the routed designs]{Timing and resources of the routed designs (\file{timing\_summary.rpt}, \file{utilization.rpt}).}
+  \label{tab:ver-timing}
+  \small
+  \begin{tabular}{@{}p{4.3cm}rrrrrr@{}}
+    \toprule
+    Variant & WNS (ns) & WHS (ns) & WPWS (ns) & LUTs & Flip-flops & BRAM tiles \\
+    \midrule
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync1} & 0.748 & 0.012 & 0.514 & 9\,663 & 6\,594 & 2.5 \\
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync1\_\allowbreak byp} & 0.135 & 0.023 & 0.514 & 10\,947 & 8\,085 & 4.5 \\
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync2} & 0.253 & 0.016 & 0.514 & 10\,944 & 8\,026 & 4.5 \\
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync2\_\allowbreak byp} & 0.213 & 0.014 & 0.514 & 11\,166 & 8\,100 & 4.5 \\
+    \texttt{nic\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 0.221 & 0.016 & 0.514 & 23\,093 & 21\,944 & 116.5 \\
+    \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 0.203 & 0.010 & 0.000 & 43\,959 & 45\,623 & 171 \\
+    \bottomrule
+  \end{tabular}
+
+  \medskip
+  Share of the device: JTAG NIC 14.2\,\% of LUTs, 6.7\,\% of flip-flops, 32.4\,\% of block RAM; PCIe NIC 27.0\,\%, 14.0\,\% and 47.5\,\%.
+\end{table}
+
+Three observations follow from the table.
+First, every design meets timing at the 6.206 ns line clock with positive slack, but the margin is small: 0.135 ns for the bring-up design with buffers bypassed and one flop and 0.203 ns for the PCIe top.
+Second, the WPWS of 0.000 ns in the PCIe design comes with zero failing endpoints, so the pulse-width requirement is met with no margin on at least one clock pin.
+The report summary does not say which pin, and it was not investigated.
+Third, the NIC with PCIe uses nearly twice the logic and 1.5 times the block RAM of the JTAG NIC.
+The report shows the PCIe hard block (\texttt{PCIE40E4}, 1 of 1) and 10 of 16 GTY channels in use; how the rest of the difference divides between the XDMA and the wider host path was not measured.
+
+\subsection{Clock-domain crossing report}
+
+\Cref{tab:ver-cdc} lists the counts of \file{cdc.rpt} (\texttt{report\_cdc -details}).
+The rules are Vivado's: CDC-3 is a one-bit crossing with a recognised synchroniser, CDC-6 a multi-bit crossing with synchronisers on each bit, CDC-9 an asynchronous reset synchronised, CDC-15 a clock-enable-controlled crossing, and CDC-1, CDC-4, CDC-11 and CDC-13 are the ``unknown'' crossing rules.
+The columns are the JTAG NIC (\texttt{nic}), the PCIe NIC (\texttt{pcie}), and two bring-up builds.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Counts in \file{cdc.rpt}. The last three rows are waived endpoints.}
+  \label{tab:ver-cdc}
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    Rule and severity & \texttt{nic} & \texttt{pcie} & \texttt{eth\_\allowbreak ll\_\allowbreak sync1\_\allowbreak byp} & \texttt{eth\_\allowbreak ll\_\allowbreak sync2} \\
+    \midrule
+    CDC-3 info & 2004 & 2072 & 392 & 388 \\
+    CDC-6 warning & 14 & 14 & 12 & 16 \\
+    CDC-9 info & 5 & 17 & 5 & 4 \\
+    CDC-15 warning & 1390 & 1533 & 572 & 572 \\
+    CDC-1 critical & 0 & 0 & 2 & 0 \\
+    CDC-4 critical & 0 & 0 & 4 & 0 \\
+    Waived CDC-1 & 464 & 464 & 372 & 372 \\
+    Waived CDC-11 & 0 & 0 & 20 & 20 \\
+    Waived CDC-13 & 128 & 128 & 40 & 40 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The two NIC builds report no critical entries.
+The critical entries of \texttt{eth\_\allowbreak ll\_\allowbreak sync1\_\allowbreak byp} are the one-flop receive pointers, which \texttt{report\_cdc} does not recognise as a synchroniser.
+They are signed off from the settling time (\cref{tab:ver-mtbf}) instead.
+The report of \texttt{eth\_\allowbreak ll\_\allowbreak sync1} has the same two and four.
+
+Two reports, both of 2026-12-09, are older than the current waivers: \texttt{eth\_\allowbreak ll\_\allowbreak sync1} and \texttt{eth\_\allowbreak ll\_\allowbreak sync2\_\allowbreak byp}.
+Each waives 314 CDC-1 endpoints, against 372 in the newer reports, and its \file{settle.rpt} lacks the summary line that the sign-off now writes.
+\texttt{eth\_\allowbreak ll\_\allowbreak sync2\_\allowbreak byp} also lists 56 critical CDC-1, 20 CDC-11 and 40 CDC-13 entries, the kinds the newer reports waive.
+Those builds were not repeated, so their figures in the other tables are given only to be complete.
+The CDC-15 warnings are mostly in the port logic (\texttt{nic\_i/g\_port}) and were not analysed one by one.
+
+\subsection{Bus skew}
+
+\file{bus\_skew.rpt} has one row per \texttt{set\_bus\_skew} constraint and shows the requirement, the actual skew and the slack.
+\Cref{tab:ver-skew} gives the number of rows, the requirements present and the smallest slack, taken from the rows of each report.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Bus-skew constraints (\file{bus\_skew.rpt}).}
+  \label{tab:ver-skew}
+  \begin{tabular}{@{}p{4.6cm}rrr@{}}
+    \toprule
+    Variant & Rows & Requirements (ns) & Smallest slack (ns) \\
+    \midrule
+    \texttt{nic\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 32 & 4.0, 5.0, 10.0 & 2.549 \\
+    \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 20 & 4.0, 5.0 & 2.934 \\
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync1\_\allowbreak byp} & 24 & 5.0, 10.0 & 4.208 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The row with the least slack in the JTAG NIC is the host transmit ring's tail crossing, with a skew of 1.451 ns against 4.0 ns.
+The 10.0 ns rows are not from this repository's constraints: they belong to the FIFO pointers inside the JTAG-to-AXI IP.
+All constraints are met, and the sign-off step guarantees that each matched a path.
+
+\subsection{Metastability sign-off}
+
+\Cref{tab:ver-mtbf} lists two kinds of MTBF.
+The first is Vivado's \file{mtbf.rpt}, which covers every recognised synchroniser in the design and gives one combined figure.
+The second is from \file{settle.rpt}, the project's computation for the receive pointers.
+Its requirement is 1000 years.
+The word ``none'' marks a report without a summary line.
+
+\begin{table}[tbp]
+  \centering
+  \caption[MTBF of the builds]{MTBF from \file{mtbf.rpt} (all synchronisers in the design) and from \file{settle.rpt} (receive clock crossing pointers).}
+  \label{tab:ver-mtbf}
+  \footnotesize
+  \begin{tabular}{@{}p{4.0cm}rrrr@{}}
+    \toprule
+    Variant & Syncs & Vivado (years) & Settle (ns) & Pointers (years) \\
+    \midrule
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync1} & 422 & $9.5\times10^{61}$ & none & none \\
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync1\_\allowbreak byp} & 799 & $6.79\times10^{41}$ & 3.500 & $3.41\times10^{16}$ \\
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync2} & 807 & $2.68\times10^{37}$ & 7.923 & $1.29\times10^{54}$ \\
+    \texttt{eth\_\allowbreak ll\_\allowbreak sync2\_\allowbreak byp} & 819 & $9.44\times10^{37}$ & none & none \\
+    \texttt{nic\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 2366 & $1.37\times10^{57}$ & 3.558 & $7.02\times10^{16}$ \\
+    \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 2501 & $1.39\times10^{33}$ & 3.458 & $1.59\times10^{16}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The one-flop receive pointers of both NIC builds have a worst settling time of about 3.5 ns, which gives an MTBF of $10^{16}$ years and more, against the requirement of 1000 years.
+The 3.2 ns bound on the post-flop path is what produces this.
+Vivado's own figure for the PCIe NIC is lower than for the JTAG NIC ($10^{33}$ against $10^{57}$ years).
+Its \file{mtbf.rpt} was written from the placed design, not the routed one (the report header says \texttt{Design State : Fully Placed}), so it uses estimated rather than routed delays; whether that explains the whole difference was not investigated.
+Both figures are far above any requirement.
+
+\section{Evidence from the board}\label{sec:ver-evidence}
+
+The logs in \file{docs/evidence/} are captured output of the board tests, with the date, the loading method and the build variant.
+The two bring-up logs described here were run on 2026-12-09 on the JTAG target of the card, loaded over JTAG with a 6 MHz TCK (the JTAG clock), volatile configuration only.
+The third, \file{port0\_duplex\_jtag.log}, is the JTAG NIC trading against the exchange daemon, and \cref{ch:captures} reads it together with its capture.
+The WNS values that \file{latency\_loop.log} quotes for the builds it loaded are 0.382, 0.213 and 0.218 ns for \texttt{sync2}, \texttt{sync2\_byp} and \texttt{sync1\_byp}.
+The current reports in \cref{tab:ver-timing} give 0.253, 0.213 and 0.135 ns: \texttt{sync2} and \texttt{sync1\_byp} have been rebuilt since, and \texttt{sync2\_byp} has not.
+
+\subsection{Bring-up: line-rate link test in PMA loopback}
+
+\file{docs/evidence/eth\_ll\_bringup.log} holds the output of \cmd{make hw-eth-ll} for three variants.
+The test puts each transceiver in near-end PMA loopback, so each cage receives its own transmission.
+In that mode the transceiver's physical medium attachment (PMA), the serialiser and deserialiser, feeds its own serial transmit signal back into its receiver inside the chip, so the test needs no cable and no module.
+A frame generator on each cage sends frames of several lengths at line rate, and a checker counts good frames, bad frames and sequence errors.
+Each variant passes the following checks, in this order:
+
+\begin{enumerate}
+  \item the register block identity reads \hex{41533032} (``AS02'') and the design word identifies buffers used (\hex{4531304C}) or bypassed (\hex{45313042});
+  \item the transceiver PLL locks and reset completes (status \hex{0003f337});
+  \item block lock is set on both cages;
+  \item the receive clock crossing has not overflowed after reset;
+  \item frames of 60, 61, 64, 67, 1514 and 9000 bytes are sent at line rate on both cages with zero bad frames and zero sequence errors;
+  \item the clock crossing has not overflowed under traffic;
+  \item with the receive polarity inverted, no frame is accepted.
+\end{enumerate}
+
+\Cref{tab:ver-bringup} lists the first variant (two-flop synchroniser, transceiver buffers used).
+The counts are those of SFP0, and SFP1 sent and received exactly the same number of each.
+The rate column is the log's own figure for the frames sent in the test interval.
+
+\begin{table}[tbp]
+  \centering
+  \caption[Link test in PMA loopback]{Link test in PMA loopback, two-flop synchroniser, buffers used, SFP0 (\file{docs/evidence/eth\_ll\_bringup.log}).}
+  \label{tab:ver-bringup}
+  \begin{tabular}{@{}rrrrr@{}}
+    \toprule
+    Frame size (bytes) & Frames sent & Frames good & Frames bad & Rate (Gb/s) \\
+    \midrule
+    60 & 42\,694\,171 & 42\,694\,171 & 0 & 9.56 \\
+    61 & 42\,690\,669 & 42\,690\,669 & 0 & 9.68 \\
+    64 & 42\,684\,545 & 42\,684\,545 & 0 & 10.02 \\
+    67 & 39\,124\,033 & 39\,124\,033 & 0 & 9.49 \\
+    1514 & 2\,433\,590 & 2\,433\,590 & 0 & 9.98 \\
+    9000 & 417\,074 & 417\,074 & 0 & 10.04 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+With the receive polarity inverted, the cage sent 814\,204 frames, accepted none, and counted 1\,628\,408 bad.
+The other two variants (one flop with buffers used, and two flops with buffers bypassed) pass the same checks.
+
+\subsection{Loop latency}
+
+\file{docs/evidence/latency\_loop.log} holds the output of \cmd{make hw-eth-ll-latency} for three variants.
+The latency of a frame is the number of 6.206 ns cycles from its start block leaving the MAC to its start block arriving out of the receive clock crossing.
+The phase between the transmit clock and the recovered clock changes at every transceiver reset, so each variant runs over 20 resets, each with minimum-size frames at line rate.
+\Cref{tab:ver-latloop} gives the results for SFP0.
+
+\begin{table}[tbp]
+  \centering
+  \caption[Loop latency through the transceivers]{Loop latency through the transceivers in near-end PMA loopback, SFP0, 20 resets (\file{docs/evidence/latency\_loop.log}). Cycles are 6.206 ns.}
+  \label{tab:ver-latloop}
+  \small
+  \begin{tabular}{@{}llrrrrl@{}}
+    \toprule
+    Buffers & Sync. & Samples & Min & Mean & Max & Time, min / mean / max (ns) \\
+    \midrule
+    used & 2 flops & 143\,535\,807 & 20 & 21.655 & 23 & 124.1 / 134.4 / 142.7 \\
+    bypassed & 2 flops & 143\,827\,314 & 14 & 14.544 & 16 & 86.9 / 90.3 / 99.3 \\
+    bypassed & 1 flop & 143\,485\,452 & 13 & 13.542 & 14 & 80.7 / 84.0 / 86.9 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+The distribution is narrow because the only variable is the phase between two clocks of the same frequency.
+For the best variant the histogram of SFP0 is 13 cycles for 65\,691\,132 frames and 14 cycles for 77\,794\,320, and the per-run minimum is 13 in 19 of 20 runs.
+Bypassing the transceiver buffers saves 7.1 cycles (the mean falls from 21.655 to 14.544), and removing the second synchroniser flop saves one more cycle (from 14.544 to 13.542).
+The log also lists SFP1, which has the same minimum in each variant and a mean within 0.18 cycles of SFP0.
+
+The same loop in simulation with a one-cycle wire takes 8 to 10 cycles (\file{docs/mac.md}), so the two transceivers account for about 7 cycles (43 ns) with the buffers bypassed, each within a cycle.
+\Cref{ch:overview} uses these measured figures.
+A wire-to-wire measurement over a cable self-loop, which would also include the transmit driver and the receive front end, is not measured: it waits for a cable (\file{README.md}).
+
+\subsection{What the evidence does not show}
+
+The two bring-up logs cover the bring-up design in loopback.
+The full NIC has run against external traffic only over JTAG, at under 1~KB/s of host traffic (about 5~ms per 32-bit register access, \cref{ch:captures}), and the PCIe design has not run in a slot (\file{docs/nic.md}, \file{README.md}).
+The tick-to-trade latency on hardware is not measured, because the trigger is not yet in the RTL.
+The simulated budget of \cref{tab:ver-limits} is therefore the only figure for it.

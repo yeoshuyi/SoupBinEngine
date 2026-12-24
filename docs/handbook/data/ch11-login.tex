@@ -1,0 +1,38 @@
+\begingroup\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}r l l p{5.4cm}@{}}
+\caption{SoupBinTCP login request (frame 1143).}\label{tab:cap-login}\\
+\toprule Off & Bytes & Field & Value \\ \midrule \endfirsthead
+\toprule Off & Bytes & Field & Value \\ \midrule \endhead
+\bottomrule \endfoot
+0 & \texttt{b4 96 91 16 fd a0} & Destination MAC & b4:96:91:16:fd:a0 (exchange X520) \\
+6 & \texttt{02 53 42 45 00 02} & Source MAC & 02:53:42:45:00:02 (card port 0) \\
+12 & \texttt{08 00} & EtherType & 0x0800 (IPv4) \\
+14 & \texttt{45} & Version, IHL & 0x45 (IPv4, 5 words) \\
+15 & \texttt{00} & DSCP, ECN & 0x00 \\
+16 & \texttt{00 59} & Total length & 89 \\
+18 & \texttt{00 02} & Identification & 0x0002 (2) \\
+20 & \texttt{40 00} & Flags, fragment & 0x4000 (DF) \\
+22 & \texttt{40} & TTL & 64 \\
+23 & \texttt{06} & Protocol & 6 (TCP) \\
+24 & \texttt{26 87} & Header checksum & 0x2687 (verifies) \\
+26 & \texttt{0a 0a 00 02} & Source IP & 10.10.0.2 \\
+30 & \texttt{0a 0a 00 01} & Destination IP & 10.10.0.1 \\
+34 & \texttt{b0 a5} & Source port & 45221 \\
+36 & \texttt{0f a0} & Destination port & 4000 \\
+38 & \texttt{a3 a3 1d 52} & Sequence number & 2745376082 (0xa3a31d52) \\
+42 & \texttt{93 b8 1f 66} & Acknowledgement & 2478317414 (0x93b81f66) \\
+46 & \texttt{50} & Data offset & 5 (20 bytes) \\
+47 & \texttt{18} & Flags & 0x18 (ACK+PSH) \\
+48 & \texttt{ff ff} & Window & 65535 \\
+50 & \texttt{79 63} & Checksum & 0x7963 (verifies) \\
+52 & \texttt{00 00} & Urgent pointer & 0 \\
+54 & \texttt{00 2f} & Packet length & 47 (type byte plus payload) \\
+56 & \texttt{4c} & Packet type & "L" \\
+57 & \texttt{43 41 52 44 30 31} & username & "CARD01" \\
+63 & \texttt{70 77 20 20 20 20 20 20} & password & "pw" + 8 spaces \\
+ & \texttt{20 20} &  &  \\
+73 & \texttt{20 $\times$ 10} & requested\_session & 10 spaces \\
+83 & \texttt{20 20 20 20 20 20 20 20} & requested\_sequence\_number & 1 (right-justified, space padded) \\
+ & \texttt{20 20 20 20 20 20 20 20} &  &  \\
+ & \texttt{20 20 20 31} &  &  \\
+\end{longtable}\endgroup

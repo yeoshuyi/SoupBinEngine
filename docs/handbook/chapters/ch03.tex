@@ -1,0 +1,842 @@
+\chapter{The low-latency Ethernet MAC}\label{ch:mac}
+
+The MAC (media access control) is the layer that knows what an Ethernet frame is.
+The PCS of \cref{ch:phy} delivers 66-bit blocks.
+The MAC finds the frames in them, checks their integrity and presents them to the rest of the chip as a stream of bytes.
+In the other direction it wraps a stream of bytes into a frame with preamble, padding, check sequence and inter-frame gap.
+This chapter first teaches the frame, then describes the modules of \file{rtl/l0\_\allowbreak{}eth/} that implement it, and finally compares their latency with the BSP's stock MAC.
+
+\section{The Ethernet frame}\label{sec:mac-frame}
+
+\subsection{Fields on the wire}\label{sec:mac-fields}
+
+An Ethernet frame is a sequence of bytes with a fixed header, a payload of variable length and a check sequence.
+\Cref{fig:mac-frame} shows the frame as it appears on the wire, one byte per column.
+Bytes are sent in the order shown, and within each byte the least significant bit goes first.
+
+\begin{figure}[ht]
+\centering
+\footnotesize
+\begin{bytefield}[bitwidth=0.11\textwidth]{8}
+  \bitheader{0-7} \\
+  \bitbox{7}{Preamble: seven bytes \texttt{55}} \bitbox{1}{SFD \texttt{D5}} \\
+  \bitbox{6}{Destination MAC} \bitbox{2}{Source MAC, bytes 0--1} \\
+  \bitbox{4}{Source MAC, bytes 2--5} \bitbox{2}{EtherType} \bitbox{2}{Payload} \\
+  \bitbox{8}{Payload, 46 to 1500 bytes, padded with zeros to 46} \\
+  \bitbox{4}{FCS (CRC-32)} \bitbox{4}{inter-frame gap, 12 byte times} \\
+\end{bytefield}
+\caption{An Ethernet frame on the wire, eight bytes per row. The preamble and start-frame delimiter (SFD) are not part of the frame as the MAC hands it on. The FCS covers the destination MAC to the end of the payload. The inter-frame gap is 12 byte times of idle line.}
+\label{fig:mac-frame}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\caption{Fields of an Ethernet II frame.}
+\label{tab:mac-fields}
+\begin{tabularx}{\textwidth}{@{}lrX@{}}
+\toprule
+Field & Bytes & Meaning \\
+\midrule
+Preamble & 7 & \hex{55} repeated. Alternating bits for a receiver to lock on; the 10GBASE-R PCS does not need it but keeps it for compatibility. \\
+SFD & 1 & Start-frame delimiter \hex{D5}. The first byte of the frame follows. \\
+Destination MAC & 6 & Who the frame is for. Bit 0 of the first byte set means a group (multicast or broadcast) address; \texttt{FF:FF:FF:FF:FF:FF} is broadcast. \\
+Source MAC & 6 & Who sent it. \\
+EtherType & 2 & What the payload is. \hex{0800} is IPv4, \hex{0806} is ARP. Values of 1500 and below are instead a length, in the older IEEE 802.3 format; EtherTypes start at 1536 (\hex{0600}). \\
+Payload & 46--1500 & The data. A shorter payload is padded with zero bytes to 46. \\
+FCS & 4 & Frame check sequence, a CRC-32 over destination to payload. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Three sizes matter.
+The \emph{minimum frame} is 64 bytes from destination MAC to FCS, which is 14 bytes of header, 46 of payload and 4 of FCS.
+A sender pads shorter payloads with zeros.
+The MAC of this design pads to 60 bytes before the FCS (\texttt{MIN\_\allowbreak{}BYTES = 60} in \module{eth\_\allowbreak{}tx\_\allowbreak{}frame}).
+The \emph{standard maximum} is 1518 bytes (1522 with a VLAN tag).
+The 10GbE bring-up in this repository also exchanges 9000-byte frames, so the receive path imposes no limit near 1518; \cref{sec:mac-deframe} gives its real bound.
+The \emph{gap} between frames is at least 12 byte times of idle line.
+The MAC counts frame bytes from the destination MAC; the preamble and the gap are overhead of the line.
+
+\begin{primer}[Frame length conventions]
+Two lengths are in common use.
+One includes the 4 FCS bytes and the other does not.
+A ``64-byte frame'' in the standard includes the FCS.
+This book says ``including FCS'' or ``before the FCS'' whenever it matters, and the repository's comments do the same.
+\end{primer}
+
+\subsection{Cost on the line}\label{sec:mac-wire}
+
+A minimum frame occupies $8+64+12=84$ byte times on the wire: preamble and SFD, the frame, and the gap.
+That is 672 bit times, or \qty{67.2}{\nano\second} at 10 Gb/s.
+The highest frame rate is therefore $10^{10}/672=14.88$ million frames per second.
+A trading link rarely approaches it, but the receive path is built to take frames back to back, and the bring-up test sends minimum-size frames with no pause between them (\cref{sec:phy-loopback}).
+
+\subsection{The frame check sequence}\label{sec:mac-fcs}
+
+The FCS is a 32-bit cyclic redundancy check.
+It detects every burst error up to 32 bits long, and it misses a random corruption with probability $2^{-32}$.
+Ethernet defines it by the generator polynomial
+\begin{equation}
+  G(x)=x^{32}+x^{26}+x^{23}+x^{22}+x^{16}+x^{12}+x^{11}+x^{10}+x^{8}+x^{7}+x^{5}+x^{4}+x^{2}+x+1,
+\end{equation}
+which is \hex{04C11DB7} written without the leading $x^{32}$.
+The calculation, step by step:
+\begin{enumerate}
+\item Start a 32-bit register at all ones, \hex{FFFFFFFF}.
+\item Feed the frame, byte by byte, from the destination MAC to the last payload byte, \emph{least significant bit first}.
+  This ordering is called reflected, and it makes the software and hardware shift to the right.
+  The reflected form of the polynomial is \hex{EDB88320}.
+\item After the last byte, invert every bit of the register.
+  The result is the FCS.
+\item Send it on the wire least significant byte first.
+\end{enumerate}
+
+For one input bit the update is a shift with a conditional XOR: shift the register right by one bit, XOR in \hex{EDB88320} if the bit shifted out differs from the input bit.
+For a byte, the register is first XORed with the byte and then shifted eight times.
+The standard check value is that the string \texttt{123456789} gives an FCS of \hex{CBF43926}; the register before the final inversion holds \hex{340BC6D9}.
+
+The receiver uses a shortcut.
+If it feeds the whole frame \emph{including the FCS} through the same register, without a final inversion, the register ends at the constant \hex{DEBB20E3} for every correct frame.
+This constant is the \emph{residue}.
+The receiver does not need to extract the FCS and compare: it compares the register to the residue.
+\module{eth\_\allowbreak{}rx\_\allowbreak{}fcs} does exactly this (\texttt{CRC\_\allowbreak{}RESIDUE}).
+
+\paragraph{The example frame.}
+The 60-byte frame of \cref{sec:phy-example} has an FCS of \hex{0DC7076C}.
+On the wire the bytes are \hex{6C}, \hex{07}, \hex{C7}, \hex{0D}.
+Fed through the register with the FCS, the 64 bytes leave the register at \hex{DEBB20E3}.
+(The check was done with a software CRC-32, whose output is the complement of the register: \hex{2144DF1C}.)
+
+\subsection{A parallel CRC}\label{sec:mac-crcpar}
+
+The data path carries 8 bytes per cycle, so the CRC must absorb 64 bits per cycle.
+A bit-serial loop does not fit in one cycle.
+The key fact is that the CRC update is \emph{linear over GF(2)}.
+The new register is a XOR of a function of the old register and a function of the data, and each of those is itself a XOR of input bits.
+So each of the 32 output bits is a fixed XOR of some subset of the 32 register bits and the 64 data bits.
+The subsets are the rows of a constant $32\times96$ binary matrix.
+
+The BSP supplies the module \module{bsp\_\allowbreak{}crc32\_\allowbreak{}word}, which the MAC reuses.
+It builds that matrix at elaboration time by running the bit-serial function on each input bit alone, and then makes each output bit one XOR reduction.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The CRC matrix and its use (\file{bsp/lib/rtl/bsp\_crc32\_word.sv}).},label=lst:mac-crc]
+function automatic logic [31:0] crc_serial(input logic [IN_W-1:0] x);
+    logic [31:0] c;
+    c = x[31:0];
+    for (int i = 0; i < DATA_W / 8; i++) begin
+        c = c ^ {24'd0, x[32 + 8*i +: 8]};
+        for (int b = 0; b < 8; b++) begin
+            c = c[0] ? (c >> 1) ^ 32'hEDB8_8320 : c >> 1;
+        end
+    end
+    return c;
+endfunction
+...
+always_comb begin
+    for (int j = 0; j < 32; j++) begin
+        crc_out[j] = ^({data, crc_in} & MAP[j]);
+    end
+end
+\end{lstlisting}
+
+The module has no final inversion and takes the register in, so it can continue a CRC across beats.
+Evaluating the matrix from the same function gives the size of the logic.
+For a 64-bit update each output bit XORs between 34 and 52 of the 96 inputs (44.4 on average); for an 8-bit update, between 3 and 14 of the 40 inputs.
+A LUT takes six inputs, so each bit becomes a small tree of LUTs, a few levels deep, rather than a chain of 64 steps.
+The MAC instantiates the module for 64 bits and for every shorter width from 8 to 64 bits in steps of 8, because the last beat of a frame has 1 to 8 valid bytes.
+
+\subsection{Gap and the deficit idle count}\label{sec:mac-ifg}
+
+After a frame the line carries idle characters for at least 12 byte times.
+In the 64b/66b code a frame can end in any byte of a block, so the gap is not a multiple of 8 bytes.
+A frame may start only in lane 0 or lane 4 (the two starts of the block code), so a sender that always rounded the gap up to the next start lane would make the average gap longer than 12.
+The standard therefore lets the sender shorten a gap by up to three bytes after an earlier gap was longer, provided the average stays at 12.
+This mechanism is the \emph{deficit idle count}.
+
+This design does not use it.
+The transmitter always starts a frame in lane 0 and keeps at least 12 bytes of gap.
+After a terminate block that carries $k$ frame bytes, the terminate block itself supplies $8-k$ bytes of gap (the terminate character and idles) and every idle block adds 8.
+\module{eth\_\allowbreak{}tx\_\allowbreak{}frame} computes the number of idle blocks owed:
+
+\begin{lstlisting}[language=SystemVerilog,caption={Idle blocks owed after a terminate block (\file{eth\_tx\_frame.sv}).},label=lst:mac-gap]
+function automatic logic [1:0] gap_blocks(input logic [2:0] k);
+    return k <= 3'd4 ? 2'd1 : 2'd2;
+endfunction
+\end{lstlisting}
+
+With $k\le4$ the terminate block gives $8-k\ge4$ bytes and one idle block adds 8, for at least 12.
+With $k\ge5$ the terminate block gives $8-k\ge1$ byte, and two idle blocks add 16, for at least 17.
+The cost is up to 7 bytes of gap more than the minimum for some frame lengths, a few percent of the line rate with minimum-size frames and nothing a trading flow would notice.
+The receiver accepts both start lanes because other devices on the wire may use lane 4.
+
+\subsection{From frame to blocks}\label{sec:mac-blocks}
+
+The PCS maps the frame onto 66-bit blocks (\cref{sec:phy-block}).
+The rule has three parts.
+\begin{itemize}
+\item A \emph{start} block carries the start character and the preamble.
+  It is in lane 0 (block type \hex{78}: the start character is lane 0, and lanes 1--7 carry six preamble bytes and the SFD) or in lane 4 (type \hex{33}: the start is lane 4, and lanes 5--7 carry preamble bytes; the next block's first four bytes carry the rest).
+\item After a lane-0 start, the first frame byte (the destination MAC, byte 0) is lane 0 of the \emph{next} block.
+  After a lane-4 start, it is lane 4 of the next block.
+\item The frame's bytes fill data blocks of eight bytes each.
+  The last block is a \emph{terminate} block whose type says how many frame bytes it holds, 0 to 7, as in \cref{tab:phy-types}.
+  If the frame length is a multiple of 8 and the frame started in lane 0, the terminate block holds 0 bytes (\hex{87}).
+\end{itemize}
+
+\Cref{fig:mac-blocks} shows both start lanes.
+For a lane-4 start, every byte of the frame is shifted by 4 positions in its block, and a frame of $L$ bytes ends in lane $(4+L)\bmod 8$.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=0.36cm,y=0.6cm,font=\tiny]
+  % lane-0 start
+  \node[anchor=west,font=\footnotesize] at (0,3.9) {Start in lane 0};
+  \foreach \b/\txt in {0/start,1/data,2/data,3/data,4/terminate} {
+    \foreach \l in {0,...,7} {\draw (\b*8.8+\l,2.4) rectangle +(1,0.8);}
+    \node at (\b*8.8+4,3.4) {block \b: \txt};
+  }
+  \node at (0.5,2.8) {S}; \foreach \l in {1,...,6} \node at (\l+0.5,2.8) {55};
+  \node at (7.5,2.8) {D5};
+  \foreach \b/\o in {1/0,2/8,3/16} {
+    \foreach \l in {0,...,7} \node at (\b*8.8+\l+0.5,2.8) {\the\numexpr\l+\o\relax};
+  }
+  \foreach \l in {0,1,2} \node at (35.2+\l+0.5,2.8) {\the\numexpr\l+24\relax};
+  \node at (35.2+3.5,2.8) {T}; \foreach \l in {4,...,7} \node at (35.2+\l+0.5,2.8) {I};
+  % lane-4 start
+  \node[anchor=west,font=\footnotesize] at (0,1.5) {Start in lane 4};
+  \foreach \b in {0,1,2,3,4} {
+    \foreach \l in {0,...,7} {\draw (\b*8.8+\l,0) rectangle +(1,0.8);}
+  }
+  \foreach \l in {0,...,3} \node at (\l+0.5,0.4) {I};
+  \node at (4.5,0.4) {S}; \foreach \l in {5,6,7} \node at (\l+0.5,0.4) {55};
+  \foreach \l in {0,...,2} \node at (8.8+\l+0.5,0.4) {55};
+  \node at (8.8+3.5,0.4) {D5};
+  \foreach \l in {4,...,7} \node at (8.8+\l+0.5,0.4) {\the\numexpr\l-4\relax};
+  \foreach \b/\o in {2/4,3/12} {
+    \foreach \l in {0,...,7} \node at (\b*8.8+\l+0.5,0.4) {\the\numexpr\l+\o\relax};
+  }
+  \foreach \l in {0,1} \node at (35.2+\l+0.5,0.4) {\the\numexpr\l+20\relax};
+  \node at (35.2+2.5,0.4) {T}; \foreach \l in {3,...,7} \node at (35.2+\l+0.5,0.4) {I};
+  \node[anchor=west] at (0,-0.6) {Numbers are frame byte indices; S = start, T = terminate, I = idle.};
+\end{tikzpicture}
+\caption{A frame laid into blocks by start lane. The lane-4 row shifts every frame byte by four lanes. The first frame ends after 27 bytes (terminate in lane 3), the second after 22 (terminate in lane 2).}
+\label{fig:mac-blocks}
+\end{figure}
+
+\section{Overview of the MAC in this design}\label{sec:mac-overview}
+
+The stock MAC of the BSP converts blocks to the 64-bit XGMII interface and then runs a MAC on that.
+That costs a decoder register and a MAC that holds every word until the FCS verdict is known.
+This design drops both.
+Framing reads the block type directly, and the FCS check runs beside the data instead of in front of it.
+\Cref{fig:mac-overview} shows the modules.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,minimum width=2.3cm,minimum height=0.85cm,align=center,font=\footnotesize},
+  >=Stealth]
+  % receive
+  \node[box,fill=yellow!20] (cdc) {\module{eth\_\allowbreak{}rx\_\allowbreak{}cdc}\\blocks, \sig{clk}};
+  \node[box,fill=blue!8,right=0.9cm of cdc] (df) {\module{eth\_\allowbreak{}rx\_\allowbreak{}deframe}\\\scriptsize incl.\ \module{eth\_\allowbreak{}rx\_\allowbreak{}blocktype}};
+  \node[box,fill=blue!8,above right=0.15cm and 1.3cm of df,minimum width=2.6cm] (fcs) {\module{eth\_\allowbreak{}rx\_\allowbreak{}fcs}\\\scriptsize verdict};
+  \node[box,fill=blue!8,below right=0.15cm and 1.3cm of df,minimum width=2.6cm] (st) {\module{eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs}\\\scriptsize store-and-forward};
+  \draw[->] (cdc) -- (df);
+  \draw[->] (df.east) -- ++(0.5,0) |- (fcs.west);
+  \draw[->] (df.east) -- ++(0.5,0) |- (st.west);
+  \draw[->] (fcs.south) -- (st.north) node[midway,right,font=\tiny] {\sig{fcs\_\allowbreak{}valid}, \sig{fcs\_\allowbreak{}bad}};
+  \node[font=\scriptsize,right=0.2cm of fcs] {side band};
+  \node[font=\scriptsize,align=left,right=0.2cm of st] {frame without FCS,\\\sig{tuser} = bad};
+  \node[font=\scriptsize,above=0.1cm of df] {early view, \sig{sof}};
+  % transmit
+  \node[box,fill=blue!8,below=2.2cm of cdc] (tf) {\module{eth\_\allowbreak{}tx\_\allowbreak{}frame}\\\scriptsize AXI-S to blocks};
+  \node[box,fill=green!10,right=0.9cm of tf] (ts) {\module{eth\_\allowbreak{}tx\_\allowbreak{}scramble}};
+  \node[box,fill=green!10,right=0.9cm of ts] (tg) {\module{eth\_\allowbreak{}tx\_\allowbreak{}gearbox}};
+  \draw[<-] (tf.west) -- ++(-0.7,0) node[left,font=\scriptsize] {AXI-S};
+  \draw[->] (tf) -- (ts); \draw[->] (ts) -- (tg);
+  \draw[->] (tg.east) -- ++(0.7,0) node[right,font=\scriptsize] {words};
+  \node[font=\scriptsize,above=0.35cm of ts] {\module{eth\_\allowbreak{}tx\_\allowbreak{}ll}};
+\end{tikzpicture}
+\caption{The MAC modules. Receive blocks arrive from the clock crossing of \cref{ch:phy}. \module{eth\_\allowbreak{}rx\_\allowbreak{}fcs} and \module{eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs} both take the deframer's aligned stream, FCS bytes included. \module{eth\_\allowbreak{}rx\_\allowbreak{}ll} wraps the receive modules from the gearbox to \module{eth\_\allowbreak{}rx\_\allowbreak{}fcs}; \module{eth\_\allowbreak{}mac\_\allowbreak{}pcs\_\allowbreak{}ll} instantiates \module{eth\_\allowbreak{}rx\_\allowbreak{}ll} and \module{eth\_\allowbreak{}tx\_\allowbreak{}ll}. \module{eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs} is instantiated beside the MAC by its users (\file{rtl/nic/nic\_\allowbreak{}port.sv}, \file{rtl/board/eth\_\allowbreak{}ll\_\allowbreak{}test\_\allowbreak{}port.sv}).}
+\label{fig:mac-overview}
+\end{figure}
+
+\paragraph{The AXI-Stream conventions.}
+Both directions present frames as AXI4-Stream with a 64-bit \sig{tdata}, an 8-bit \sig{tkeep}, \sig{tvalid}, \sig{tlast} and a one-bit \sig{tuser}.
+Byte 0 of the frame is bits 7:0 of the first beat.
+\sig{tkeep} is all ones except on the last beat, where it is contiguous from bit 0.
+The meaning of \sig{tuser} is different in the two directions and is the subject of \cref{sec:mac-cutthrough}.
+
+\begin{primer}[AXI4-Stream in one paragraph]
+A producer drives \sig{tdata} and raises \sig{tvalid}.
+A consumer raises \sig{tready} when it can take the beat.
+The transfer happens in a cycle where both are high.
+\sig{tlast} marks the final beat of a frame, and \sig{tkeep} marks which bytes of the beat are valid, which only matters on the last beat.
+\sig{tuser} is a sideband with a meaning fixed by the design.
+The receive side of this MAC has no \sig{tready}: the line cannot be stopped, so the consumer must always keep up.
+The transmit side does have \sig{tready}, because the framer must hold back for the preamble, padding and the gearbox pause.
+\end{primer}
+
+\section{The receive path}\label{sec:mac-rx}
+
+\subsection{Block type decode: \module{eth\_\allowbreak{}rx\_\allowbreak{}blocktype}}\label{sec:mac-blocktype}
+
+The first module is pure combinational logic: no register, no latency.
+It reads the sync header and the type byte of a descrambled block and classifies it.
+Its outputs are:
+
+\begin{description}
+\item[\sig{is\_\allowbreak{}data}] a data block;
+\item[\sig{is\_\allowbreak{}start0}] a lane-0 start (\hex{78});
+\item[\sig{is\_\allowbreak{}start4}] a lane-4 start (\hex{33} or \hex{66});
+\item[\sig{is\_\allowbreak{}term}, \sig{term\_\allowbreak{}n}] a terminate and the count of frame bytes before it, 0 to 7;
+\item[\sig{is\_\allowbreak{}bad}] an invalid sync header, or an unknown block type;
+\item[\sig{bytes}] the block's frame bytes, lane $i$ in bits $8i+7:8i$.
+\end{description}
+
+Other control blocks (idles \hex{1E}, and the ordered sets \hex{2D}, \hex{4B}, \hex{55}) set none of the flags.
+They are not errors, and the receiver ignores them.
+\sig{bytes} is the payload for a data block and the payload shifted down past the type byte for a terminate block, because the terminate block's data bytes start in bits 15:8.
+A single 2:1 multiplexer does this.
+
+\begin{lstlisting}[language=SystemVerilog,caption={Terminate decode in \module{eth\_rx\_blocktype} (\file{rtl/l0\_eth/eth\_rx\_blocktype.sv}).},label=lst:mac-blocktype]
+if (ctrl) begin
+    unique case (block_type)
+        8'h78:        is_start0 = 1'b1;
+        8'h33, 8'h66: is_start4 = 1'b1;
+        8'h87: begin is_term = 1'b1; term_n = 3'd0; end
+        8'h99: begin is_term = 1'b1; term_n = 3'd1; end
+        8'hAA: begin is_term = 1'b1; term_n = 3'd2; end
+        8'hB4: begin is_term = 1'b1; term_n = 3'd3; end
+        8'hCC: begin is_term = 1'b1; term_n = 3'd4; end
+        8'hD2: begin is_term = 1'b1; term_n = 3'd5; end
+        8'hE1: begin is_term = 1'b1; term_n = 3'd6; end
+        8'hFF: begin is_term = 1'b1; term_n = 3'd7; end
+        8'h1E, 8'h2D, 8'h4B, 8'h55: ;
+        default:      is_bad = 1'b1;
+    endcase
+end
+bytes = is_data ? payload : {8'h00, payload[63:8]};
+\end{lstlisting}
+
+The terminate type encodes the byte count directly, so no counter or length register is needed.
+The test \file{tb/l0\_\allowbreak{}eth/test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}blocktype.py} checks it against the encoder model of the standard for data blocks, both starts, every terminate lane, idles and ordered sets, and invalid headers and unknown types.
+
+\subsection{Framing: \module{eth\_\allowbreak{}rx\_\allowbreak{}deframe}}\label{sec:mac-deframe}
+
+\module{eth\_\allowbreak{}rx\_\allowbreak{}deframe} is the heart of the receive MAC.
+It tracks whether a frame is open and produces two views of every frame, both without waiting for the FCS.
+
+\paragraph{The early view.}
+\sig{early\_\allowbreak{}valid}, \sig{early\_\allowbreak{}bytes} and the signals around them are combinational from the block that arrives in this cycle plus a few registered frame-context bits.
+They present the frame bytes of the block in the \emph{same cycle} the block comes out of the clock crossing.
+Lane $i$ of \sig{early\_\allowbreak{}bytes} is frame byte
+\[
+  8\times\texttt{early\_\allowbreak{}blk}+i-4\times\texttt{early\_\allowbreak{}shift},
+\]
+where \sig{early\_\allowbreak{}blk} counts the data blocks since the start (a 12-bit saturating counter) and \sig{early\_\allowbreak{}shift} is 1 for a lane-4 start.
+\sig{early\_\allowbreak{}prev} holds the previous block's bytes, so a field of up to 9 bytes that ends in this block is visible in \texttt{\{early\_\allowbreak{}bytes, early\_\allowbreak{}prev\}}.
+The hot path of \cref{ch:t2t} reads this view to compare a few bytes while the frame is still arriving.
+\sig{early\_\allowbreak{}last} and \sig{early\_\allowbreak{}n} mark a terminate block and its byte count.
+
+\paragraph{The aligned stream.}
+\sig{m\_\allowbreak{}axis\_\allowbreak{}*} is a conventional AXI-Stream with the frame aligned to lane 0 and \emph{including its 4 FCS bytes}.
+It is registered, so beat $k$ appears one cycle after block $k$ of a lane-0 frame.
+For a lane-4 frame the frame data is split across two blocks.
+Beat $k$ is the upper half of block $k$ and the lower half of block $k+1$, so it can only be formed after block $k+1$ and is sent one block later than for a lane-0 start.
+The early view has no such delay because it needs no repacking.
+The last beat is marked by \sig{tlast}.
+When a frame ends exactly on a block boundary the last beat is a \emph{null beat}: \sig{tkeep} is zero and \sig{tlast} is high, which the FCS stages treat as a beat with no bytes.
+
+\Cref{fig:mac-deftiming} shows the timing for the two start lanes.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1.0cm,y=0.75cm,font=\scriptsize]
+  \foreach \c in {0,...,8} {
+    \draw[gray!40] (\c,-6.6) -- (\c,1.3);
+    \node at (\c+0.5,1.0) {\c};
+  }
+  \node[anchor=east] at (0,1.0) {cycle};
+  % lane 0
+  \node[anchor=east] at (0,0) {input block};
+  \foreach \c/\t in {0/S,1/D0,2/D1,3/D2,4/T} \node[draw,fill=green!10,minimum width=0.9cm,minimum height=0.5cm] at (\c+0.5,0) {\t};
+  \node[anchor=east] at (0,-1) {lane 0: beats};
+  \foreach \c/\t in {2/b0,3/b1,4/b2,5/b3} \node[draw,fill=blue!8,minimum width=0.9cm,minimum height=0.5cm] at (\c+0.5,-1) {\t};
+  \node[anchor=east] at (0,-2) {early view};
+  \foreach \c/\t in {1/D0,2/D1,3/D2,4/T} \node[draw,fill=orange!15,minimum width=0.9cm,minimum height=0.5cm] at (\c+0.5,-2) {\t};
+  % lane 4
+  \node[anchor=east] at (0,-3.6) {input block};
+  \foreach \c/\t in {0/S,1/D0,2/D1,3/D2,4/T} \node[draw,fill=green!10,minimum width=0.9cm,minimum height=0.5cm] at (\c+0.5,-3.6) {\t};
+  \node[anchor=east] at (0,-4.6) {lane 4: beats};
+  \foreach \c/\t in {3/b0,4/b1,5/b2} \node[draw,fill=blue!8,minimum width=0.9cm,minimum height=0.5cm] at (\c+0.5,-4.6) {\t};
+  \node[anchor=east] at (0,-5.6) {early view};
+  \foreach \c/\t in {1/D0,2/D1,3/D2,4/T} \node[draw,fill=orange!15,minimum width=0.9cm,minimum height=0.5cm] at (\c+0.5,-5.6) {\t};
+\end{tikzpicture}
+\caption{\module{eth\_\allowbreak{}rx\_\allowbreak{}deframe} timing. Input blocks arrive one per cycle (gaps and the gearbox pause not shown). The early view shows a block in the cycle it arrives. The aligned beat for block $k$ of a lane-0 frame comes one cycle later (checked by \file{test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}deframe.py}); for a lane-4 frame it comes one block later still. In the lane-0 example the frame ends at the terminate block and \texttt{b3} carries its last bytes; in the lane-4 example the frame is short, three data blocks, and the last beat leaves one cycle after its terminate block's arrival.}
+\label{fig:mac-deftiming}
+\end{figure}
+
+\paragraph{The lane-4 tail.}
+A lane-4 frame that ends in lanes 5 to 7 of its terminate block has more than 4 bytes still to send there.
+The last beat has to hold the held upper half of the previous block plus all of the terminate block's bytes, which together make more than 8.
+The module sends a full beat first, with \sig{tlast} low, and a \emph{tail beat} of 1 to 3 bytes in the next cycle (the \texttt{tail\_\allowbreak{}pending} register).
+The header says so: ``a lane-4 frame that ends in lanes 5..7 sends its last beat one cycle after its terminate block''.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The terminate branch of \module{eth\_rx\_deframe} (\file{rtl/l0\_eth/eth\_rx\_deframe.sv}).},label=lst:mac-deframe]
+end else if (in_frame && is_term) begin
+    in_frame      <= 1'b0;
+    m_axis_tvalid <= 1'b1;
+    m_axis_tlast  <= 1'b1;
+    if (!shift) begin
+        m_axis_tdata <= bytes;
+        m_axis_tkeep <= keep(32'(term_n));
+    end else if (blk == '0) begin
+        // Fewer than 4 bytes after a lane-4 start: not a frame.
+        m_axis_tkeep <= '0;
+        m_axis_tuser <= 1'b1;
+    end else if (term_n <= 3'd4) begin
+        m_axis_tdata <= {bytes[31:0], held};
+        m_axis_tkeep <= keep(4 + 32'(term_n));
+    end else begin
+        m_axis_tdata <= {bytes[31:0], held};
+        m_axis_tkeep <= '1;
+        m_axis_tlast <= 1'b0;
+        tail_pending <= 1'b1;
+        after_tail   <= 1'b1;
+        tail_data    <= bytes[63:32];
+        tail_n       <= term_n - 3'd4;
+    end
+end
+\end{lstlisting}
+
+\paragraph{Frames that end badly.}
+A MAC must not hand garbage downstream as a good frame.
+\module{eth\_\allowbreak{}rx\_\allowbreak{}deframe} cuts a frame short and marks it with \sig{tuser} on its last beat, with \sig{tkeep} zero (a null beat) when no data remains, in four cases.
+\begin{itemize}
+\item A start block arrives inside a frame (the terminate was lost).
+  The open frame is cut, and the new start begins a new frame in the same cycle.
+\item An invalid sync header, an unknown block type, or any other control block arrives inside a frame.
+\item A lane-4 frame has fewer than 4 bytes after its start, which cannot hold the 4 FCS bytes.
+\item Block lock is lost while a frame is open.
+  A receive reset drops the lock without an invalid block crossing, and the blocks after relock belong to a different frame.
+  The input \sig{lock} is block lock synchronised to the core clock.
+  A frame still open in a cycle with no input block while \sig{lock} is low is cut.
+\end{itemize}
+
+One start is dropped on purpose.
+After a lane-4 frame with a tail beat, a lane-0 start in the very next block would give a gap of 1 to 3 bytes, below the 802.3 minimum.
+Its beats would come too close behind the tail for \module{eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs} (\cref{sec:mac-strip}).
+The deframer drops that start together with its frame and counts it as a bad block, with no \sig{sof}.
+After any other frame that ends normally, the next frame's first beat comes at least 2 cycles after the last beat of the previous.
+
+Two pulses support counters.
+\sig{sof} pulses with every accepted start.
+\sig{bad\_\allowbreak{}block} pulses with every invalid block and every dropped start.
+
+\paragraph{Resources and tests.}
+The module header gives about 250 flip-flops.
+The tests in \file{tb/l0\_\allowbreak{}eth/test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}deframe.py} cover:
+\begin{itemize}
+\item \texttt{frames\_\allowbreak{}early\_\allowbreak{}view\_\allowbreak{}and\_\allowbreak{}latency}: random frames of 60 to 300 bytes from both start lanes, with random input gaps.
+  Every frame byte appears at its position in the early view, and beat $k$ leaves exactly one cycle after block $k$ (lane 0) or $k+1$ (lane 4).
+\item \texttt{every\_\allowbreak{}frame\_\allowbreak{}end\_\allowbreak{}alignment}: frame lengths covering all eight end lanes for both start lanes, back to back.
+\item \texttt{a\_\allowbreak{}start\_\allowbreak{}or\_\allowbreak{}error\_\allowbreak{}inside\_\allowbreak{}a\_\allowbreak{}frame\_\allowbreak{}cuts\_\allowbreak{}it\_\allowbreak{}short}.
+\item \texttt{reset\_\allowbreak{}mid\_\allowbreak{}frame\_\allowbreak{}drops\_\allowbreak{}it} and \texttt{losing\_\allowbreak{}block\_\allowbreak{}lock\_\allowbreak{}cuts\_\allowbreak{}the\_\allowbreak{}frame}.
+\item \texttt{a\_\allowbreak{}start\_\allowbreak{}right\_\allowbreak{}after\_\allowbreak{}a\_\allowbreak{}lane4\_\allowbreak{}tail\_\allowbreak{}is\_\allowbreak{}dropped}: lengths 64 to 71 including FCS, each followed by a lane-0 start in the next block.
+  Exactly the lengths whose remainder modulo 8 is 1, 2 or 3 drop the following frame, and each drop counts as a bad block.
+\end{itemize}
+
+\subsection{The FCS check beside the data: \module{eth\_\allowbreak{}rx\_\allowbreak{}fcs}}\label{sec:mac-fcsrx}
+
+\module{eth\_\allowbreak{}rx\_\allowbreak{}fcs} watches the aligned stream and never holds it.
+It gives one verdict per frame on a side band, a fixed \textbf{2 cycles after the frame's last beat}: \sig{fcs\_\allowbreak{}valid} pulses, and \sig{fcs\_\allowbreak{}bad} says whether the frame is bad.
+A frame is bad if the CRC residue is wrong or if it was cut short (\sig{tuser} on its last beat).
+Verdicts come in frame order, and the consumer pairs them with frames by counting \sig{tlast}.
+
+The module is two pipeline stages so that no cycle has to do a variable-length CRC and a comparison together.
+\begin{description}
+\item[Stage 1] folds every whole beat before the last into the running CRC with the 64-bit network.
+  On the last beat it registers the running CRC, the last beat's data and the number of valid bytes.
+\item[Stage 2] adds the last beat's 1 to 8 bytes with eight networks of widths 8, 16, \dots, 64 bits in parallel, picks the one matching the byte count and compares it with the residue.
+\end{description}
+A null last beat has zero bytes, and \texttt{crc\_\allowbreak{}part[0]} is the running CRC unchanged.
+
+\begin{lstlisting}[language=SystemVerilog,caption={Stage 2 of \module{eth\_rx\_fcs} (\file{rtl/l0\_eth/eth\_rx\_fcs.sv}). The nine candidate CRCs are computed in parallel and the byte count selects one.},label=lst:mac-fcsrx]
+logic [31:0] crc_part [9];
+assign crc_part[0] = f_crc;
+
+for (genvar n = 1; n <= 8; n++) begin : g_part
+    bsp_crc32_word #(.DATA_W(8 * n)) crc_part_i (
+        .crc_in(f_crc), .data(f_data[8*n-1:0]), .crc_out(crc_part[n])
+    );
+end
+
+always_ff @(posedge clk) begin
+    fcs_valid <= f_valid;
+    fcs_bad   <= f_bad || crc_part[f_n] != CRC_RESIDUE;
+    if (rst) fcs_valid <= 1'b0;
+end
+\end{lstlisting}
+
+\Cref{fig:mac-fcstiming} shows the cycle accounting.
+The test \texttt{good\_\allowbreak{}and\_\allowbreak{}bad\_\allowbreak{}frames\_\allowbreak{}two\_\allowbreak{}cycles\_\allowbreak{}after\_\allowbreak{}tlast} sends 300 random frames of 56 to 200 bytes, 30\,\% of them with a corrupted FCS, with gaps in the input, and asserts that every verdict comes exactly 2 cycles after \sig{tlast}.
+\texttt{every\_\allowbreak{}last\_\allowbreak{}beat\_\allowbreak{}length\_\allowbreak{}and\_\allowbreak{}back\_\allowbreak{}to\_\allowbreak{}back} covers lengths 60 to 75 with no gap.
+\texttt{a\_\allowbreak{}cut\_\allowbreak{}frame\_\allowbreak{}is\_\allowbreak{}bad\_\allowbreak{}even\_\allowbreak{}with\_\allowbreak{}a\_\allowbreak{}valid\_\allowbreak{}crc} checks that a frame cut short is bad although its CRC is valid.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=1.15cm,y=0.7cm,font=\scriptsize]
+  \foreach \c in {0,...,6} {\draw[gray!40] (\c,-3.8) -- (\c,0.9); \node at (\c+0.5,0.6) {\c};}
+  \node[anchor=east] at (0,0.6) {cycle};
+  \node[anchor=east] at (0,0) {\sig{m\_\allowbreak{}axis}};
+  \foreach \c/\t in {0/b0,1/b1,2/b2} \node[draw,fill=blue!8,minimum width=1.0cm,minimum height=0.5cm] at (\c+0.5,0) {\t};
+  \node[draw,fill=red!15,minimum width=1.0cm,minimum height=0.5cm] at (3.5,0) {last};
+  \node[anchor=east] at (0,-1.1) {stage 1 regs};
+  \node[draw,fill=gray!15,minimum width=1.0cm,minimum height=0.5cm] at (4.5,-1.1) {\scriptsize \texttt{f\_\allowbreak{}*}};
+  \node[anchor=east] at (0,-2.2) {stage 2 regs};
+  \node[draw,fill=green!15,minimum width=1.0cm,minimum height=0.5cm] at (5.5,-2.2) {\scriptsize verdict};
+  \node[anchor=east] at (0,-3.3) {\sig{fcs\_\allowbreak{}valid}};
+  \draw[thick] (0,-3.55) -- (5,-3.55) -- (5,-3.05) -- (6,-3.05) -- (6,-3.55) -- (7,-3.55);
+  \draw[->,dashed] (3.5,-0.3) -- (4.5,-0.8);
+  \draw[->,dashed] (4.5,-1.4) -- (5.5,-1.9);
+  \draw[<->] (3.5,-4.1) -- (5.5,-4.1) node[midway,below,font=\scriptsize] {2 cycles};
+\end{tikzpicture}
+\caption{Timing of the FCS verdict. The last beat is registered with the running CRC in stage 1 (cycle 4), and the verdict is registered by stage 2 (cycle 5). The verdict is visible in cycle 5, two cycles after the last beat was visible in cycle 3.}
+\label{fig:mac-fcstiming}
+\end{figure}
+
+The module header gives about 140 flip-flops and nine CRC XOR networks, one 64-bit and eight of 8 to 64 bits.
+
+\subsection{Removing the FCS: \module{eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs}}\label{sec:mac-strip}
+
+The aligned stream still carries the 4 FCS bytes.
+Store-and-forward consumers (the host path, checkers) want the frame \emph{without} them, with the verdict as \sig{tuser} on the last beat.
+\module{eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs} does this.
+The hot path does not use it.
+
+The module cuts 4 bytes off the end of a frame whose length it does not know until \sig{tlast}.
+It holds each beat for one cycle, until the next beat shows whether it is the last data beat.
+It then holds the last beat until the verdict arrives.
+\begin{itemize}
+\item \texttt{held}: one full beat waiting for its successor.
+\item \texttt{final\_\allowbreak{}pending}: the frame's last data beat, waiting for the verdict.
+\item \texttt{final\_\allowbreak{}cut}: the frame was cut short; it is bad whatever the verdict and is sent without waiting.
+\item \texttt{owed}: a counter of verdicts still to come for frames already sent as cut, so that the next frame does not take them.
+\end{itemize}
+
+Where the last input beat has $n\ge5$ valid bytes, the FCS is wholly inside it and the data bytes left are $n-4$.
+When it has $n<5$ bytes, the FCS spans the held beat and this one, and the held beat becomes the last, which keeps $4+n$ of its 8 bytes, because its last $4-n$ bytes are FCS.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The last-beat decision of \module{eth\_rx\_strip\_fcs} (\file{rtl/l0\_eth/eth\_rx\_strip\_fcs.sv}).},label=lst:mac-strip]
+if (!s_axis_tlast) begin
+    held      <= 1'b1;
+    held_data <= s_axis_tdata;
+end else begin
+    held          <= 1'b0;
+    final_pending <= 1'b1;
+    if (n >= 4'd5) begin
+        // The FCS is wholly in this beat; n - 4 data bytes remain.
+        final_data <= s_axis_tdata;
+        final_keep <= keep(32'(n) - 4);
+        final_cut  <= s_axis_tuser;
+    end else begin
+        // 4 - n FCS bytes are at the end of the held beat, which becomes the last.
+        final_data <= held_data;
+        final_keep <= held ? keep(4 + 32'(n)) : '0;
+        final_cut  <= s_axis_tuser || !held;
+    end
+end
+\end{lstlisting}
+
+The last beat leaves when the verdict arrives, and \sig{tuser} on it is \texttt{final\_\allowbreak{}cut || fcs\_\allowbreak{}bad}.
+Latency, from the module header: beat $k$ leaves one cycle after beat $k+1$ arrives, and the last beat leaves 3 cycles after the input's last beat (2 for a frame cut short).
+Because the verdict is exactly 2 cycles after \sig{tlast}, and the held last beat leaves one register later, the arithmetic is 2 + 1.
+
+The closest spacing explains why the deframer drops the too-soon start.
+After a frame that ends normally the next frame's first beat comes at least 2 cycles after the last beat.
+The next frame's second beat, which releases its first, then comes after the verdict, and the last beat of the previous frame has gone out first.
+After a frame that was cut short, the next frame's beats may follow at once, and the cut frame's last beat leaves in the next cycle.
+Its verdict still comes, two cycles later, and the module must skip it, which the \texttt{owed} counter arranges.
+
+The tests of \file{tb/l0\_\allowbreak{}eth/test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs.py} run every length good and bad, cut frames, a frame right after a cut one, a one-beat runt right after a cut frame (so as not to lose a last beat that arrives in the same cycle as another leaves), the closest spacing the deframer sends, and a short frame after a cut frame (its own verdict, not the cut frame's).
+
+\subsection{Assembly: \module{eth\_\allowbreak{}rx\_\allowbreak{}ll}}\label{sec:mac-rxll}
+
+\module{eth\_\allowbreak{}rx\_\allowbreak{}ll} connects the receive PCS of \cref{ch:phy} to \module{eth\_\allowbreak{}rx\_\allowbreak{}deframe} and \module{eth\_\allowbreak{}rx\_\allowbreak{}fcs}.
+Its ports are the early view, the aligned stream, and the verdict.
+The module header states the latency from the transceiver word that completes a block to that block in the early view as $1+\texttt{SYNC\_\allowbreak{}STAGES}+1$ cycles, plus one for the aligned stream.
+\Cref{fig:mac-rxpipe} gives the whole path with the cycles added for a frame in the early view and in the store-and-forward path.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,minimum width=1.9cm,minimum height=0.8cm,align=center,font=\scriptsize},
+  >=Stealth]
+  \node[box,fill=green!10] (gb) {gearbox\\1};
+  \node[box,fill=green!10,right=0.4cm of gb] (ds) {descramble\\0};
+  \node[box,fill=yellow!20,right=0.4cm of ds] (cdc) {crossing\\\texttt{S}--\texttt{S}+1};
+  \node[box,fill=orange!15,right=0.4cm of cdc] (ev) {early view\\0};
+  \node[box,fill=blue!8,right=0.4cm of ev] (al) {aligned beat\\1};
+  \node[box,fill=blue!8,right=0.4cm of al] (vd) {verdict\\2 after last};
+  \draw[->] (gb) -- (ds); \draw[->] (ds) -- (cdc); \draw[->] (cdc) -- (ev); \draw[->] (ev) -- (al); \draw[->] (al) -- (vd);
+  \node[font=\scriptsize,below=0.1cm of cdc] {$\texttt{S}=\texttt{SYNC\_\allowbreak{}STAGES}$};
+\end{tikzpicture}
+\caption{Cycles in the receive path, from the transceiver word that completes a block. The numbers are cycles added by each step.}
+\label{fig:mac-rxpipe}
+\end{figure}
+
+\subsection{What cut-through means downstream}\label{sec:mac-cutthrough}
+
+The MAC hands bytes out \emph{before} it knows whether the frame is good.
+The early view shows a block $1+\texttt{SYNC\_\allowbreak{}STAGES}+1$ cycles at most after the word that completes it left the transceiver, which is 4 cycles with two flops.
+The verdict for the whole frame comes 2 cycles after the last beat, which for a 1500-byte frame is about 190 cycles after its first byte.
+This is cut-through, and its consequences are the main design rule for everything after the MAC.
+
+\begin{itemize}
+\item Anything decoded from the early view is \emph{speculative}.
+  The hot path may match a byte pattern and prepare an order, but it must not let an order leave the chip until the ingress frame's verdict is known to be good.
+\item The check is enforced on the transmit side.
+  The order is sent as a frame whose last beat has \sig{tuser} set to poison it: the transmitter replaces the FCS by its inverted value, so the far end drops the frame.
+  The poison decision is made on the order's last beat.
+\item The verdict arrives 2 cycles after the ingress frame's last beat.
+  \file{docs/latency\_\allowbreak{}budget.md} gives the consequence: with a 171-byte order, ingress frames of up to \textbf{229 bytes including FCS} get their verdict in time.
+  Every cycle saved on the trigger path moves the order's end earlier and shrinks this limit by 8 bytes.
+  A test asserts the limit.
+\item Store-and-forward consumers use \module{eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs}, where \sig{tuser} on the last beat carries the verdict, and they discard a frame with \sig{tuser} set.
+\end{itemize}
+
+In both directions \sig{tuser} is a failure flag, but on the receive side it is set \emph{after the fact}, on the last beat of a stream whose earlier beats have already left.
+That is why a downstream FIFO that feeds a host must not release a frame until the beat with \sig{tlast} has arrived.
+\Cref{ch:t2t,ch:nic} show how the NIC applies the rule.
+
+\section{The transmit path}\label{sec:mac-tx}
+
+\subsection{Interface of \module{eth\_\allowbreak{}tx\_\allowbreak{}frame}}\label{sec:mac-txif}
+
+The transmit side takes a frame as AXI-Stream \emph{without} preamble, padding or FCS, and produces unscrambled 66-bit blocks.
+\Cref{tab:mac-txports} lists the ports.
+
+\begin{table}[ht]
+\centering
+\caption{Stream-side ports of \module{eth\_\allowbreak{}tx\_\allowbreak{}frame} and \module{eth\_\allowbreak{}tx\_\allowbreak{}ll}.}
+\label{tab:mac-txports}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Port & Meaning \\
+\midrule
+\sig{s\_\allowbreak{}axis\_\allowbreak{}tdata}, \sig{tkeep} & Frame bytes. \sig{tkeep} is all ones except on the last beat, where it is contiguous from bit 0. \\
+\sig{s\_\allowbreak{}axis\_\allowbreak{}tvalid}, \sig{tready} & Normal handshake. \sig{tready} is low in the start cycle, while padding, in the FCS tail cycle and the gap, and whenever the gearbox pauses (\sig{en} low). \\
+\sig{s\_\allowbreak{}axis\_\allowbreak{}tlast} & Last beat. \\
+\sig{s\_\allowbreak{}axis\_\allowbreak{}tuser} & On the last beat: send the frame with an inverted (bad) FCS. \\
+\sig{s\_\allowbreak{}axis\_\allowbreak{}tstart} & Start the frame \emph{now}, before beat 0 is ready. The start block goes out this cycle, and beat 0 must be valid on the next. Taken only when \sig{start\_\allowbreak{}ready} and \sig{en} are high; hold it until \sig{started} pulses. \\
+\sig{start\_\allowbreak{}ready} & The framer is idle and the gap has been served. \\
+\sig{started}, \sig{aborted} & One-cycle pulses: the start block was taken; a frame was aborted. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{States}\label{sec:mac-txstates}
+
+The framer is a five-state machine.
+
+\begin{description}
+\item[\texttt{S\_\allowbreak{}IDLE}] Sends idle blocks.
+  When \sig{start\_\allowbreak{}ready} holds and either \sig{tstart} or \sig{tvalid} is seen, it sends the start block \hex{D555555555555578} and moves to \texttt{S\_\allowbreak{}DATA}.
+  \sig{tready} is low in this cycle: beat 0 goes into the \emph{next} block.
+  With \sig{tstart}, the start block goes out before beat 0 is ready, which is the lever of \cref{ch:t2t}.
+\item[\texttt{S\_\allowbreak{}DATA}] Sends one data block per beat.
+  The running CRC advances by one 64-bit step per beat.
+  On the last beat it decides how the frame ends (\cref{sec:mac-txend}).
+\item[\texttt{S\_\allowbreak{}PAD}] A frame shorter than 60 bytes is padded with zero blocks until it reaches 60 bytes, with the zero bytes also going into the CRC.
+\item[\texttt{S\_\allowbreak{}TAIL}] The FCS did not fit in the last data block, so a terminate block carries the rest.
+\item[\texttt{S\_\allowbreak{}DROP}] A gap inside a frame sent an error block; the rest of the frame is swallowed up to \sig{tlast}.
+\end{description}
+
+A gap of \sig{tvalid} inside a frame (the producer ran dry) cannot be repaired: the line has already carried the beginning.
+The framer sends an error block, goes to \texttt{S\_\allowbreak{}DROP}, drops the remaining beats and pulses \sig{aborted}.
+The receiver sees an error block and cuts the frame.
+The test \texttt{a\_\allowbreak{}gap\_\allowbreak{}inside\_\allowbreak{}a\_\allowbreak{}frame\_\allowbreak{}aborts\_\allowbreak{}it} sends three frames of 100 bytes with a gap after beat 3 of the second, and checks that exactly that frame arrives as an error and the other two have a good FCS.
+
+\subsection{Ending a frame}\label{sec:mac-txend}
+
+The hardest decision of the framer is how to end the frame.
+The last beat has $n$ valid bytes, 1 to 8.
+Four FCS bytes follow, and the result must be placed into blocks.
+The FCS depends on the CRC over $n$ bytes, which is computed in the same cycle.
+This is the longest path of the module (the header says: CRC over 1 to 8 bytes, then placement, then the scrambler).
+Four cases arise (\cref{tab:mac-txend}).
+
+\begin{table}[ht]
+\centering
+\caption{How \module{eth\_\allowbreak{}tx\_\allowbreak{}frame} ends a frame whose last beat holds $n$ bytes.}
+\label{tab:mac-txend}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Case & Blocks emitted \\
+\midrule
+$n=8$ & Data block with all 8 bytes, then (\texttt{S\_\allowbreak{}TAIL}) a terminate \hex{CC} carrying the 4 FCS bytes, then idle. \\
+$4\le n\le7$ & Data block with the $n$ bytes and the first $8-n$ FCS bytes, then (\texttt{S\_TAIL}) a terminate carrying the remaining $n-4$ FCS bytes (\hex{87}, empty, when $n=4$). \\
+$1\le n\le3$ & No data block for the end: one terminate block with the $n$ bytes and the 4 FCS bytes, then idle. \\
+frame too short & Padding (\texttt{S\_\allowbreak{}PAD}): zero blocks up to 60 bytes. The block of bytes 56--63 carries pad bytes 56--59 in lanes 0--3 and the FCS in lanes 4--7, and an empty terminate (\hex{87}) follows, as in \cref{tab:phy-example}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The code builds the FCS of a partial last beat and shifts it into place in one expression:
+
+\begin{lstlisting}[language=SystemVerilog,caption={FCS placement (\file{rtl/l0\_eth/eth\_tx\_frame.sv}). \texttt{fcs\_last} is the complement of the CRC over $n$ bytes, inverted again when \sig{tuser} poisons the frame.},label=lst:mac-fcstx]
+// FCS of this beat if it is the last: complement of the CRC, inverted again to poison.
+wire [31:0] fcs_last = ~crc_part[n] ^ {32{s_axis_tuser}};
+...
+end else if (n == 4'd8) begin
+    blk_payload = data;
+end else if (n >= 4'd4) begin
+    blk_payload = data | (64'(fcs_last) << (8 * n));
+end else begin
+    blk_header  = SYNC_CTRL;
+    blk_payload = term_block(3'(n + 4'd4),
+                             56'({fcs_last, 24'd0} >> (8 * (3 - n))) | 56'(data));
+end
+\end{lstlisting}
+
+In the $n\ge4$ branch the shift puts as much of the FCS as fits right after the $n$ data bytes in the same block.
+For $n=4$ the block is exactly full and the terminate block that follows holds no bytes.
+For $n$ from 5 to 7 the part of the FCS that does not fit is kept in \texttt{tail\_\allowbreak{}fcs} for \texttt{S\_\allowbreak{}TAIL}.
+In the last branch the terminate type is chosen by \texttt{term\_\allowbreak{}type(n + 4)}, so the type encodes the number of frame bytes in the block, exactly as the receiver decodes it (\cref{lst:mac-blocktype}).
+
+The module computes nine CRC networks and a tenth for the padding case (a 32-bit update of zeros), as the header says (``ten CRC XOR networks'').
+All except the 64-bit one are selected by $n$ with a multiplexer, which is cheap compared with the networks themselves.
+
+\paragraph{Poison.}
+\sig{tuser} on the last beat inverts the FCS.
+The far end computes a different CRC, so it drops the frame, but the frame is otherwise perfectly formed and takes the same time on the wire.
+The hot path of \cref{ch:t2t} uses this to abort an order after it has started (\cref{sec:mac-cutthrough}).
+A padded frame remembers the poison bit in a register (\texttt{bad}) and applies it to the FCS later.
+
+\paragraph{Timing.}
+The block output is combinational from the beat and the state, with 0 cycles to the block output.
+The scrambler register behind it holds the block one cycle after its beat, and the gearbox register one cycle after that (2 if a gearbox pause falls in between).
+The test \texttt{early\_\allowbreak{}start\_\allowbreak{}sends\_\allowbreak{}the\_\allowbreak{}preamble\_\allowbreak{}the\_\allowbreak{}cycle\_\allowbreak{}before\_\allowbreak{}beat\_\allowbreak{}0} sends 171-byte frames with \sig{tstart} and checks that the start block leaves in the cycle \sig{tstart} is taken, and beat 0 is taken in the next (or two cycles later if the gearbox pauses).
+At the line, \texttt{tx\_\allowbreak{}to\_\allowbreak{}reference\_\allowbreak{}decoder} of \file{tb/l0\_\allowbreak{}eth/test\_\allowbreak{}eth\_\allowbreak{}tx\_\allowbreak{}ll.py} checks that the start block's first bit is in the word sampled 2 cycles after \sig{started}, or 3 if the gearbox pauses.
+
+\paragraph{Other tests.}
+\texttt{frames\_\allowbreak{}of\_\allowbreak{}every\_\allowbreak{}length\_\allowbreak{}with\_\allowbreak{}and\_\allowbreak{}without\_\allowbreak{}poison} covers lengths from short (padded) to long, for every end alignment, and decodes the output with the reference model of \file{tb/lib/eth.py}.
+\texttt{back\_\allowbreak{}to\_\allowbreak{}back\_\allowbreak{}frames\_\allowbreak{}keep\_\allowbreak{}a\_\allowbreak{}12\_\allowbreak{}byte\_\allowbreak{}gap} sends lengths 60 to 75 with no idle between frames from the producer, and checks that the gap on the line is never below 12 bytes.
+
+\subsection{Assembly}\label{sec:mac-txll}
+
+\module{eth\_\allowbreak{}tx\_\allowbreak{}ll} chains \module{eth\_\allowbreak{}tx\_\allowbreak{}frame}, \module{eth\_\allowbreak{}tx\_\allowbreak{}scramble} and \module{eth\_\allowbreak{}tx\_\allowbreak{}gearbox}.
+The gearbox's \sig{in\_\allowbreak{}ready} is the clock enable of all three, so \sig{tready} drops one cycle in 33.
+From the module header, a beat or \sig{tstart} reaches its block in the scrambler register after 1 cycle, and the first bits of that block are in the next transceiver word 1 cycle later, or 2 when a pause falls between.
+\module{eth\_\allowbreak{}mac\_\allowbreak{}pcs\_\allowbreak{}ll} places \module{eth\_\allowbreak{}rx\_\allowbreak{}ll} and \module{eth\_\allowbreak{}tx\_\allowbreak{}ll} side by side.
+Its ports are those of the two halves.
+Receive uses the recovered clock of the cage and the shared \sig{clk}; transmit uses \sig{clk} alone.
+
+The test \texttt{frames\_\allowbreak{}survive\_\allowbreak{}a\_\allowbreak{}serial\_\allowbreak{}loopback} of \file{tb/l0\_\allowbreak{}eth/test\_\allowbreak{}eth\_\allowbreak{}mac\_\allowbreak{}pcs\_\allowbreak{}ll.py} connects the transmit words to the receive input through a serial link and checks that frames come back unchanged.
+\texttt{test\_\allowbreak{}eth\_\allowbreak{}tx\_\allowbreak{}ll.py} also decodes the transmitted words with the BSP receiver and with \module{eth\_\allowbreak{}rx\_\allowbreak{}ll}, and \texttt{test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}ll.py} replays words captured from the BSP's transmitter.
+The two MACs interoperate: the unmodified BSP transmitter's frames are decoded by the new receiver at every bit offset, and the new transmitter's frames are decoded by the BSP's receiver.
+
+\section{Comparison with the BSP MAC}\label{sec:mac-compare}
+
+The BSP's MAC/PCS (\module{bsp\_\allowbreak{}eth\_\allowbreak{}mac\_\allowbreak{}pcs}) is the baseline.
+It decodes blocks to XGMII words, then runs a conventional MAC.
+\file{docs/mac.md} records its latency, measured by the test \file{test\_\allowbreak{}bsp\_\allowbreak{}mac\_\allowbreak{}baseline.py} in \file{tb/bsp\_\allowbreak{}check/}: 200 frames of 96 to 300 bytes, random gaps, bit offsets 0, 23 and 65.
+Its numbers are cycles of the 161.13 MHz clock (6.206 ns per cycle).
+
+\begin{table}[ht]
+\centering
+\caption{Latency of the BSP MAC/PCS and the low-latency one at the same boundaries. BSP figures from \file{docs/mac.md}, low-latency figures from the module headers and tests.}
+\label{tab:mac-compare}
+\small
+\begin{tabularx}{\textwidth}{@{}p{3.4cm}p{2.4cm}X@{}}
+\toprule
+Boundary & BSP (cycles) & Low-latency (cycles) \\
+\midrule
+RX MAC: bytes 0--7 in to AXI-S beat 0 out & 7--8 (ring/align 2, hold-for-FCS 2, FCS match 2, output 1) & early view 0; aligned beat 1 (lane 0), 2 (lane 4) after the block \\
+RX MAC, any later beat & 7--8 & 1 (the same for every beat) \\
+FCS verdict & on the last beat & 2 after the last beat, on a side band \\
+TX MAC: beat 0 valid to start word & 4--6 (framing, CRC low, CRC high, output) & 0 to the block, 1 to the scrambler register; with \sig{tstart} the start block goes out first \\
+Decoder / encoder to XGMII & 1 each & none \\
+Descrambler & registered & combinational \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\Cref{tab:mac-compare} puts the figures side by side.
+The BSP RX MAC holds every word for 7 to 8 cycles (43 to 50 ns) to attach the FCS verdict to the last beat.
+A trigger that only needs a few bytes waits for the whole pipeline.
+The low-latency path reads bytes in the early view the cycle the block arrives.
+
+The end-to-end figures of \file{docs/latency\_\allowbreak{}budget.md}, measured with the real MAC/PCS RTL on both sides and the decision stages modelled register by register, are:
+
+\begin{table}[ht]
+\centering
+\caption{Tick-to-trade boundaries from \file{tb/top/test\_\allowbreak{}latency\_\allowbreak{}harness.py} (clock offsets within $\pm$320 ppm and 1\,\% fast), with the two-flop synchroniser. The three boundaries are defined in \file{docs/latency\_\allowbreak{}budget.md}.}
+\label{tab:mac-budget}
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Boundary & Low-latency & BSP & Saved \\
+\midrule
+wire & 18.0--20.0 cycles (112--124 ns) & 34.0--37.9 (211--235 ns) & 16--18 cycles \\
+trigger & 6.0--7.0 cycles (37--43 ns) & 22.0--24.9 (137--155 ns) & 16--18 cycles \\
+fabric & 14.0--16.0 cycles (87--99 ns) & 17.0--19.0 (106--118 ns) & 3 cycles plus \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+About 11 cycles of every wire figure are the 88 bytes up to the trigger byte arriving on the line, and no design can remove them.
+The trigger-path cycles are given in \cref{tab:mac-trigger}.
+
+\begin{table}[ht]
+\centering
+\caption{Where the trigger-path cycles go (\file{docs/latency\_\allowbreak{}budget.md}).}
+\label{tab:mac-trigger}
+\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+Step & Cycles \\
+\midrule
+RX gearbox registers the block holding byte 80 (reference point) & 0 \\
+Descramble (combinational) and write into the clock-crossing FIFO & 1 (receive clock) \\
+Two-flop synchroniser on the write pointer, phase dependent & 1--2 \\
+Compare the last byte straight from the FIFO's early view; match register & 1 \\
+Fire condition drives \sig{tstart}; start block into the scrambler register & 1 \\
+TX gearbox register: the start block is in the transmitted word (+1 on a pause) & 1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Of those steps, the early view is what makes the third row possible: the compare reads the FIFO output directly and needs no deframer register.
+The preamble goes out the cycle \sig{fire} is decided because of \sig{tstart}, so the order's start block is already on its way when beat 0 is produced.
+
+\paragraph{Loop latency on the board.}
+\Cref{tab:phy-loop} gives the measured latency of the MAC/PCS transmit and receive in near-end PMA loopback, from the start block leaving \module{eth\_\allowbreak{}tx\_\allowbreak{}ll} to the start block leaving the clock crossing.
+In simulation with a one-cycle wire in place of the transceivers the same path takes 8--10 cycles.
+Adding the bypassed transceivers to the simulated fabric wire-to-wire figure (18--20 cycles) gives an estimated 24--26 cycles (150--160 ns) with the one-flop synchroniser.
+This is an estimate, not a measurement, as \file{docs/mac.md} says; the cable self-loop measures it directly.
+
+\section{Corner cases the tests cover}\label{sec:mac-corner}
+
+\begin{table}[ht]
+\centering
+\caption{MAC unit tests and what they pin down.}
+\label{tab:mac-tests}
+\small
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Test & Corner cases \\
+\midrule
+\file{test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}blocktype.py} & each block type against the standard's encoder; unknown types and invalid headers are bad; idles and ordered sets are neither frame nor bad \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}deframe.py} & both start lanes; all eight end lanes; early view at every byte position; beat $k$ at exactly 1 cycle (lane 0) or $k+1$ blocks (lane 4); a start or error inside a frame; reset mid frame; lock lost with no invalid block; a lane-0 start right after a lane-4 tail \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}fcs.py} & verdict exactly 2 cycles after \sig{tlast}; lengths 56--200 with 30\,\% bad FCS; frames ending in a null beat; a cut frame is bad although its CRC is valid \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs.py} & every length good and bad; cut frames; the next frame right after a cut one; a runt right after a cut frame; the closest spacing; the skipped verdict \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}tx\_\allowbreak{}frame.py} & lengths from short to long, with and without poison; 12-byte gap kept back to back; early start; abort on a gap inside a frame \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}tx\_\allowbreak{}ll.py} & transmitted words decoded three ways: reference model, BSP receiver, \module{eth\_\allowbreak{}rx\_\allowbreak{}ll}; early-start latency 2 or 3 cycles; every gap at least 12 bytes \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}mac\_\allowbreak{}pcs\_\allowbreak{}ll.py} & frames through a serial loopback of the whole MAC/PCS \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\Cref{ch:captures} decodes frames captured on the wire from this MAC.

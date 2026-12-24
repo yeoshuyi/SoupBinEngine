@@ -1,0 +1,714 @@
+\chapter{On the wire: captures decoded}\label{ch:captures}
+
+The earlier chapters describe protocols by their layouts.
+This chapter looks at the bytes themselves.
+It decodes one capture, frame by frame, taken during a bring-up of the card's port~0 against the exchange simulator.
+Every layout met here (ARP, IPv4, ICMP, TCP, SoupBinTCP, OUCH, MoldUDP64, ITCH) is introduced in \cref{ch:net} and \cref{ch:market}.
+Here each one appears as hexadecimal on the wire, with the offset, the field and the value of every byte.
+
+The capture ties the design to a real cable.
+It shows the card's host stack opening a TCP session, logging in and trading.
+It shows the flow hand-off of \cref{sec:t2t-handoff}: the same session carries orders built by the host and orders stamped by the card, one after the other.
+It also shows what is missing.
+Four deliberately corrupted frames left the card and never reached the capture.
+
+\section{The capture and the lab}\label{sec:cap-setup}
+
+\subsection{What was captured}
+
+The file is \file{docs/handbook/data/port0\_duplex\_jtag.pcap}, a classic pcap file with nanosecond timestamps.
+The exchange daemon recorded the frames with its wire capture, an \texttt{AF\_PACKET} socket on the X520 port that is cabled to the card's port~0 (\cref{sec:sw-daemon}).
+At the end of the bring-up logged in \file{docs/evidence/port0\_duplex\_jtag.log}, the test (\file{tests/hw/port0\_duplex.py}) read the daemon's whole capture ring over its control socket and wrote it out, and the log reports \texttt{saved 1251 captured frames (0 lost, 0 truncated)}.
+In that run the card's host drives the card's rings over JTAG (\cref{sec:host-jtag}), not over PCIe.
+Every frame the card sends is therefore pushed into a transmit ring by JTAG writes, and every frame it receives is found by polling.
+
+\begin{table}[ht]
+\centering
+\caption{The lab, as it appears in the capture.}\label{tab:cap-lab}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Role & MAC & IPv4 & Used for \\
+\midrule
+Exchange (X520 port) & \texttt{b4:96:91:16:fd:a0} & 10.10.0.1 & feed source, order server \\
+Card, port 0 & \texttt{02:53:42:45:00:02} & 10.10.0.2 & order client, ARP and ICMP \\
+Feed group & \texttt{01:00:5e:01:01:01} & 239.1.1.1 & MoldUDP64 on UDP 31001 \\
+Order session & \multicolumn{2}{l}{10.10.0.2:\emph{port} to 10.10.0.1:4000} & SoupBinTCP over TCP \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The file holds 1251 frames, 170\,258 bytes, over 1244.0 seconds.
+Frames are numbered from 0 in this chapter.
+The packet numbers that \cmd{tcpdump -r} prints are one higher.
+Times in the captions of the tables are seconds from the first frame of the file.
+Times in the text that say \emph{run time} are seconds from the ARP request that opens the logged run, frame 1124.
+The log has its own clock, which starts earlier: its ARP line is at 8.39~s.
+The tables in this chapter come from a short Python script that reads the file with the project's own codecs (\file{sw/pktio/pcap.py}, \file{sw/proto/}, \file{sw/flow/packet.py}).
+A reader can reproduce any of them with, for example,
+\begin{lstlisting}[language=bash]
+tcpdump -nn -tt -XX -r port0_duplex_jtag.pcap 'tcp port 4000'
+\end{lstlisting}
+
+\subsection{Seven attempts in one file}
+
+The daemon's capture ring holds every frame since the daemon started, and the bring-up ran several times against the same daemon.
+The file therefore holds seven attempts, each opening with an ARP request from the card (\cref{tab:cap-runs}).
+Only the seventh is the run of the log.
+It starts at frame 1124, 1188.6~s into the file, and lasts 55.4~s up to the last frame.
+The chapter decodes that run, with its 127 frames.
+The earlier attempts differ in how far the session got.
+Attempt~1 stops after ARP.
+Attempts 2 to 4 all connect from local port 40000, and attempt~4 sends its SYN nine times without an answer.
+The early attempts also reused Order Tokens: the exchange keeps a session's replies for the day, and its replay in \cref{sec:cap-replay} holds five Order Rejected messages, all with reject code 4, duplicate token.
+The test was then changed to take a fresh local port and token base on every run, and to flush the partner's neighbour cache (the kernel's table of learnt MAC addresses) before the partner's ping, so that the exchange has to ask for the card's MAC (\cref{sec:cap-arp}).
+Attempts 5 to 7 show the new ports.
+
+\begin{table}[ht]
+\centering
+\caption{The seven attempts in the file. The counts are frames of either direction from an attempt's first ARP request to the next attempt's, so the feed column also holds the datagrams of the idle time between.}\label{tab:cap-runs}
+\small
+\input{data/ch11-runs}
+\end{table}
+
+\subsection{What the capture point changes}
+
+An \texttt{AF\_PACKET} tap on the exchange's network interface sits between the kernel and the driver, so it records some frames differently from how they leave the wire.
+Four effects matter when reading the tables.
+
+\begin{enumerate}
+\item \textbf{Timestamps are kernel times.}
+A frame the exchange sends is stamped when it is handed to the driver.
+A frame it receives is stamped when the driver passes it up.
+The gap between a request from the card and the exchange's answer is therefore the exchange's own processing time, a few tens of microseconds, and does not include the wire.
+\item \textbf{The FCS is absent.}
+The capture carries no frame check sequence.
+The X520 checks the FCS of every received frame and drops a bad one before the kernel sees it.
+\Cref{sec:cap-poison} uses this.
+\item \textbf{Short frames are padded only by the card.}
+The card pads its frames to 60 bytes before the FCS (\cref{sec:mac-frame}), and the capture shows the padding.
+The exchange's own frames are captured before its NIC pads them, so its ARP request is 42 bytes and its ICMP echo reply is 56 bytes.
+\item \textbf{Checksums of transmitted frames are not final.}
+Linux hands the X520 a TCP or UDP segment whose checksum field holds only the sum of the pseudo-header, and the NIC completes the sum.
+The tap sees the frame before that step.
+Every TCP segment and UDP datagram from the exchange in this chapter shows a checksum that does not verify.
+\Cref{sec:cap-synack} shows the arithmetic for the first one.
+The IPv4 header checksum is computed in software and is correct.
+All checksums on frames the card sent verify.
+\end{enumerate}
+
+\subsection{Timing in this capture}
+
+Two kinds of delay appear in the timestamps, and they differ by about four orders of magnitude.
+The exchange answers in tens or hundreds of microseconds, because its stack is a Linux kernel on a server.
+The card's host answers in hundreds of milliseconds, because each of its frames costs JTAG transactions.
+The JTAG-to-AXI master in this design is AXI-Lite, so every 32-bit word is its own transaction of about 5~ms: under 1~KB/s, and about 0.2~s for a 200-byte frame (\file{docs/host.md}).
+In the logged run the card sent 54 frames, and the gap between consecutive ones is never below 84.6~ms.
+The median gap is 130.1~ms.
+\Cref{sec:cap-timing} compares these figures with the modelled hardware latencies of \cref{ch:t2t}.
+Until then, read every delay on the card's side as host polling and ring writes over JTAG.
+It is not the card's logic.
+
+\section{ARP}\label{sec:cap-arp}
+
+ARP maps an IPv4 address to a MAC address on one Ethernet segment.
+A host that wants to send to 10.10.0.1 and does not know its MAC broadcasts a request, and the owner of the address answers the asker directly.
+\Cref{sec:net-arp} describes ARP on the card and in the host.
+The ARP message is a fixed 28-byte body after the Ethernet header (\cref{fig:cap-arp}).
+
+\begin{figure}[ht]
+\centering
+\begin{bytefield}[bitwidth=0.48cm,bitheight=0.75cm]{32}
+\bitheader[endianness=big]{0,7,15,23,31}\\
+\bitbox{16}{\footnotesize hardware type (1)} \bitbox{16}{\footnotesize protocol type (0x0800)}\\
+\bitbox{8}{\scriptsize hlen (6)} \bitbox{8}{\scriptsize plen (4)} \bitbox{16}{\footnotesize operation (1, 2)}\\
+\bitbox{32}{\footnotesize sender MAC (bytes 0--3)}\\
+\bitbox{16}{\footnotesize sender MAC (4--5)} \bitbox{16}{\footnotesize sender IP (0--1)}\\
+\bitbox{16}{\footnotesize sender IP (2--3)} \bitbox{16}{\footnotesize target MAC (0--1)}\\
+\bitbox{32}{\footnotesize target MAC (bytes 2--5)}\\
+\bitbox{32}{\footnotesize target IP}
+\end{bytefield}
+\caption{The ARP message for IPv4 over Ethernet, as it sits after the 14-byte Ethernet header.}\label{fig:cap-arp}
+\end{figure}
+
+\subsection{The card asks, the exchange answers}
+
+The logged run opens with the card asking for the exchange's MAC.
+The request (\cref{tab:cap-arp-req}) goes to the broadcast address, with the target MAC zero because that is the unknown.
+The card's host builds it with \module{build\_arp} (\file{sw/flow/packet.py}) as 42 bytes, and the card's MAC pads it to 60 bytes with zeros (\cref{sec:mac-frame}).
+
+\input{data/ch11-arp1}
+
+The exchange's reply (\cref{tab:cap-arp-rep}) swaps the roles: its own MAC is now the sender, and the card's MAC fills the target.
+The Linux kernel sends it 26.1~$\mu$s after the request was timestamped, which is its software path alone.
+The reply is the bare 42 bytes the kernel hands to the NIC, as explained above.
+The log reports the same exchange from the card's side as 188~ms (\texttt{ARP card to partner: 10.10.0.1 is at b4:96:91:16:fd:a0 (188 ms)}).
+The exchange accounts for 26~$\mu$s of those 188~ms.
+The rest is the host driving the transmit ring and polling the receive ring over JTAG.
+
+\input{data/ch11-arp2}
+
+\subsection{The exchange asks, the card answers}
+
+The test flushes the exchange's neighbour entry for the card before the partner's ping, so the exchange has to ask.
+Its request (\cref{tab:cap-arp-xreq}) is frame 1132, 1189.261~s into the file, shortly after the card's own three pings.
+The log confirms the result: \texttt{partner learnt 10.10.0.2 lladdr 02:53:42:45:00:02 REACHABLE}.
+
+\input{data/ch11-arp3}
+
+The card's reply (\cref{tab:cap-arp-crep}) arrives 180.3~ms after the request.
+The host builds it like the request and addresses it to the exchange's MAC as a unicast.
+The 18 trailing zero bytes are the padding to 60 bytes.
+The exchange's first ICMP echo request leaves 10~$\mu$s after this reply (frame 1134), because the kernel had held it while it waited for the neighbour.
+
+\input{data/ch11-arp4}
+
+\section{ICMP echo}\label{sec:cap-icmp}
+
+ICMP carries control messages inside IPv4 packets.
+An echo request (type 8) asks the receiver to send the same data back in an echo reply (type 0), which is what \cmd{ping} uses.
+The ICMP checksum covers the ICMP header and data only, with no pseudo-header.
+The bring-up test on the card's host answers echo requests itself (\file{sw/pktio/icmp.py}); no hardware block handles ICMP.
+
+The logged run holds both directions, three pairs each.
+Frames 1126 to 1131 are the card pinging the exchange with identifier \texttt{0x5342} (the ASCII letters \texttt{SB}).
+Frames 1134 to 1139 are Linux \cmd{ping} on the exchange pinging the card.
+
+\subsection{The card pings the exchange}
+
+\Cref{tab:cap-icmp1} shows the first request.
+The ICMP message is 22 bytes: 8 bytes of header and 14 of data, the text \texttt{port0-duplex-0}.
+The IPv4 identification is 0, because the test sets it to the echo's sequence number, and the DF bit is set.
+The frame is padded from 56 to 60 bytes.
+
+\input{data/ch11-icmp1}
+
+The exchange's reply (\cref{tab:cap-icmp2}) is identical in its ICMP body except for the type byte and the checksum.
+Type 8 became type 0, which lowers the word sum by \texttt{0x0800}, and the checksum field rises by the same amount: \texttt{0x2a22} became \texttt{0x3222}.
+The kernel timestamps the reply 37.8~$\mu$s after the request.
+It answers the three requests in 37.8, 19.3 and 18.0~$\mu$s.
+
+\input{data/ch11-icmp2}
+
+The log gives round trips of 177, 174 and 189~ms for the three pairs.
+The capture shows the card's requests spaced 172.4 and 179.8~ms apart.
+The delay is the host's loop (write ring, read ring), not the exchange.
+
+\subsection{The exchange pings the card}
+
+Linux \cmd{ping} sends 56 bytes of data per echo, so each frame is 98 bytes: 14 of Ethernet, 20 of IPv4, 8 of ICMP and 56 of data.
+The first 16 data bytes carry the sender's timestamp, and the remaining 40 are the bytes \texttt{0x10} to \texttt{0x37}.
+The exchange's IPv4 header carries a non-zero identification, and the kernel counts it up per packet.
+The first request is at \cref{tab:cap-icmp3}.
+
+\input{data/ch11-icmp3}
+
+The card host's reply (\cref{tab:cap-icmp4}) copies the identifier, the sequence number and all 56 data bytes, and sets the type to 0.
+Its IPv4 identification is 0, because the test numbers its echo replies from 0, and the next two carry 1 and 2.
+It comes 244.1~ms after the request.
+The three round trips in the capture are 244.1, 248.1 and 260.2~ms.
+The log's \cmd{ping} summary reads \texttt{rtt min/avg/max/mdev = 248.114/310.924/424.422/80.407 ms}.
+The minimum (248.1) is the second pair, and the 260.2 is the third.
+The maximum, 424.4~ms, is the first: \cmd{ping} stamped its request before the ARP resolution, so the 180.3~ms of \cref{tab:cap-arp-crep} sit in its round trip, and $244.1 + 180.3 = 424.4$.
+The requests are spaced 320.3 and 499.3~ms apart.
+
+\input{data/ch11-icmp4}
+
+\section{The TCP handshake}\label{sec:cap-handshake}
+
+A TCP connection starts with three segments.
+The client sends a SYN with its initial sequence number (ISN).
+The server answers with a SYN-ACK that carries its own ISN and acknowledges the client's ISN plus one, because the SYN uses one sequence number.
+The client's ACK acknowledges the server's ISN plus one.
+Sequence numbers count bytes in each direction independently.
+The 32-bit counters wrap, and comparisons on them are modular (\cref{sec:net-tcp}).
+
+The card's TCP code lives in the host (\module{TcpClient} in \file{sw/flow/tcp.py}), so the SYN is a software-built frame.
+It is the first TCP frame of the logged run (\cref{tab:cap-syn}).
+
+\input{data/ch11-syn}
+
+The SYN is the minimal one.
+The data offset is 5, so the header has no options: no MSS, no window scale, no SACK-permitted, no timestamp.
+The window is 65535, the largest 16-bit value, with no scaling.
+The initial sequence number is \texttt{0xa3a31d51} (2\,745\,376\,081), and the source port is 45221 (\texttt{0xb0a5}).
+The checksum verifies, and the IPv4 header carries the DF bit and a zero identification.
+
+\subsection{The SYN-ACK}\label{sec:cap-synack}
+
+The exchange's Linux kernel answers 18.3~$\mu$s later (\cref{tab:cap-synack}).
+
+\input{data/ch11-synack}
+
+Two things in it follow from the SYN's lack of options.
+Linux offers window scale, SACK and timestamps only if the SYN did, so the SYN-ACK carries a single option: the maximum segment size, kind 2, length 4, value 1460 (\texttt{05 b4}).
+Its data offset is 6 words, 24 bytes.
+The connection therefore runs without window scaling, SACK or timestamps for its whole life.
+The advertised window is 64240, Linux's default initial window.
+
+The SYN-ACK's TCP checksum shows the offload described earlier.
+The field holds \texttt{0x1435}, which does not verify.
+The value is the pseudo-header sum without the segment:
+\begin{align*}
+&\texttt{0a0a} + \texttt{0001} + \texttt{0a0a} + \texttt{0002} + \texttt{0006} + \texttt{0018} = \texttt{0x1435},
+\end{align*}
+that is, the two IPv4 addresses (10.10.0.1 and 10.10.0.2), the protocol (6) and the TCP length (24 bytes, \texttt{0x18}).
+The NIC adds the segment's words and complements the result.
+
+\subsection{The third ACK and the sequence arithmetic}
+
+The card's third segment (\cref{tab:cap-ack3}) arrives 191.3~ms after the SYN-ACK.
+That is the card host's polling delay again.
+From SYN to third ACK the handshake costs 191.3~ms at the card, of which the exchange spends 18.3~$\mu$s.
+
+\input{data/ch11-ack3}
+
+\Cref{tab:cap-seq} follows the numbers through the handshake, the login and the first reply.
+
+\begin{table}[ht]
+\centering
+\caption{Sequence and acknowledgement numbers of the first six TCP frames of the logged run. The ISNs are $\text{ISN}_c = 2\,745\,376\,081$ and $\text{ISN}_s = 2\,478\,317\,413$.}\label{tab:cap-seq}
+\footnotesize
+\begin{tabular}{@{}rlllrl@{}}
+\toprule
+Frame & Direction, flags & Sequence & Acknowledgement & Data & Next sequence \\
+\midrule
+1140 & card, SYN & $\text{ISN}_c$ = 2\,745\,376\,081 & 0 & 0 & $\text{ISN}_c+1$ \\
+1141 & exch., SYN+ACK & $\text{ISN}_s$ = 2\,478\,317\,413 & 2\,745\,376\,082 & 0 & $\text{ISN}_s+1$ \\
+1142 & card, ACK & 2\,745\,376\,082 & 2\,478\,317\,414 & 0 & 2\,745\,376\,082 \\
+1143 & card, PSH+ACK & 2\,745\,376\,082 & 2\,478\,317\,414 & 49 & 2\,745\,376\,131 \\
+1144 & exch., ACK & 2\,478\,317\,414 & 2\,745\,376\,131 & 0 & 2\,478\,317\,414 \\
+1145 & exch., PSH+ACK & 2\,478\,317\,414 & 2\,745\,376\,131 & 1072 & 2\,478\,318\,486 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The SYN-ACK acknowledges $\text{ISN}_c + 1$, the third ACK acknowledges $\text{ISN}_s + 1$, and from there each side's acknowledgement is the other side's next sequence number.
+The login request has 49 bytes of data, so the exchange's ACK in frame 1144 carries $2\,745\,376\,082 + 49 = 2\,745\,376\,131$.
+The card's host advertises a window of 65535 in every segment it sends.
+The exchange's window falls with the data it has received: $64240 - 49 = 64191$ after the login, and 64071 once the 3-byte heartbeat and the 117-byte order have arrived.
+
+\section{SoupBinTCP: login}\label{sec:cap-login}
+
+SoupBinTCP (\cref{sec:mkt-soup}) frames a message stream on TCP.
+Every packet is a 2-byte big-endian length, then a 1-byte type, then the payload.
+The length counts the type byte and the payload but not itself.
+TCP can split or merge packets arbitrarily, so a reader (\module{PacketReader} in \file{sw/proto/soupbintcp.py}) buffers bytes until a whole packet has arrived.
+In this capture each TCP segment holds whole packets, apart from one case seen below.
+
+The login request is the first packet of the session (\cref{tab:cap-login}).
+It follows the handshake's third ACK by 130~ms.
+All its fields are fixed-width ASCII.
+Text fields are left-justified and space-padded.
+The sequence number field is a decimal number, right-justified and space-padded.
+
+\input{data/ch11-login}
+
+\Cref{lst:cap-dump1143} is the same frame as a plain hex dump.
+The SoupBinTCP packet starts at offset 54.
+Its 49 bytes are \texttt{00 2f} (length 47 = 1 + 6 + 10 + 10 + 20), \texttt{4c} (\texttt{L}), \texttt{CARD01}, \texttt{pw} and eight spaces, ten spaces for the requested session, and nineteen spaces and \texttt{1} for the requested sequence number.
+An empty requested session asks for the session the server is on, and sequence number 1 asks for every message from the start.
+
+\input{data/ch11-dump1143}
+
+\subsection{Login accepted and the replay}\label{sec:cap-replay}
+
+The exchange answers 223.6~$\mu$s after the login request was timestamped, with its ACK of the request first (frame 1144, 12.8~$\mu$s after the request).
+The data comes in two segments.
+Frame 1145 holds 1072 bytes, and frame 1146 holds 931 more.
+A SoupBinTCP packet straddles the two: 9 bytes of it end frame 1145 and the other 21 start frame 1146.
+The login-accepted packet is the first 33 bytes of frame 1145 (\cref{tab:cap-accepted}).
+
+\input{data/ch11-accepted}
+
+The session is \texttt{SIM0000001}, the same string the feed's MoldUDP64 header carries (\cref{sec:cap-feed}).
+The sequence number field is 1: the server sends the first message of the session next, because the card asked for everything.
+What follows in the stream is 25 sequenced-data packets, the replies to orders of earlier attempts, which the server keeps for the session:
+\begin{itemize}
+\item the first 15 are from the first attempts: five Order Accepted (type \texttt{A}, 142 bytes with the framing) for the tokens \texttt{00000000000001}, \texttt{00500000000001} to \texttt{00500000000003} and \texttt{00000000000002}, the five matching Order Canceled (type \texttt{C}, 40 bytes), and five Order Rejected (type \texttt{J}, 30 bytes);
+\item the last 10 are from the attempt before this one: five Order Accepted and five Order Canceled, for the tokens \texttt{00172906705000}, \texttt{00672906705000} to \texttt{00672906705002} and \texttt{00172906705001}.
+\end{itemize}
+These tokens differ from the logged run's, which carry the digits 5621950 where the earlier attempt's carry 2906705.
+The log reports the result as \texttt{SoupBinTCP login through the card: session 'SIM0000001', next sequence 26}.
+The host reads the 25 messages and sends nothing in return, since TCP acknowledges them.
+They leave the session ready for new orders.
+
+\section{OUCH orders and the hand-off}\label{sec:cap-orders}
+
+The session carries orders in two ways.
+Before the hand-off the host builds each order frame in full: it picks the TCP sequence number, the acknowledgement, the IPv4 identification and the order token, and computes both checksums.
+After the hand-off the card owns the connection's numbers, so the host builds the frame with the sequence number, the acknowledgement and the IPv4 identification zero and the checksums computed as for zero, and the card's stamper (\cref{sec:t2t-stamper}) writes the real values as the frame streams to the MAC.
+A host order sent while the card owns the flow still carries the host's own token, and the stamper leaves it alone; only an order fired by the card's trigger gets its token from the card's counter.
+The capture holds both kinds in one TCP connection, which lets one compare them field by field.
+
+\subsection{An Enter Order built by the host}
+
+Frame 1156 is the first order, sent 5.51~s into the run (\cref{tab:cap-ord-host}).
+It is an unsequenced-data packet (type \texttt{U}): the 2-byte SoupBinTCP length 115, the packet type, and a 114-byte OUCH Enter Order (type \texttt{O}, \cref{sec:mkt-ouch}).
+The Order Token, 14 ASCII digits, is \texttt{00175621950000}.
+The OUCH message starts at frame offset 57, so the token occupies bytes 58 to 71.
+The order book ID is 7, the side is \texttt{B}, the quantity is 5, and the price is 900 (a signed 32-bit integer; the order book has two decimals).
+
+\input{data/ch11-ord-host}
+
+The long padded fields in the table are shown as a byte value with a repeat count, such as \texttt{20 $\times$ 16}.
+
+\subsection{An Enter Order stamped by the card}
+
+The log puts the hand-off after the host order and before the card-stamped ones.
+The next three Enter Orders (frames 1169, 1173 and 1176) are card-stamped.
+Their tokens are \texttt{00675621950000}, \texttt{00675621950001} and \texttt{00675621950002}.
+They are host orders sent while the card owns the flow (\cref{sec:t2t-handoff}).
+The host built each of them with its own token in place and with a zero sequence number, a zero acknowledgement and a zero IPv4 identification, and the flow stamper wrote the live values of those three fields as the bytes passed (\cref{sec:t2t-stamper}).
+The session sends such an order with \texttt{send\_order(packet, with\_token=False)} (\file{sw/apps/t2tsession/session.py}, \file{sw/flow/tcp.py}), so its frame is tagged without the counter and the stamper does not touch the token.
+Nothing in a frame says which side wrote it, and the identifications and sequence numbers show no seam.
+\Cref{tab:cap-ord-card} shows the second one, and \cref{lst:cap-dump1173} gives it as a hex dump.
+
+\input{data/ch11-ord-card}
+
+\input{data/ch11-dump1173}
+
+The stamped fields of the three card orders and the two host orders on either side are in \cref{tab:cap-stamp}.
+
+\begin{table}[ht]
+\centering
+\caption{The stamped fields of the five Enter Orders in the run. Sequence and acknowledgement numbers are relative to the two ISNs of \cref{tab:cap-seq}.}\label{tab:cap-stamp}
+\footnotesize
+\input{data/ch11-stampcmp}
+\end{table}
+
+Four things stand out in the comparison.
+
+\begin{enumerate}
+\item The card's sequence numbers continue from the host's.
+The host order 1156 starts at relative sequence 53 and ends at 170 ($53 + 117$).
+A 3-byte client heartbeat (frame 1165) follows, so the first card-stamped order starts at 173.
+The stamped orders then follow each other with no gap: $173 + 117 = 290$, $290 + 117 = 407$, $407 + 117 = 524$.
+\item The IPv4 identifications run 15, 16, 17: one per frame.
+The frame before them (frame 1167, a host ACK) has 14.
+The identification keeps counting through the host's frames on either side.
+\item The acknowledgement is the same, 2158 in the exchange's sequence space, in all three card-stamped orders.
+The card does not track received data.
+The host reads the exchange's segments and writes the new ACK into the flow (\cref{sec:t2t-handoff}).
+The host's JTAG-paced loop had not written a newer value when the three orders left.
+\item The tokens are the host's own, from the upper half of the session's token range: \texttt{host\_token} starts at the token base plus $5\times10^{11}$, so the base \texttt{00175621950000} gives \texttt{00675621950000} (\cref{sec:t2t-handoff}).
+That half is for host orders sent while the card owns the flow.
+The lower half is counted by the card's counter, which moves only when the card's trigger fires an order.
+The trigger did not fire in this run, so the take-back returned 175621950001, and the host's order after it carries \texttt{00175621950001}, one past its earlier token.
+\end{enumerate}
+
+\subsection{Checking the checksums}
+
+The card has to leave the IPv4 and TCP checksums correct after it changes the identification, the sequence number and the acknowledgement (and, for a trigger's order, the token).
+It does not recompute them.
+It adds the new words into the host's checksum, as RFC~1624 allows (\cref{sec:net-csum-mods}).
+The host's frame is built with the checksums computed as if the stamped fields were zero.
+Both checksums are the one's complement of a sum of 16-bit words, so adding a word to the sum is adding it to the complemented checksum before complementing again.
+
+The script recomputes every checksum of the 54 frames the card sent in the logged run.
+All of them verify, whether the card stamped them or not.
+For frame 1173 it also rebuilds the host's template (identification, sequence number and acknowledgement set to zero, the token as the host wrote it) and replays the stamp.
+
+\textbf{IPv4 header.}
+The header words of frame 1173 are \texttt{4500 009d 0010 4000 4006 ---- 0a0a 0002 0a0a 0001}.
+The template, with the identification zero, has the checksum \texttt{0x2645}.
+The stamper adds the identification, \texttt{0x0010}:
+\begin{align*}
+\sim\texttt{0x2645} &= \texttt{0xd9ba} \\
+\texttt{0xd9ba} + \texttt{0x0010} &= \texttt{0xd9ca} \\
+\sim\texttt{0xd9ca} &= \texttt{0x2635}.
+\end{align*}
+The frame carries \texttt{0x2635}.
+Summing the header words from scratch gives the same, \texttt{0xd9ca} before the complement.
+
+\textbf{TCP segment.}
+The template's TCP checksum, with the token \texttt{00675621950001} already in the payload, is \texttt{0xef44}.
+The stamper adds four 16-bit words: the sequence number (\texttt{a3a3}, \texttt{1e73}) and the acknowledgement (\texttt{93b8}, \texttt{27d3}).
+Their sum is \texttt{0x17da1}:
+\begin{align*}
+\sim\texttt{0xef44} &= \texttt{0x10bb} \\
+\texttt{0x10bb} + \texttt{0x17da1} &= \texttt{0x18e5c} \\
+\text{fold: } \texttt{0x8e5c} + \texttt{0x1} &= \texttt{0x8e5d} \\
+\sim\texttt{0x8e5d} &= \texttt{0x71a2}.
+\end{align*}
+The frame carries \texttt{0x71a2}.
+The token's words do not appear in this sum because they were in the template already.
+A replay that zeroes the token in the template and then adds its seven words back closes too, since the sum is linear: it shows the checksum is right, not which side wrote the token.
+The code says that: the session sends these orders with \texttt{with\_token=False}.
+The full sum over the 137-byte segment and the 12-byte pseudo-header gives the same result:
+\begin{align*}
+\text{pseudo-header} &= \texttt{0a0a} + \texttt{0002} + \texttt{0a0a} + \texttt{0001} + \texttt{0006} + \texttt{0089} \\ &= \texttt{0x14a6} \\
+\text{TCP header, no checksum} &= \texttt{0x38dfd} \\
+\text{payload (padded to even)} &= \texttt{0x6ebb0} \\
+\text{total} &= \texttt{0xa8e53} \to \texttt{0x8e53} + \texttt{0xa} = \texttt{0x8e5d} \\ \sim\texttt{0x8e5d} &= \texttt{0x71a2}.
+\end{align*}
+The TCP length in the pseudo-header is \texttt{0x89}, 137 bytes: a 20-byte header and a 117-byte payload.
+
+\subsection{The exchange's replies}
+
+The exchange answers every order with an Order Accepted, sequenced data (type \texttt{S}) holding an OUCH message of type \texttt{A}.
+\Cref{tab:cap-acc} shows the reply to the first card-stamped order.
+The exchange answers 239~$\mu$s after the order frame.
+The replies to the other two stamped orders take 280 and 206~$\mu$s, and the reply to the host's order 1156 takes 288~$\mu$s.
+These times belong to the simulator, a Python process on kernel sockets (\cref{sec:sw-orderserver}).
+
+\input{data/ch11-acc}
+
+The reply echoes the token, the order book ID, the side, the quantity and the price.
+It adds the exchange's timestamp in nanoseconds since midnight, the exchange's order ID, and the order state \texttt{1}, meaning on the book.
+The five orders of the run are accepted with the consecutive order IDs 1197 to 1201, and the log reports \texttt{order id 1197} for the first.
+
+\section{Heartbeats, cancels and logout}\label{sec:cap-session}
+
+\subsection{Heartbeats}
+
+SoupBinTCP keeps an idle connection alive with a heartbeat packet in each direction.
+It carries no payload: the 2-byte length is 1, and the type is \texttt{H} from the server and \texttt{R} from the client.
+Each side sends one when it has had nothing else to send for a second (\cref{sec:mkt-soup}).
+\Cref{tab:cap-hbs} is the server's, \cref{tab:cap-hbc} the client's.
+
+\input{data/ch11-hbs}
+\input{data/ch11-hbc}
+
+In the logged run the server sends ten heartbeats, at 3.35, 4.35, 5.35, 6.51, 7.51, 9.01, 10.01, 11.01, 12.01 and 14.78~s of run time.
+They arrive about one second apart whenever the connection is idle.
+The client sends six, at 5.30, 6.73, 9.81, 10.91, 12.01 and 15.52~s.
+The client's are irregular, because they leave at the pace of the host's polling loop.
+The log reports \texttt{heartbeats through the stamp: 2 sent, the server still heard}.
+Heartbeats the host sends while the card owns the flow pass the stamper without a token, so only the sequence number, the acknowledgement, the identification and the checksums change.
+
+\subsection{Cancel and canceled}
+
+A Cancel Order (OUCH type \texttt{X}) is the shortest OUCH message: the type byte and the 14-byte token of the order to cancel, 15 bytes in an 18-byte SoupBinTCP packet (\cref{tab:cap-canc}).
+This one cancels \texttt{00175621950000}, the host's first order.
+
+\input{data/ch11-canc}
+
+The exchange answers with an Order Canceled (type \texttt{C}, \cref{tab:cap-cancd}) 173.2~$\mu$s later.
+It repeats the token, the order book ID, the side and the exchange's order ID, and adds a reason code, here 1.
+The run has five cancels, one per live order, and the log reports \texttt{cancels: 5 live orders canceled}.
+The cancels come after the take-back, so the host builds them in full, as it built the first order.
+
+\input{data/ch11-cancd}
+
+\subsection{Logout and the close}
+
+The client ends the session with a logout request (type \texttt{O}, \cref{tab:cap-logout}).
+The server acknowledges it, sends its own FIN, and the client answers with its FIN.
+
+\input{data/ch11-logout}
+
+The close takes seven frames, 1224 to 1230.
+The logout request (frame 1224) has relative sequence 743 and 3 bytes of data.
+The server acknowledges it at once (frame 1225, acknowledgement 746) and sends FIN+ACK at relative sequence 2944 in the next frame, 122~$\mu$s after the logout.
+The client's FIN follows (frame 1227, sequence 746), and the server's ACK of it carries 747 (frame 1228).
+The two last frames are the client's ACKs of the server's FIN, with acknowledgement 2944 and then 2945 (frames 1229 and 1230, at 16.25 and 16.35~s).
+The log marks the end as \texttt{logout: TCP done}.
+
+\section{The market data feed}\label{sec:cap-feed}
+
+The exchange publishes its market data as MoldUDP64 datagrams to the multicast group 239.1.1.1, UDP port 31001 (\cref{sec:mkt-mold}).
+Of the 1251 frames in the file, 673 are feed datagrams.
+They fall into the following frame sizes, in bytes before the FCS: 82 (14 frames), 89 (22), 109 (14), 116 (40), 156 (2), 196 (425), 203 (154), 330 (1) and 403 (1).
+They carry 2640 messages, in sequence numbers 1 to 2640, with no gap.
+The mix is 1220 Add Order (type \texttt{A}), 1198 Order Delete (\texttt{D}), 217 Seconds (\texttt{T}), and, once each at the start, one System Event (\texttt{S}), two Order Book Directory (\texttt{R}) and two Order Book State (\texttt{O}) messages.
+There are no Order Executed or Trade messages, because no order of the simulated market crosses.
+
+\subsection{The Ethernet, IPv4 and UDP headers}
+
+A MoldUDP64 datagram is addressed to the multicast MAC \texttt{01:00:5e:01:01:01}.
+It is formed from the low 23 bits of the group address \texttt{239.1.1.1} behind the fixed prefix \texttt{01:00:5e} (\cref{sec:net-mcast}).
+The IPv4 header has TTL 1, protocol 17 and the DF bit.
+The UDP header has source port 36124 (\texttt{0x8d1c}) and destination port 31001 (\texttt{0x7919}).
+The UDP checksum shows the same offload as the TCP checksum of the exchange: the field is a pseudo-header sum that the NIC completes, so it does not verify at this tap.
+The IPv4 header checksum of every datagram does verify.
+
+\subsection{A datagram with two Add Order messages}
+
+\Cref{tab:cap-feed1} decodes frame 1.
+After the UDP header comes the MoldUDP64 header (\cref{sec:mkt-mold}): a 10-byte session, an 8-byte sequence number of the first message, and a 2-byte message count.
+Each message follows as a block with a 2-byte length.
+This datagram starts at sequence number 7 and holds two messages, so the next datagram starts at 9.
+Each message is an ITCH Add Order (\texttt{A}, 45 bytes).
+The order book ID is 9 (symbol \texttt{SIMB}), the first order is a buy at price 998 and the second a sell at 1002, each of quantity 5, with order IDs 1 and 2.
+The ranking time is the full nanosecond count since the epoch, where the 32-bit timestamp holds only the nanoseconds since the last Seconds message.
+
+\input{data/ch11-feed1}
+
+\subsection{A datagram with deletes}
+
+A datagram may hold messages of several types.
+\Cref{tab:cap-feed3} decodes frame 3: a Seconds message (type \texttt{T}) that sets the new second, 1\,798\,104\,334; two Order Deletes for orders 1 and 2, the book's old bid and offer; and two Add Orders for orders 5 and 6, the new bid at 997 and offer at 1001.
+The exchange simulator refreshes the quote of each book in this way, the old one deleted and the new one added in the same datagram.
+This datagram crosses a second boundary, so it opens with a Seconds message.
+
+\input{data/ch11-feed3}
+
+\subsection{The first datagram}
+
+The very first datagram (frame 0, 403 bytes) is the start of the session.
+It holds six messages: a Seconds message, a System Event with code \texttt{O} (start of messages), two Order Book Directory messages for books 7 and 9, and two Order Book State messages that put both books into \texttt{CONTINUOUS} trading (\cref{tab:cap-feed0}).
+A directory message is 130 bytes, the longest of the feed, and \cref{tab:cap-dir} decodes the first.
+
+\input{data/ch11-feed0}
+\input{data/ch11-dir}
+
+\subsection{No MoldUDP64 heartbeat}
+
+A MoldUDP64 heartbeat is a datagram with a message count of zero, sent when the feed is idle so that receivers can tell a quiet feed from a dead one (\cref{sec:mkt-gap}).
+This capture contains none.
+All 673 datagrams carry at least one message, so the exchange simulator sends no heartbeat.
+The gaps between datagrams show it: the shortest is 0.18~ms, the median is 214~ms, and the longest, 495.6~s, falls between the last datagram of attempt~6 and the next one while the simulator's market stood still.
+A receiver of this feed can detect a loss only by a gap in the sequence numbers, and the host book of the log does so: \texttt{host book equals the exchange's: 20 feed datagrams in 40 s, 2 books, 19 levels, gaps 0}.
+
+\section{The poisoned datagrams}\label{sec:cap-poison}
+
+The log records one more event of the run: \texttt{sent 4 poisoned datagrams to 10.10.0.1:9} at 24.96~s of its clock, 0.33~s after its \texttt{logout} line.
+A poisoned frame is one the card deliberately ends with a bad FCS (\cref{sec:mac-fcs}), so that the receiver drops it and the flow does not advance (\cref{sec:t2t-stamper}).
+The test sends four of them to the exchange's discard port, 9, to check that the mechanism works through the whole path.
+
+The capture contains none of them.
+A search for UDP port 9 finds no frame.
+The last frame the card sent is its ACK at 16.35~s of run time, and after it the file holds only feed datagrams.
+The X520 checked the FCS of the four frames and dropped them before the kernel could deliver them to the tap.
+
+The counters of the log show that the frames reached the exchange's NIC:
+\begin{itemize}
+\item the partner's \texttt{rx\_crc\_errors} rose by 4;
+\item the card's \texttt{tx\_fcs\_errors} rose by 4.
+\end{itemize}
+The log's line is
+\begin{lstlisting}
+ok    only the deliberate poisons had a bad FCS: 4 sent; partner rx_crc_errors +4, card tx_fcs_errors +4
+\end{lstlisting}
+The first counter is the X520's, which counts frames dropped for a bad FCS on receive.
+The second is the card's own transmit statistics (\cref{sec:nic-stats}).
+Both moved by exactly the four datagrams sent, so no good frame of the run was damaged.
+
+The card's cumulative counters at the end of the run support this reading:
+
+\begin{lstlisting}
+card port 0: Traffic(rx_frames=969, rx_bytes=150659, rx_fcs_errors=9,
+  tx_frames=311, tx_bytes=21799, tx_fcs_errors=16)
+\end{lstlisting}
+The capture holds 295 frames sent by the card, and the card counted 311.
+The difference is 16 frames, and the card's \texttt{tx\_fcs\_errors} is 16.
+So the frames missing from the capture are the frames that left the card with a bad FCS: the four of this run and twelve from before it.
+The counters are cumulative since the bitstream was loaded, not per run, which is why the log's check compares deltas.
+The byte counts cannot be compared the same way.
+The transmit counters count the stream into the MAC, before the MAC pads a short frame to 60 bytes (\file{rtl/nic/port\_stats.sv}), while the capture shows the padded frame.
+On the receive side the card counted 969 frames, against 956 frames sent by the exchange in the capture.
+The difference of 13 frames is not explained by the file.
+The \texttt{rx\_fcs\_errors} of 9 is not attributed by the log either.
+
+\section{The whole capture}\label{sec:cap-timeline}
+
+\Cref{tab:cap-counts} counts every frame in the file by type, and gives the smallest and largest frame of each type, for the whole file and for the logged run alone.
+The sizes are as captured, without the FCS.
+Card frames of fewer than 60 bytes are padded to 60.
+
+\begin{table}[ht]
+\centering
+\caption{Frames and frame sizes (bytes, without FCS) by type.}\label{tab:cap-counts}
+\footnotesize
+\input{data/ch11-counts}
+\end{table}
+
+\Cref{fig:cap-timeline} plots frames per 10~s over the file, stacked by type.
+The feed (about one datagram per two seconds on average) is the base layer.
+The seven attempts show as bursts of ARP, ICMP and TCP.
+Attempt~3 has the most frames, 233 TCP frames, because its session ran for about two minutes.
+The long stretches with only the feed are the quiet periods between sessions.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=\textwidth,height=6.2cm,ybar stacked,bar width=1.6pt,xlabel={time in file (s)},ylabel={frames per 10 s},
+  xmin=0,xmax=1255,ymin=0,legend style={at={(0.98,0.98)},anchor=north east,font=\scriptsize},
+  tick label style={font=\footnotesize},scaled y ticks=false]
+\addplot[fill=blue!55,draw=blue!55] table[x=t,y=feed]{data/ch11-tl.dat};
+\addplot[fill=orange!80,draw=orange!80] table[x=t,y=arp]{data/ch11-tl.dat};
+\addplot[fill=green!55!black,draw=green!55!black] table[x=t,y=icmp]{data/ch11-tl.dat};
+\addplot[fill=red!70,draw=red!70] table[x=t,y=tcp]{data/ch11-tl.dat};
+\legend{feed (UDP),ARP,ICMP,TCP}
+\end{axis}
+\end{tikzpicture}
+\caption{All 1251 frames, in bins of 10~s. The seven bursts of ARP, ICMP and TCP are the attempts of \cref{tab:cap-runs}; the seventh, at 1188.6~s, is the logged run.}\label{fig:cap-timeline}
+\end{figure}
+
+\Cref{fig:cap-run} zooms into the logged run, in bins of one second, with the TCP frames split by direction.
+The card's three ICMP pairs, the ARP exchange and the exchange's three pings fill the first two seconds.
+The handshake and the login follow, then the orders (seconds 5 to 8 and 12), the cancels (second 13) and the close (seconds 15 and 16).
+The exchange's frames between are the steady heartbeats and the acknowledgements.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=\textwidth,height=6.2cm,ybar stacked,bar width=6pt,xlabel={run time (s)},ylabel={frames per second},
+  xmin=0,xmax=56,ymin=0,legend style={at={(0.98,0.98)},anchor=north east,font=\scriptsize},
+  tick label style={font=\footnotesize},scaled y ticks=false]
+\addplot[fill=blue!55,draw=blue!55] table[x=t,y=feed]{data/ch11-tl2.dat};
+\addplot[fill=orange!80,draw=orange!80] table[x=t,y=arp]{data/ch11-tl2.dat};
+\addplot[fill=green!55!black,draw=green!55!black] table[x=t,y=icmp]{data/ch11-tl2.dat};
+\addplot[fill=red!70,draw=red!70] table[x=t,y=tcpc]{data/ch11-tl2.dat};
+\addplot[fill=purple!60,draw=purple!60] table[x=t,y=tcpx]{data/ch11-tl2.dat};
+\legend{feed,ARP,ICMP,TCP from card,TCP from exchange}
+\end{axis}
+\end{tikzpicture}
+\caption{The logged run (frames 1124 to 1250), in bins of one second. The TCP session lies in the first 17~s; after the close only the feed remains.}\label{fig:cap-run}
+\end{figure}
+
+\section{Timing, and what the card would do}\label{sec:cap-timing}
+
+All the delays in this capture on the card's side are the host's.
+\Cref{tab:cap-times} collects them next to the exchange's.
+
+\begin{table}[ht]
+\centering
+\caption{Request-to-answer times in the logged run.}\label{tab:cap-times}
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Exchange answers the card & Frames & Time \\
+\midrule
+ARP reply to the card's request & 1124, 1125 & 26.1~$\mu$s \\
+ICMP echo reply to the card's request & 1126, 1127 & 37.8~$\mu$s \\
+SYN-ACK to the card's SYN & 1140, 1141 & 18.3~$\mu$s \\
+ACK of the login request & 1143, 1144 & 12.8~$\mu$s \\
+Login accepted after the login request & 1143, 1145 & 223.6~$\mu$s \\
+Order Accepted to a host order & 1156, 1158 & 288.5~$\mu$s \\
+Order Accepted to a card-stamped order & 1169, 1171 & 239.1~$\mu$s \\
+Order Canceled to a cancel & 1201, 1202 & 173.2~$\mu$s \\
+\midrule
+Card host answers the exchange & Frames & Time \\
+\midrule
+ARP reply to the exchange's request & 1132, 1133 & 180.3~ms \\
+ICMP echo reply to the exchange's \cmd{ping} & 1134, 1135 & 244.1~ms \\
+Third ACK after the SYN-ACK & 1141, 1142 & 191.3~ms \\
+Between two card-stamped orders & 1169, 1173 & 202.3~ms \\
+ & 1173, 1176 & 201.5~ms \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The upper half measures the exchange, a Python process on a Linux kernel, from the frame's arrival to its reply.
+The lower half measures how soon the card's host answered, which the host's JTAG polling loop sets.
+Each frame the host sends takes one JTAG transaction of about 5~ms per 32-bit word, and each frame it receives is noticed when a poll finds it and is read out the same way.
+That is why the card-stamped orders are 202 and 201~ms apart in the capture: the interval is the host's loop writing the transmit ring, not a limit of the card.
+
+The card's own latency is not visible here.
+The modelled and simulated latencies are in \file{docs/latency\_budget.md}, and \cref{ch:t2t} derives them.
+For the low-latency MAC and PCS the wire boundary, from the start block of the ingress frame to the start block of the order, is 18.0 to 20.0 clock cycles (112 to 124~ns at 6.206~ns per cycle).
+About 11 of those cycles are the 88 bytes up to the trigger byte arriving on the line.
+The fabric boundary is 14.0 to 16.0 cycles (87 to 99~ns).
+These are simulation results, and the GTY transceivers' own latency is excluded (\cref{ch:mac}).
+They apply to an order the card sends from its own hot path.
+The orders in this chapter are built by the host, and the card stamps some of them.
+The stamper adds no clock cycle (\cref{sec:t2t-stamper}), but the host's JTAG ring writes that start each of them take around 100 to 200~ms.
+That is about six orders of magnitude above the hot path's 112 to 124~ns.
+
+The capture shows three things.
+A real X520 accepted every good frame the card sent, the stamped ones included: the exchange's TCP stack and its order server took the stamped orders and answered them.
+The stamped frames carry gap-free sequence numbers and identifications across the hand-off, and their checksums verify.
+A deliberately corrupted frame is dropped by a real NIC for its FCS, and the counters of both ends agree on how many.
+It does not measure the latency of the hot path, which has no frame in this file.
+That measurement needs a timestamping tap on the cable.

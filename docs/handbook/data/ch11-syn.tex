@@ -1,0 +1,30 @@
+\begingroup\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}r l l p{5.4cm}@{}}
+\caption{The SYN (frame 1140, t = 1190.624873 s).}\label{tab:cap-syn}\\
+\toprule Off & Bytes & Field & Value \\ \midrule \endfirsthead
+\toprule Off & Bytes & Field & Value \\ \midrule \endhead
+\bottomrule \endfoot
+0 & \texttt{b4 96 91 16 fd a0} & Destination MAC & b4:96:91:16:fd:a0 (exchange X520) \\
+6 & \texttt{02 53 42 45 00 02} & Source MAC & 02:53:42:45:00:02 (card port 0) \\
+12 & \texttt{08 00} & EtherType & 0x0800 (IPv4) \\
+14 & \texttt{45} & Version, IHL & 0x45 (IPv4, 5 words) \\
+15 & \texttt{00} & DSCP, ECN & 0x00 \\
+16 & \texttt{00 28} & Total length & 40 \\
+18 & \texttt{00 00} & Identification & 0x0000 (0) \\
+20 & \texttt{40 00} & Flags, fragment & 0x4000 (DF) \\
+22 & \texttt{40} & TTL & 64 \\
+23 & \texttt{06} & Protocol & 6 (TCP) \\
+24 & \texttt{26 ba} & Header checksum & 0x26ba (verifies) \\
+26 & \texttt{0a 0a 00 02} & Source IP & 10.10.0.2 \\
+30 & \texttt{0a 0a 00 01} & Destination IP & 10.10.0.1 \\
+34 & \texttt{b0 a5} & Source port & 45221 \\
+36 & \texttt{0f a0} & Destination port & 4000 \\
+38 & \texttt{a3 a3 1d 51} & Sequence number & 2745376081 (0xa3a31d51) \\
+42 & \texttt{00 00 00 00} & Acknowledgement & 0 (0x00000000) \\
+46 & \texttt{50} & Data offset & 5 (20 bytes) \\
+47 & \texttt{02} & Flags & 0x02 (SYN) \\
+48 & \texttt{ff ff} & Window & 65535 \\
+50 & \texttt{1a 92} & Checksum & 0x1a92 (verifies) \\
+52 & \texttt{00 00} & Urgent pointer & 0 \\
+54 & \texttt{00 00 00 00 00 00} & Ethernet padding & zero fill to 60 bytes \\
+\end{longtable}\endgroup

@@ -1,0 +1,22 @@
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule & \multicolumn{3}{c}{Whole file} & \multicolumn{3}{c}{Logged run} \\ \cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Frame type & Frames & Min & Max & Frames & Min & Max \\ \midrule
+MoldUDP64 feed datagram & 673 & 82 & 403 & 30 & 82 & 203 \\
+ARP request (card) & 7 & 60 & 60 & 1 & 60 & 60 \\
+ARP reply (exchange) & 7 & 42 & 42 & 1 & 42 & 42 \\
+ARP request (exchange) & 10 & 42 & 42 & 1 & 42 & 42 \\
+ARP reply (card) & 2 & 60 & 60 & 1 & 60 & 60 \\
+ICMP echo request (card) & 18 & 60 & 60 & 3 & 60 & 60 \\
+ICMP echo reply (exchange) & 18 & 56 & 56 & 3 & 56 & 56 \\
+ICMP echo request (exchange) & 18 & 98 & 98 & 3 & 98 & 98 \\
+ICMP echo reply (card) & 18 & 98 & 98 & 3 & 98 & 98 \\
+TCP SYN (card) & 14 & 60 & 60 & 1 & 60 & 60 \\
+TCP SYN-ACK (exchange) & 5 & 58 & 58 & 1 & 58 & 58 \\
+TCP pure ACK (card) & 131 & 60 & 60 & 26 & 60 & 60 \\
+TCP pure ACK (exchange) & 86 & 54 & 54 & 11 & 54 & 54 \\
+TCP data (card) & 102 & 60 & 171 & 18 & 60 & 171 \\
+TCP data (exchange) & 130 & 57 & 1126 & 22 & 57 & 1126 \\
+TCP FIN (card) & 3 & 60 & 60 & 1 & 60 & 60 \\
+TCP FIN (exchange) & 9 & 54 & 96 & 1 & 54 & 54 \\
+\midrule Total & 1251 & & & 127 & & \\
+\bottomrule\end{tabular}

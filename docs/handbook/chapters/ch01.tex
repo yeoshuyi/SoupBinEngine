@@ -1,0 +1,575 @@
+\chapter{Introduction and system overview}\label{ch:overview}
+
+This handbook describes SoupBinEngine, a 10 Gb/s Ethernet network interface card (NIC) that is built to trade.
+It receives an exchange's market-data feed, decodes it, and is designed to send an order frame from the card itself, before the host has seen the market-data frame that caused it.
+The same card is also an ordinary two-port NIC for the host, so the host can run TCP, ARP, login and housekeeping through it.
+
+The book is written for a reader who has written RTL.
+It assumes you know clock domains, FIFOs, pipeline registers and timing closure.
+It assumes you know little about Ethernet, PCIe, TCP, MoldUDP64, ITCH, SoupBinTCP and OUCH.
+Each protocol chapter therefore teaches the protocol first, with its byte layout and a worked example, and then shows the module that implements it, with its pipeline, its latency in cycles and a code excerpt.
+This first chapter gives the whole picture so that the later chapters have a place to attach.
+
+\section{What the project is}\label{sec:ovw-what}
+
+SoupBinEngine turns an AS02MC04 card into a tick-to-trade engine for a derivatives exchange that publishes ITCH market data and takes OUCH orders.
+\emph{Tick-to-trade} is the delay between a market-data message arriving at the machine and the first bit of the resulting order leaving it.
+For a card that decides in hardware, that delay is a few tens of nanoseconds, so every register stage on the path is counted.
+
+The project has four parts.
+
+\begin{enumerate}
+  \item \textbf{The card design} (\file{rtl/}).
+    SystemVerilog for the Kintex UltraScale+ FPGA: our own low-latency 10GBASE-R MAC and PCS, a receive classifier, a transmit multiplexer with pre-emption, host frame rings, TCP flow hand-off, and packet helpers for the hot path.
+  \item \textbf{The host software} (\file{sw/}).
+    Python that drives the card's registers and rings over JTAG or PCIe, builds the order book from the card's copy of the feed, runs the order sessions, and applies strategy rules.
+  \item \textbf{The exchange simulator} (\file{tools/mock\_titan}).
+    A matching engine, a MoldUDP64/ITCH publisher and a SoupBinTCP/OUCH order server, so the whole loop can run in the lab without the real exchange.
+  \item \textbf{The console} (\file{sw/apps/console}).
+    A web page that shows the loop live and drives it: the books, the sessions, the rules and the bots that trade against the card.
+\end{enumerate}
+
+The wire protocols are layered, and a few terms recur in every chapter, so they are named here.
+
+\begin{description}
+  \item[Market data] arrives as \emph{ITCH} messages (add order, execute, delete) packed into \emph{MoldUDP64} packets, sent as UDP multicast.
+    MoldUDP64 gives every message a sequence number so a receiver can detect a gap.
+  \item[Orders] leave as \emph{OUCH} messages (enter order, cancel) inside \emph{SoupBinTCP} frames, sent over an ordinary TCP connection.
+    SoupBinTCP adds login, heartbeat and sequence numbers to a TCP byte stream.
+\end{description}
+
+\Cref{ch:market} specifies those four protocols byte by byte.
+The layouts in this repository are the Genium INET baseline and the public MoldUDP64 and SoupBinTCP specifications.
+They are marked \texttt{status: unverified} in \file{proto/*.yaml}, because the exchange's own specification documents are licensed and have not been compared against them (\file{docs/specs/VERSIONS.md} records that no protocol has been checked yet).
+The book does not claim access to those documents.
+
+\subsection{What is built and what is not}
+
+The card side is built bottom-up, and the hot path is the last piece.
+\Cref{tab:ovw-status} states plainly which blocks exist as RTL today, so the rest of the book can be read against it.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Status of the major blocks (from the status table in \file{README.md} and the tops in \file{rtl/board/}).}
+  \label{tab:ovw-status}
+  \begin{tabularx}{\textwidth}{@{}lXl@{}}
+    \toprule
+    Block & State & Checked by \\
+    \midrule
+    Low-latency MAC and PCS, receive and transmit & built, on the board & simulation, board \\
+    Two-port NIC, host rings, match table & built; board-tested over JTAG & simulation, board \\
+    PCIe (XDMA) host channel & builds in Vivado; needs the card in a slot & simulation \\
+    Packet helpers (parsers, taps, checksums, stamper) & built & simulation, Vivado out of context \\
+    TCP flow table and stamper (\texttt{FLOWS} $>0$) & built & simulation \\
+    Feed handler, order templates, risk gate, trigger & not yet built in RTL & Python model, latency harness \\
+    Host order book, order sessions, strategy, console & built & unit tests \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+The consequence for this book is that the card-side tick-to-trade path is described in two forms.
+The MAC, the classifier, the mux, the flow stamper and the host rings are real RTL with measured numbers.
+The trigger and the order path are specified by a Python model (\file{sw/hal/mock\_t2t.py}) and by a cycle-accurate latency harness (\file{tb/top/test\_latency\_harness.py}) that wires the real MAC and PCS to decision stages modelled register by register.
+The board tops tie the hot-path ports off (\file{rtl/board/top\_nic\_pcie.sv} drives the \sig{hot\_tx\_*} inputs to zero), so today no frame leaves the card by itself.
+\Cref{ch:t2t} explains that boundary in detail.
+
+\section{The AS02MC04 card}\label{sec:ovw-board}
+
+The target is the AS02MC04, an FPGA accelerator card.
+Its FPGA is an AMD Kintex UltraScale+ \texttt{XCKU3P-FFVB676-1-E} (the Vivado part string in \file{scripts/ooc\_timing.tcl} is \texttt{xcku3p-ffvb676-1-e}).
+The board support package, in the \file{bsp/} submodule, supplies the pin constraints, the build flow, the JTAG helpers and a set of library modules (\module{bsp\_sync\_bit}, \module{bsp\_cdc\_gray\_count}, \module{bsp\_crc32\_word} and others).
+It is by the same author and is credited in \file{ATTRIBUTION.md}.
+
+\begin{table}[tbp]
+  \centering
+  \caption{What the design uses on the card.}
+  \label{tab:ovw-board}
+  \begin{tabularx}{\textwidth}{@{}lX@{}}
+    \toprule
+    Resource & Use \\
+    \midrule
+    FPGA & XCKU3P in an FFVB676 package, speed grade $-1$, 162\,720 CLB LUTs, 325\,440 flip-flops, 360 BRAM tiles (device totals from \file{utilization.rpt}) \\
+    Two SFP cages & Two GTY transceiver channels, SFP0 on X0Y15 and SFP1 on X0Y14, at 10.3125 Gb/s with a 156.25 MHz reference clock (\file{ip/gt\_sfp\_config.tcl}) \\
+    PCIe & XDMA endpoint, Gen3 $\times$8, one H2C and one C2H channel, 256-bit AXI4 at 250 MHz (\file{ip/xdma\_nic.tcl}, \file{docs/nic.md}) \\
+    JTAG & A Digilent cable on the board header; the bring-up host channel and the bitstream loader \\
+    System clock & A 100 MHz differential oscillator, \sig{clk\_100m} \\
+    LEDs, SFP sideband & Heartbeat and link LEDs; module-absent, loss-of-signal and transmit-fault inputs \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+Two details of the board shape the design.
+First, the board has no external memory, so every buffer is a block RAM or a LUTRAM inside the FPGA.
+That is why the host keeps the full order book: the card holds only the small tables that the hot path needs (\file{docs/order\_book.md}).
+Second, bitstreams are loaded over JTAG, which is volatile, and the configuration flash is never written.
+A power cycle restores whatever is in flash, so a bad build cannot leave the card unusable.
+
+The design offers two ways for the host to reach the card.
+Over JTAG, a JTAG-to-AXI master in the 100 MHz system clock gives a few hundred KB/s, which is enough for registers, ping, ARP and TCP session setup.
+Over PCIe, the XDMA endpoint exposes the same address map through BAR 0 and through DMA bursts.
+\Cref{ch:host} covers both.
+
+\section{Layers and naming}\label{sec:ovw-layers}
+
+The source tree is split into layers.
+The layer number says how far a module is from the wire, and it tells you which clock a module lives in and how much latency it may add.
+
+\begin{description}
+  \item[\texttt{l0\_eth}] The 10GBASE-R MAC and PCS.
+    Transceiver words in, frames out, and the reverse.
+    This layer is on the hot path and runs on the 161.13 MHz line clock.
+  \item[\texttt{l1\_line}] The line side of a frame: timestamps, the receive classifier, the transmit multiplexer and pre-emption.
+  \item[\texttt{l1\_host}] The host frame rings, which carry frames between the line clock and the host clock.
+  \item[\texttt{l2\_pkt}] Packet helpers for the hot path: header parsers, a message framer, field taps, checksums, a field stamper and a template emitter.
+  \item[\texttt{l2\_flow}] The TCP flow hand-off: a flow table, a stamper and the host command interface.
+  \item[\texttt{l3\_infra}] Infrastructure that has no protocol knowledge: AXI4-Lite front ends, FIFOs, RAMs, ring readers and writers, clock-domain crossings, an event log, latency probes and timestamps.
+\end{description}
+
+The remaining directories hold the NIC that ties these layers together (\file{rtl/nic}), the board tops (\file{rtl/board}), generated register blocks (\file{rtl/csr}) and generated protocol packages (\file{rtl/proto}).
+
+\Cref{tab:ovw-layout} lists every top-level directory.
+The repository follows two hard rules.
+Each \file{rtl/**/<name>.sv} file declares exactly one module and has its own cocotb test at \file{tb/**/test\_<name>.py}.
+And every register offset and protocol byte offset comes from a YAML description, so the RTL, the host software and the tests read the same numbers.
+\Cref{ch:verif} describes the tools that enforce both.
+
+\begin{table}[tbp]
+  \centering
+  \caption{Repository layout.}
+  \label{tab:ovw-layout}
+  \begin{tabularx}{\textwidth}{@{}lX@{}}
+    \toprule
+    Directory & Contents \\
+    \midrule
+    \file{rtl/l0\_eth} & 10GBASE-R MAC and PCS: gearboxes, block lock, descrambler, scrambler, deframer, FCS, clock crossing \\
+    \file{rtl/l1\_line} & Frame timestamps, receive classifier (\module{line\_demux}), transmit mux (\module{line\_mux}), pre-emption \\
+    \file{rtl/l1\_host} & Host receive and transmit rings and their packet format \\
+    \file{rtl/l2\_pkt} & Parsers, message framer, byte taps, checksums, stamper, template emitter \\
+    \file{rtl/l2\_flow} & Flow table, stamper, host command port \\
+    \file{rtl/l3\_infra} & AXI4-Lite, FIFOs, rings, clock-domain crossings, event log, latency probes \\
+    \file{rtl/nic} & \module{nic\_port} (one cage), \module{nic\_core} (both cages and the host map), \module{port\_stats} \\
+    \file{rtl/board} & Board tops \module{top\_nic}, \module{top\_nic\_pcie}, \module{top\_eth\_ll}; the transceiver wrapper \module{gt\_sfp\_pair} \\
+    \file{rtl/csr}, \file{rtl/proto} & Generated register blocks and protocol offset packages \\
+    \file{tb/} & cocotb testbenches mirroring \file{rtl/}; shared models in \file{tb/lib/} \\
+    \file{csr/}, \file{proto/} & YAML sources for registers and protocol layouts \\
+    \file{constraints/} & Timing constraints on top of the BSP board files \\
+    \file{ip/} & Transceiver wizard and XDMA configuration scripts \\
+    \file{scripts/} & Vivado batch builds, sign-off and out-of-context timing \\
+    \file{tests/hw/} & Board tests, driven over JTAG \\
+    \file{sw/} & Host software: \file{hal} (register and ring access), \file{proto} (codecs), \file{pktio} (raw frames, TAP, pcap), \file{flow} (TCP client), \file{book}, \file{strategy}, \file{apps} \\
+    \file{tools/} & Generators, synthetic feed, exchange simulator, SystemVerilog lint, test-map check \\
+    \file{docs/} & Design notes, latency budget, hardware evidence, this handbook \\
+    \file{bsp/} & The AS02MC04 board support package (a git submodule) \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\section{The data path}\label{sec:ovw-datapath}
+
+\Cref{fig:ovw-datapath} is the map of the book.
+Frames enter at the top left from a cage, pass through the transceiver, the PCS, the MAC and the classifier, and reach either the host rings or the hot output.
+Frames leave along the bottom through the transmit multiplexer, which gives the hot path priority over the host.
+The host rings, the register block, the host channel (JTAG or PCIe) and the host software form the middle row, and the exchange simulator runs behind the partner NIC at the other end of the cable.
+
+\begin{figure}[tbp]
+  \centering
+  \begin{tikzpicture}[
+      x=19mm, y=10mm,
+      font=\scriptsize,
+      blk/.style={draw, rounded corners=1pt, minimum height=9mm, text width=16mm, inner sep=1pt, align=center},
+      rxc/.style={blk, fill=blue!10},
+      lnc/.style={blk, fill=yellow!18},
+      hoc/.style={blk, fill=green!12},
+      ring/.style={blk, left color=yellow!18, right color=green!12},
+      hot/.style={blk, fill=orange!25},
+      ext/.style={blk, fill=gray!12},
+      arr/.style={-{Stealth[length=1.6mm]}, semithick},
+      darr/.style={-{Stealth[length=1.6mm]}, semithick, dashed}
+    ]
+    % receive row
+    \node[ext] (sfp)   at (0,0) {SFP0\\cage};
+    \node[rxc] (gtrx)  at (1,0) {GTY RX};
+    \node[rxc] (gear)  at (2,0) {RX gearbox,\\block lock};
+    \node[rxc] (desc)  at (3,0) {descrambler};
+    \node[blk, left color=blue!10, right color=yellow!18] (cdc) at (4,0) {66-bit clock\\crossing};
+    \node[lnc] (def)   at (5,0) {deframer,\\early view};
+    \node[lnc] (strip) at (6,0) {FCS check\\and strip};
+    \node[lnc] (dmx)   at (7,0) {classifier\\\module{line\_demux}};
+    \foreach \a/\b in {sfp/gtrx, gtrx/gear, gear/desc, desc/cdc, cdc/def, def/strip, strip/dmx}
+      \draw[arr] (\a) -- (\b);
+    % middle row
+    \node[ring] (hrx)   at (6,-1.6) {host RX\\ring};
+    \node[hot]  (hotrx) at (7,-1.6) {hot output};
+    \node[hot, text width=36mm] (t2t) at (6.5,-3.1) {tick-to-trade block\\parse, match, risk, fire};
+    \node[ring] (htx)   at (6,-4.6) {host TX\\ring};
+    \node[hot]  (hottx) at (7,-4.6) {hot input};
+    \node[hoc, text width=28mm] (core) at (4.1,-3.1) {\module{nic\_core} registers,\\nine AXI4-Lite windows};
+    \node[hoc, text width=22mm] (chan)  at (2.45,-3.1) {host channel:\\JTAG-to-AXI\\or PCIe (XDMA)};
+    \node[ext, text width=28mm] (sw) at (0.75,-3.1) {host software\\\file{sw/}: driver, book,\\sessions, strategy};
+    \draw[arr] (dmx) -- (hrx);
+    \draw[arr] (dmx) -- (hotrx);
+    \draw[darr] (hotrx) -- (hotrx |- t2t.north);
+    \draw[darr] (hottx |- t2t.south) -- (hottx);
+    \draw[arr] (hrx.west) -| (core.north);
+    \draw[arr] (core.south) |- (htx.west);
+    \draw[arr, <->] (core) -- (chan);
+    \draw[arr, <->] (chan) -- (sw);
+    % transmit row
+    \node[ext] (sfpo)  at (0,-6.2) {SFP0\\cage};
+    \node[lnc] (gttx)  at (1,-6.2) {GTY TX};
+    \node[lnc] (tgear) at (2,-6.2) {TX gearbox};
+    \node[lnc] (scr)   at (3,-6.2) {scrambler};
+    \node[lnc] (txf)   at (4,-6.2) {frame encoder:\\FCS, pad};
+    \node[lnc] (stamp) at (5,-6.2) {flow\\stamper};
+    \node[lnc] (mux)   at (7,-6.2) {transmit mux\\\module{line\_mux}};
+    \foreach \a/\b in {mux/stamp, stamp/txf, txf/scr, scr/tgear, tgear/gttx, gttx/sfpo}
+      \draw[arr] (\a) -- (\b);
+    \draw[arr] (hottx) -- (mux);
+    \draw[arr] (htx) -- (mux);
+    % partner
+    \draw[arr] ([yshift=9mm]sfp.north) node[above, align=center] {from the partner NIC} -- (sfp.north);
+    \draw[arr] (sfpo.south) -- ++(0,-6mm) node[below] {to the partner NIC};
+    % legend
+    \node[rxc, text width=6mm, minimum height=4mm] (l1) at (1.4,-7.6) {};
+    \node[right=1mm of l1] {recovered RX clock};
+    \node[lnc, text width=6mm, minimum height=4mm] (l2) at (3.4,-7.6) {};
+    \node[right=1mm of l2] {line clock, 161.13 MHz};
+    \node[hoc, text width=6mm, minimum height=4mm] (l3) at (5.7,-7.6) {};
+    \node[right=1mm of l3] {host clock};
+  \end{tikzpicture}
+  \caption{The data path of one cage, from the line to the host. Fill colours give the clock domain; the clock crossing and the host rings join two domains. Solid arrows exist as RTL. The orange blocks and the dashed arrows are the hot path, whose ports exist on \module{nic\_port} and are tied off on the board tops. The host software and the exchange simulator run on the host and on the partner side (\cref{ch:host,ch:software}).}
+  \label{fig:ovw-datapath}
+\end{figure}
+
+Following \cref{fig:ovw-datapath} for a received frame:
+
+\begin{enumerate}
+  \item \textbf{GTY receive.}
+    The transceiver recovers the clock from the incoming 10.3125 Gb/s stream and delivers 64-bit words.
+    The design bypasses the transceiver's receive elastic buffer and its transmit buffer, which removes 7.1 cycles of latency per transmit and receive pair (\file{docs/latency\_budget.md}, measured on the board).
+  \item \textbf{PCS receive} (\cref{ch:phy}).
+    The gearbox finds the 66-bit block boundaries, block lock confirms them, and the descrambler undoes the self-synchronising scrambler.
+  \item \textbf{Clock crossing.}
+    The blocks move from the recovered clock to the shared transmit clock through a small LUTRAM FIFO with Gray-coded pointers, \module{eth\_rx\_cdc}.
+    It has no back-pressure, and the consumer's first register is the only register after it.
+  \item \textbf{MAC receive} (\cref{ch:mac}).
+    The deframer exposes an \emph{early view} of the bytes in the same cycle the block arrives, and an AXI4-Stream view aligned to lane 0.
+    FCS checking runs beside the data and delivers a verdict two cycles after the last beat, so no frame is held waiting for its checksum.
+  \item \textbf{Classifier} (\cref{ch:nic}).
+    \module{line\_demux} routes each frame by header fields, to the host ring, to the hot output, or to both.
+  \item \textbf{Host ring.}
+    A frame for the host is written into a 2 KB slot of a 64-slot ring in the line clock, and the host reads it in its own clock.
+\end{enumerate}
+
+Transmit mirrors this.
+A frame from the host or from the hot path enters \module{line\_mux}, which arbitrates between them and lets the hot path cut into a host frame in progress.
+For an order port, the flow stamper fills in the TCP sequence number, the IP identification and the checksums.
+The MAC encoder pads, appends the FCS (or a deliberately bad one, to poison the frame), and the scrambler and gearbox hand 64-bit words to the transceiver.
+
+\section{Clock domains}\label{sec:ovw-clocks}
+
+Every register in the design belongs to one of a few clock domains, and \cref{ch:verif} shows how each crossing is built and checked.
+The names below match the clocks in the constraints (\file{constraints/nic\_core.xdc}, \file{constraints/nic\_pcie.xdc}).
+
+\begin{table}[tbp]
+  \centering
+  \caption{Clock domains of the NIC tops.}
+  \label{tab:ovw-clocks}
+  \begin{tabularx}{\textwidth}{@{}p{3.6cm}p{2.6cm}X@{}}
+    \toprule
+    Clock & Rate & Source and users \\
+    \midrule
+    line clock (\sig{tx\_clk}, the \sig{clk} of \module{nic\_core}) & 161.13 MHz, 6.206 ns & The transceiver's shared transmit user clock, 10.3125 Gb/s over 64 bits. Everything on the datapath after the clock crossing, the hot path, the TX MAC \\
+    recovered receive clock, one per cage & 161.13 MHz, recovered & Each GTY channel's own receive clock. Only the gearbox, block lock, descrambler and the write side of \module{eth\_rx\_cdc} \\
+    system clock (\sig{clk\_100m}) & 100 MHz & Board oscillator. Transceiver reset controller, status synchronisers, and the host clock of \module{top\_nic} (JTAG) \\
+    host clock, PCIe top & 250 MHz & The XDMA's AXI clock. Host clock of \module{top\_nic\_pcie} \\
+    PCIe reference clock & from the slot & Feeds the XDMA only; asynchronous to all others \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+The line clock and the two recovered clocks run at the same nominal frequency.
+A link allows the partner's clock to differ by up to $\pm$200 ppm, so the receive clock crossing must tolerate a read clock slightly faster or slower than the write clock.
+The FIFO cannot fill in normal use, because blocks arrive at most 32 in every 33 cycles (the 64b/66b gearbox leaves a gap), so occupancy returns to zero or one at every gap (\file{rtl/l0\_eth/eth\_rx\_cdc.sv}).
+
+In \module{top\_nic} the host clock is the 100 MHz system clock.
+In \module{top\_nic\_pcie} the host clock is the XDMA's 250 MHz AXI clock, and the system clock only drives the transceiver reset controller and the status synchronisers.
+\module{nic\_core} has both a \sig{clk} port and a \sig{host\_clk} port, and it does not care which source drives the host side: the Gray-coded ring-index crossings and the snapshot crossings are bounded for the faster of the two (\cref{ch:verif}).
+
+\begin{primer}[Why the line clock is 161.13 MHz]
+  10GBASE-R signals at 10.3125 Gb/s, which is 10 Gb/s times $66/64$ for the 64b/66b line code.
+  A 64-bit datapath consumes one 64-bit word per cycle, so the word clock is $10.3125\,\mathrm{Gb/s} / 64 = 161.1328\,\mathrm{MHz}$, a period of 6.206 ns.
+  The transceiver moves 64-bit words, but each block on the line is 66 bits, so 33 words carry exactly 32 blocks ($33 \times 64 = 32 \times 66 = 2112$ bits).
+  The gearbox therefore has no block to deliver on one cycle in 33, and the datapath sees a gap in the stream on that cycle.
+\end{primer}
+
+\section{AXI4-Stream as used in this design}\label{sec:ovw-axis}
+
+Every frame inside the card is an AXI4-Stream, so the rest of the book assumes this section.
+The interface is the standard one, with a few project-specific conventions.
+
+\begin{table}[tbp]
+  \centering
+  \caption{AXI4-Stream signals in this design.}
+  \label{tab:ovw-axis}
+  \begin{tabularx}{\textwidth}{@{}lrX@{}}
+    \toprule
+    Signal & Width & Meaning here \\
+    \midrule
+    \sig{tdata} & 64 & Eight frame bytes per beat. Byte $i$ of the beat is bits $8i+7:8i$, so the first byte on the wire is bits 7:0 (little-endian lane order) \\
+    \sig{tkeep} & 8 & One bit per byte lane, set for a valid byte. Only the last beat of a frame has a partial \sig{tkeep}. A mid-frame beat has all ones \\
+    \sig{tvalid} & 1 & The beat is valid. May have gaps \\
+    \sig{tlast} & 1 & The last beat of a frame \\
+    \sig{tuser} & 1 & Meaning depends on the stage, see below \\
+    \sig{tready} & 1 & Present only where a stage can stall. Most receive stages have none \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+A frame is a run of beats.
+\Cref{fig:ovw-beats} shows a 75-byte frame as ten beats: nine full beats of eight bytes and a last beat of three bytes ($72 + 3$).
+The first byte of the frame is in lane 0 of beat 0.
+
+\begin{figure}[tbp]
+  \centering
+  \begin{tikzpicture}[font=\scriptsize, x=12mm, y=-6.5mm]
+    \foreach \l in {0,...,7} {
+      \node[anchor=east] at (-0.1,\l) {lane \l};
+    }
+    \foreach \b/\x in {0/0, 1/1, 2/2, 8/4.2, 9/5.2} {
+      \foreach \l in {0,...,7} {
+        \pgfmathtruncatemacro{\byte}{8*\b+\l}
+        \ifnum\b=9
+          \ifnum\l>2
+            \node[draw, minimum width=10mm, minimum height=5.5mm, fill=gray!15] at (\x,\l) {};
+          \else
+            \node[draw, minimum width=10mm, minimum height=5.5mm, fill=blue!10] at (\x,\l) {\byte};
+          \fi
+        \else
+          \node[draw, minimum width=10mm, minimum height=5.5mm, fill=blue!10] at (\x,\l) {\byte};
+        \fi
+      }
+      \node at (\x,-0.9) {beat \b};
+    }
+    \node at (3.1,3.5) {\Large\dots};
+    \node[anchor=west] at (6.0,0) {\sig{tkeep} = \hex{07} and \sig{tlast} = 1 on beat 9};
+    \node[anchor=west] at (6.0,1) {\sig{tkeep} = \hex{FF} on beats 0 to 8};
+    \node[anchor=west] at (6.0,2) {\sig{tuser} = 0 on a good frame};
+    \node[anchor=west] at (6.0,3.4) {Numbers are frame byte indices.};
+  \end{tikzpicture}
+  \caption{A 75-byte frame as AXI4-Stream beats. Grey lanes are unused (\sig{tkeep} bit clear).}
+  \label{fig:ovw-beats}
+\end{figure}
+
+Four conventions are specific to this design.
+
+\paragraph{Null beats.}
+When a frame ends exactly on an 8-byte boundary, the last beat of \module{eth\_rx\_deframe} can be a \emph{null beat} with \sig{tkeep} equal to zero and \sig{tlast} set.
+The data beats before it carry no \sig{tlast}.
+Consumers must therefore accept a last beat with no bytes.
+The header of \file{rtl/l0\_eth/eth\_rx\_deframe.sv} states this.
+
+\paragraph{\sig{tuser} is an error or poison flag on the last beat.}
+On the receive side, \sig{tuser} on the last beat means the frame is damaged: it was cut short by a new start block, a bad block or an unexpected control block.
+After \module{eth\_rx\_strip\_fcs}, it also means the FCS verdict was bad.
+On the transmit side, \sig{tuser} on the last beat is a \emph{poison} request: the transmit MAC replaces the FCS with a deliberately wrong one so the receiving end drops the frame (\cref{ch:mac}).
+Either way, the flag is only meaningful on the beat that carries \sig{tlast}.
+
+\paragraph{No back-pressure on receive.}
+A receive stage that cannot be stalled by its consumer has no \sig{tready}.
+Frames arrive at the line rate and the consumer must keep up; each module header states ``Back-press.: none'' and explains why that is safe.
+On transmit, \module{line\_mux} offers \sig{tready} per input and per output, because the host and the hot path compete for one wire.
+
+\paragraph{Frame starts in lane 0 or lane 4.}
+On the 64b/66b wire, a frame's start block may begin at byte 0 or at byte 4 of a 64-bit block, because the start control character is placed on a four-byte boundary.
+The deframer aligns the stream view to lane 0 in both cases.
+For a lane-4 start, beat $k$ needs the low half of block $k+1$, so the stream view comes one block later, while the early view has no such delay.
+This is the reason the latency headers say ``block $k$ (lane 0) or $k+1$ (lane 4)''.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The ports of the receive deframer (\file{rtl/l0\_eth/eth\_rx\_deframe.sv}). The early view is combinational with the input block; the stream view is registered.},label=lst:ovw-deframe]
+module eth_rx_deframe (
+    input  wire         clk,
+    input  wire         rst,
+    input  wire         lock,       // block lock, synchronised to clk
+
+    input  wire         in_valid,
+    input  wire  [1:0]  in_header,
+    input  wire  [63:0] in_payload,
+
+    output logic        sof,
+    output logic        bad_block,
+    output logic        early_valid,
+    output logic [63:0] early_bytes,
+    ...
+    output logic [63:0] m_axis_tdata,
+    output logic [7:0]  m_axis_tkeep,
+    output logic        m_axis_tvalid,
+    output logic        m_axis_tlast,
+    output logic        m_axis_tuser
+);
+\end{lstlisting}
+
+Every module header in \file{rtl/} lists the same fixed fields, which this book reuses: \emph{Parameters}, \emph{Latency}, \emph{Back-press.} and \emph{Resources}.
+The Latency line counts cycles from a stated input event to a stated output event.
+Hot-path tests assert it (\cref{sec:ver-latency}).
+
+\section{How a frame travels end to end}\label{sec:ovw-endtoend}
+
+This section follows one market-data frame, one decision and one order through the whole system.
+The cycle counts are those of \file{docs/latency\_budget.md}, produced by \file{tb/top/test\_latency\_harness.py}: the real MAC and PCS on both sides, the decision stages modelled register by register.
+All counts are 6.206 ns cycles of the line clock, and the transceivers are excluded unless noted.
+\Cref{ch:captures} decodes real frames of each kind from hardware captures.
+
+\subsection{The frame arrives}
+
+An exchange publisher sends a MoldUDP64 packet to a multicast group (the lab profile uses 239.1.1.1, UDP port 31001, \file{docs/ports.md}).
+Each Ethernet frame carries, from the front of the frame: 14 bytes of Ethernet header, 20 of IPv4, 8 of UDP, 20 of MoldUDP64 header, then each ITCH message with a 2-byte length prefix.
+For an Add Order, the message layout of \file{proto/sgx\_titan\_itch.yaml} puts the Order Book ID at message offset 13 to 16.
+With the length prefix, the first message starts at frame byte $62 + 2 = 64$, so the Order Book ID ends at frame byte 80.
+That byte, the last of the four that identify the instrument, is the \emph{trigger byte}.
+About 11 of the cycles in every wire-to-wire figure are the 88 bytes up to the trigger byte arriving on the line, and no design can remove them (\file{docs/latency\_budget.md}).
+
+The card's classifier has a match table (\texttt{ENTRIES} entries, four by default).
+Entry 0 matches the feed's multicast group and UDP port (destination MAC, IPv4 protocol, destination address and port), and sends the frame to the hot output \emph{and} mirrors it to the host ring.
+Everything else, which means ARP, TCP segments of the order sessions and any other traffic, takes the default route to the host ring.
+
+\subsection{The decision}
+
+The hot path does not buffer the frame.
+It watches the early view, the combinational lane view of the incoming block, and compares the Order Book ID bytes as the block holding byte 80 leaves the clock crossing.
+A match register records the result, and the fire condition then starts an order frame.
+\Cref{tab:ovw-trigger} lists where the cycles go.
+
+\begin{table}[tbp]
+  \centering
+  \caption[Cycles from byte 80 to the order's start block]{Cycles from the block holding byte 80 to the order's start block, low-latency path (\file{docs/latency\_budget.md}).}
+  \label{tab:ovw-trigger}
+  \begin{tabularx}{\textwidth}{@{}Xr@{}}
+    \toprule
+    Step & Cycles \\
+    \midrule
+    RX gearbox registers the block holding byte 80 (the reference point) & 0 \\
+    Descramble (combinational) and write into the clock-crossing FIFO & 1 (receive clock) \\
+    Two-flop synchroniser on the write pointer, phase dependent & 1--2 \\
+    Compare the last byte from the FIFO's early view; match register & 1 \\
+    Fire condition drives \sig{tstart}; start block into the scrambler register & 1 \\
+    TX gearbox register: the start block is in the transmitted word & 1 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+The simulation harness reports the totals in \cref{tab:ovw-boundaries}.
+The numbers are with the two-flop synchroniser and exclude the transceivers.
+
+\begin{table}[tbp]
+  \centering
+  \caption[Modelled latency at three boundaries]{Modelled latency at three boundaries (\file{docs/latency\_budget.md}; the test asserts the upper bounds).}
+  \label{tab:ovw-boundaries}
+  \begin{tabularx}{\textwidth}{@{}Xll@{}}
+    \toprule
+    Boundary & Low-latency MAC/PCS & BSP MAC/PCS \\
+    \midrule
+    Wire to wire & 18--20 cycles (112--124 ns) & 34--38 cycles (211--235 ns) \\
+    Trigger byte to start block & 6--7 cycles (37--43 ns) & 22--25 cycles (137--155 ns) \\
+    Fabric (RX gearbox out to TX start block) & 14--16 cycles (87--99 ns) & 17--19 cycles (106--118 ns) \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+On hardware, the loop latency of the MAC and PCS through both transceivers in near-end PMA loopback was measured over about 143 million frames per variant (\file{docs/evidence/latency\_loop.log}).
+With the transceiver buffers bypassed and the one-flop synchroniser it was 13 or 14 cycles (80.7 to 86.9 ns) on SFP0, a mean of 13.54 cycles (84.0 ns).
+\Cref{sec:ver-evidence} lists all three runs.
+
+\subsection{The order leaves, speculatively}
+
+The design starts the order frame before the market-data frame has ended.
+That is possible because the card checks the rules \emph{while the frame is on the wire}.
+If a check fails, the transmit MAC replaces the FCS with a bad value (\emph{poisoning}), and the exchange's NIC drops the frame at layer 2.
+Sequence numbers, order tokens and credits advance only for frames that commit.
+
+The risk is the ingress frame's own FCS.
+A committed order must not leave before that FCS has been checked, so the verdict arrives two cycles after the ingress frame's last beat and the poison decision is made on the order's last beat.
+With a 171-byte order, an ingress frame of up to 229 bytes including FCS gets its verdict in time (\file{docs/latency\_budget.md}, \texttt{ELIGIBLE\_INGRESS\_BYTES} in the harness).
+Each cycle saved on the trigger path shrinks that limit by eight bytes.
+
+\subsection{Everything else goes through the host}
+
+The card does not run TCP.
+The host, using the NIC as an ordinary interface, resolves ARP, opens the TCP connection, logs in with SoupBinTCP, and then \emph{hands the flow to the card}.
+From then on the card owns the flow's TCP sequence number, the IP identification and the order token counter, so an order can leave without asking the host (\file{docs/flow.md}, \cref{ch:t2t}).
+Replies still arrive on the host, which keeps the card's ACK number current.
+
+\section{The test bench}\label{sec:ovw-bench}
+
+There are three levels of test, each with its own tools (\cref{ch:verif}).
+
+\begin{enumerate}
+  \item \textbf{Simulation.}
+    Every module has a cocotb test run with Verilator.
+    CI runs these, the lint, the generator check and the Python tests with no hardware and no Vivado.
+  \item \textbf{Vivado out of context and full builds.}
+    \file{scripts/ooc\_timing.tcl} places and routes one module at 161.13 MHz.
+    \file{scripts/build\_nic.tcl} builds a bitstream and signs off bus skew and receive-synchroniser MTBF.
+  \item \textbf{The board.}
+    The bring-up bitstream is exercised in transceiver loopback over JTAG (\file{tests/hw/}); the NIC bitstream is bridged to Linux TAP devices (\file{sw/pktio/tap.py}).
+\end{enumerate}
+
+The lab for the full loop has the card on one cable to a \emph{partner NIC}, an Intel X520 10GbE adapter that stands in for the exchange.
+The partner NIC's port 0 faces the card's SFP0.
+The exchange simulator runs on the partner side, so that the kernel's real TCP and UDP stacks speak to the card through the cable; the console's \texttt{hw} mode names the X520 as the exchange (\file{docs/console.md}).
+For the PCIe host channel the card is passed through to a Proxmox virtual machine, bound to the generic \texttt{vfio-pci} driver.
+The card enumerates as class 05/80/00 (other memory controller), so no host driver claims it, and Proxmox's device picker hides that class by default (\file{docs/host.md}).
+
+Because the partner side must drop frames with a bad FCS as the exchange does, \texttt{rx-all} must stay off on the partner interface.
+A poisoned order keeps a valid TCP checksum, and a partner that accepted damaged frames would pass it to its TCP stack (\file{docs/ports.md}).
+
+Both the feed and the order sessions share port 0 because the lab has one cable.
+That is a lab choice, not a hardware limit: the match table of each port is independent, and the feed port is a build parameter.
+SFP1 is a spare NIC port with no trading role.
+The consequence is that the feed copy and the session traffic share one 64-frame host receive ring on port 0.
+If the host falls behind during a feed burst, the ring fills and the next frames are dropped and counted (\reg{rx\_drops}); the exchange retransmits unacknowledged TCP segments, and the hot path is unaffected.
+
+\section{Reading guide}\label{sec:ovw-guide}
+
+The chapters follow the data path from the wire to the software, then turn to verification and measurements.
+
+\begin{description}
+  \item[\cref{ch:phy}: the 10GBASE-R physical layer.]
+    64b/66b, scrambling, block lock, gearboxes, the transceiver, and the clock crossing.
+    Read this to understand why the datapath has 66-bit blocks and a gap every 33 cycles.
+  \item[\cref{ch:mac}: the Ethernet MAC.]
+    Frame format, preamble, FCS, padding, the deframer and its early view, poisoning, and the transmit start on demand.
+  \item[\cref{ch:net}: ARP, IPv4, UDP and TCP on the card.]
+    The header parsers, checksums, the field taps and the flow stamper's view of TCP.
+    Start here if you know RTL but not the Internet protocols.
+  \item[\cref{ch:market}: MoldUDP64, ITCH, SoupBinTCP and OUCH.]
+    The exchange protocols, byte by byte, with worked examples and the generators that keep RTL and Python in step.
+  \item[\cref{ch:nic}: the NIC.]
+    The classifier, the transmit mux and pre-emption, the host rings, the register map and the counters.
+  \item[\cref{ch:t2t}: flows, the order port and tick-to-trade.]
+    The flow table, ownership hand-off, the trigger model and the latency budget.
+  \item[\cref{ch:host}: host channels.]
+    JTAG and PCIe/XDMA: address map, DMA and resets.
+  \item[\cref{ch:software}: host software.]
+    The driver, the order book, the sessions, the exchange simulator and the console.
+  \item[\cref{ch:verif}: verification, build and timing closure.]
+    The cocotb setup, lint and generators, CI, the Vivado flow, constraints, clock-domain-crossing techniques and the measured results.
+  \item[\cref{ch:captures}: on the wire.]
+    Real captured frames, decoded field by field.
+  \item[\cref{app:regs}: register maps.]
+    Every register of the NIC, the bring-up design and the tick-to-trade block.
+  \item[\cref{app:glossary}: glossary.]
+    Every acronym and term used in the book, with the chapter that explains it.
+\end{description}
+
+A reader who wants to follow one frame should read \cref{ch:phy}, \cref{ch:mac}, \cref{ch:nic} and \cref{ch:t2t} in that order.
+A reader who wants to understand the protocols should read \cref{ch:net} and \cref{ch:market}, and then \cref{ch:captures}.
+A reader who wants to rebuild or check the design should start at \cref{ch:verif}.
+
+\subsection{Conventions}
+
+Paths are relative to the repository root and appear as \file{path}.
+Module names appear as \module{name}, signals as \sig{name}, registers as \reg{name}, and hexadecimal values as \hex{1F}.
+A number in cycles is a cycle of the 161.13 MHz line clock, 6.206 ns, unless the text names another clock.
+Every figure that comes from a report, a log or a test names its source.
+A value that was not measured is written ``not measured''.

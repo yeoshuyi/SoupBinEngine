@@ -1,0 +1,27 @@
+\begin{longtable}{>{\footnotesize}r>{\footnotesize}r>{\footnotesize}l>{\footnotesize}l>{\footnotesize}p{6.3cm}}
+\caption{sgx\_titan\_ouch, message \texttt{order\_accepted} (type \texttt{'A'}, 139 bytes)}\label{tab:mkt-ouch-order-accepted}\\
+\toprule Offset & Bytes & Kind & Field & Notes \\ \midrule
+\endfirsthead
+\toprule Offset & Bytes & Kind & Field & Notes \\ \midrule
+\endhead
+\bottomrule
+\endfoot
+0 & 1 & char & type & \texttt{'A'} \\
+1 & 8 & uint & \texttt{timestamp} & Nanoseconds since midnight. \\
+9 & 14 & alpha & \texttt{order\_token} &  \\
+23 & 4 & uint & \texttt{order\_book\_id} &  \\
+27 & 1 & alpha & \texttt{side} &  \\
+28 & 8 & uint & \texttt{order\_id} &  \\
+36 & 8 & uint & \texttt{quantity} &  \\
+44 & 4 & int & \texttt{price} &  \\
+48 & 1 & uint & \texttt{time\_in\_force} &  \\
+49 & 1 & uint & \texttt{open\_close} &  \\
+50 & 16 & alpha & \texttt{client\_account} &  \\
+66 & 1 & uint & \texttt{order\_state} & 1 on book, 2 not on book. \\
+67 & 15 & alpha & \texttt{customer\_info} &  \\
+82 & 32 & alpha & \texttt{exchange\_info} &  \\
+114 & 8 & uint & \texttt{pre\_trade\_quantity} &  \\
+122 & 8 & uint & \texttt{display\_quantity} &  \\
+130 & 1 & uint & \texttt{client\_category} &  \\
+131 & 8 & alpha & \texttt{reserved\_1} &  \\
+\end{longtable}

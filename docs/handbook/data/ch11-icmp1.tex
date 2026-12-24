@@ -1,0 +1,28 @@
+\begingroup\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}r l l p{5.4cm}@{}}
+\caption{ICMP echo request from the card (frame 1126).}\label{tab:cap-icmp1}\\
+\toprule Off & Bytes & Field & Value \\ \midrule \endfirsthead
+\toprule Off & Bytes & Field & Value \\ \midrule \endhead
+\bottomrule \endfoot
+0 & \texttt{b4 96 91 16 fd a0} & Destination MAC & b4:96:91:16:fd:a0 (exchange X520) \\
+6 & \texttt{02 53 42 45 00 02} & Source MAC & 02:53:42:45:00:02 (card port 0) \\
+12 & \texttt{08 00} & EtherType & 0x0800 (IPv4) \\
+14 & \texttt{45} & Version, IHL & 0x45 (IPv4, 5 words) \\
+15 & \texttt{00} & DSCP, ECN & 0x00 \\
+16 & \texttt{00 2a} & Total length & 42 \\
+18 & \texttt{00 00} & Identification & 0x0000 (0) \\
+20 & \texttt{40 00} & Flags, fragment & 0x4000 (DF) \\
+22 & \texttt{40} & TTL & 64 \\
+23 & \texttt{01} & Protocol & 1 (ICMP) \\
+24 & \texttt{26 bd} & Header checksum & 0x26bd (verifies) \\
+26 & \texttt{0a 0a 00 02} & Source IP & 10.10.0.2 \\
+30 & \texttt{0a 0a 00 01} & Destination IP & 10.10.0.1 \\
+34 & \texttt{08} & Type & 8 (echo request) \\
+35 & \texttt{00} & Code & 0 \\
+36 & \texttt{2a 22} & Checksum & 0x2a22 (verifies) \\
+38 & \texttt{53 42} & Identifier & 0x5342 (21314) \\
+40 & \texttt{00 00} & Sequence & 0 \\
+42 & \texttt{70 6f 72 74 30 2d 64 75} & Data & "port0-duplex-0" (14 bytes) \\
+ & \texttt{70 6c 65 78 2d 30} &  &  \\
+56 & \texttt{00 00 00 00} & Ethernet padding & zero fill to 60 bytes \\
+\end{longtable}\endgroup

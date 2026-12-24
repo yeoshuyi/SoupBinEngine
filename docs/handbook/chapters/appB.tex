@@ -1,0 +1,126 @@
+\chapter{Glossary}\label{app:glossary}
+
+This glossary lists the acronyms and terms used in the book, in alphabetical order, with a short definition and the chapter that explains the term.
+Terms that belong to the exchange protocols are defined as the repository uses them (\cref{ch:market}); the layouts are marked unverified against the exchange's own documents.
+
+\renewcommand{\arraystretch}{1.15}
+\begin{longtable}{@{}p{3.1cm}p{9.6cm}p{2.3cm}@{}}
+\toprule
+Term & Definition & Chapter \\
+\midrule
+\endfirsthead
+\toprule
+Term & Definition & Chapter \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\bottomrule
+\endlastfoot
+
+10GBASE-R & The 10 Gb/s Ethernet physical layer over a single serial lane, defined in IEEE 802.3 clause 49. It uses the 64b/66b code. & \cref{ch:phy} \\
+64b/66b & The line code of 10GBASE-R. Each 64-bit data word travels in a 66-bit block with a 2-bit sync header, so the line rate is 10.3125 Gb/s for 10 Gb/s of payload. & \cref{ch:phy} \\
+ARP & Address Resolution Protocol. A host asks who owns an IPv4 address and gets the owner's MAC address. The host resolves ARP; the card does not. & \cref{ch:net} \\
+AXI4-Lite & The simple register-access bus of AMD's AXI family. The host reaches the card's registers and ring windows through a 32-bit AXI4-Lite port. & \cref{ch:nic}, \cref{ch:host} \\
+AXI4-Stream & The streaming interface used for frames inside the card, with \sig{tdata}, \sig{tkeep}, \sig{tvalid}, \sig{tlast} and \sig{tuser}. Here the data width is 64 bits. & \cref{ch:overview} \\
+Back-pressure & A consumer's signal (\sig{tready}) that tells a producer to pause. Most receive stages have none, because frames arrive at the line rate. & \cref{ch:overview} \\
+BAR & Base Address Register. A PCIe window through which the host reads and writes the card. BAR 0 of the NIC is 2 MB and carries registers. & \cref{ch:host} \\
+Beat & One transfer of a stream, here 8 bytes. A frame is a run of beats ending with \sig{tlast}. & \cref{ch:overview} \\
+Block (66-bit) & The unit of the 64b/66b code: a 2-bit sync header and 64 payload bits. Header 01 (in wire order) is data, 10 is control. & \cref{ch:phy} \\
+Block lock & The state in which the receiver has found the 66-bit block boundaries in the incoming bit stream, after enough valid sync headers. & \cref{ch:phy} \\
+BRAM & Block RAM. A dedicated memory tile of the FPGA. The XCKU3P has 360. & \cref{ch:verif} \\
+BSP & Board support package. The author's project that supplies the AS02MC04's pins, build flow, JTAG helpers and library modules. & \cref{ch:overview} \\
+Bus skew & The spread of arrival times between the bits of a bus that crosses clock domains. Gray-coded buses are constrained with \texttt{set\_bus\_skew}. & \cref{ch:verif} \\
+C2H & Card to host. The XDMA channel that moves data from the card to host memory. & \cref{ch:host} \\
+Cage (SFP) & The metal socket that holds a pluggable transceiver module. The card has two. & \cref{ch:phy} \\
+CDC & Clock-domain crossing. A signal path between registers on unrelated clocks, which needs a synchroniser, a handshake or a Gray code. Also the name of Vivado's crossing report. & \cref{ch:verif} \\
+Classifier & The receive stage (\module{line\_demux}) that routes each frame to the host ring, the hot output or both, by comparing header fields with a match table. & \cref{ch:nic} \\
+cocotb & A Python framework for writing HDL testbenches. All module tests in the repository use it with Verilator. & \cref{ch:verif} \\
+Control block & A 64b/66b block with sync header 10. It carries start, terminate, idle and error characters instead of data. & \cref{ch:phy} \\
+CRC-32 & The 32-bit cyclic redundancy check used as the Ethernet FCS. & \cref{ch:mac} \\
+Credit & A counter that arms the card to send orders for an instrument. It decreases only when an order commits. & \cref{ch:t2t} \\
+Cut-through & Sending a frame before it has been fully received or built. The receive MAC hands out a frame's bytes before its FCS verdict, and the order path starts an order frame before its trigger frame has ended. & \cref{ch:mac}, \cref{ch:t2t} \\
+DAC & Direct-attach copper cable. A cable with SFP+ plugs at both ends, one way to link the card to the partner NIC. & \cref{ch:phy} \\
+DCP & Design checkpoint. A Vivado file holding a placed and routed design, written as \file{routed.dcp}. & \cref{ch:verif} \\
+Descrambler & The receive stage that undoes the self-synchronising scrambler of 10GBASE-R, polynomial $1 + x^{39} + x^{58}$. & \cref{ch:phy} \\
+DMA & Direct memory access. The XDMA moves ring data between card and host memory without a CPU access per word. & \cref{ch:host} \\
+DRP & Dynamic reconfiguration port. The register interface of a Xilinx primitive; the NIC maps the SYSMON's DRP into a host window. & \cref{ch:nic} \\
+Early view & A combinational view of the frame bytes of an incoming block, in the same cycle the block arrives. The hot path matches on it. & \cref{ch:mac}, \cref{ch:overview} \\
+Enter Order & The OUCH message that places a new order. & \cref{ch:market} \\
+Ethertype & The 16-bit field of an Ethernet header that names the payload: \hex{0800} for IPv4, \hex{0806} for ARP. & \cref{ch:mac}, \cref{ch:net} \\
+FCS & Frame check sequence. The last four bytes of an Ethernet frame, a CRC-32 of the rest. & \cref{ch:mac} \\
+FIFO & First-in first-out buffer. The receive clock crossing is a small one. & \cref{ch:phy} \\
+Flow (TCP) & One TCP connection, identified by its 4-tuple. The flow table holds its sequence number, acknowledgement number, IP identification and token counter. & \cref{ch:t2t} \\
+Flow stamper & The transmit stage that writes the owned flow's sequence number, IP identification, token and checksums into a frame as it passes. & \cref{ch:t2t} \\
+Frame & An Ethernet frame: destination and source MAC address, Ethertype, payload, FCS. In this design a frame never includes the preamble. & \cref{ch:mac} \\
+Gearbox & A stage that converts between the transceiver's 64-bit words and 66-bit blocks. The receive gearbox also finds block boundaries. & \cref{ch:phy} \\
+Genium INET & Nasdaq's trading platform. The repository uses its message layouts as the baseline for the exchange protocols. & \cref{ch:market} \\
+GLIMPSE & The exchange's snapshot protocol. The ITCH layouts include its end-of-snapshot message. & \cref{ch:market} \\
+Gray code & A code in which consecutive values differ in one bit. Used for FIFO pointers and counters that cross clock domains. & \cref{ch:verif} \\
+GT, GTY & Gigabit transceiver. The GTY is the Kintex UltraScale+ serial transceiver that drives each SFP cage. & \cref{ch:phy} \\
+H2C & Host to card. The XDMA channel that moves data from host memory to the card. & \cref{ch:host} \\
+Heartbeat & A periodic message or register write that shows a peer is alive: SoupBinTCP heartbeats on a session, and the host's heartbeat to the card's watchdog. & \cref{ch:market}, \cref{ch:t2t} \\
+Hot output, hot input & The ports of \module{nic\_port} through which the classifier hands frames to the hot path and the hot path hands order frames to the transmit mux. & \cref{ch:nic} \\
+Hot path & The card-side route from a received market-data frame to an order on the wire, with no host involvement. & \cref{ch:t2t} \\
+IFG & Inter-frame gap. The minimum 12 bytes of idle between two Ethernet frames. & \cref{ch:mac} \\
+Instrument & A tradable item on the exchange, identified by its Order Book ID. & \cref{ch:market} \\
+IP identification & A 16-bit IPv4 header field. The flow stamper advances it for each frame of an owned flow. & \cref{ch:net}, \cref{ch:t2t} \\
+IPv4 & Internet Protocol version 4. The network layer of every frame the design handles. & \cref{ch:net} \\
+ITCH & The exchange's market-data message protocol (add order, execute, delete and others), carried in MoldUDP64 packets. & \cref{ch:market} \\
+JTAG & Joint Test Action Group. The programming and debug interface of the FPGA. The bring-up host channel is a JTAG-to-AXI master. & \cref{ch:host} \\
+KILL & A sticky register bit that stops the card's triggers. It clears only with a key written in the same register write. & \cref{ch:t2t} \\
+Lane & One byte position of a 64-bit beat. A frame starts in lane 0 or lane 4 of a block. & \cref{ch:overview}, \cref{ch:mac} \\
+Latency (in cycles) & The delay from a stated input event to a stated output event, in cycles of the 161.13 MHz line clock (6.206 ns). & \cref{ch:overview}, \cref{ch:verif} \\
+Line clock & The 161.13 MHz clock of the datapath: 10.3125 Gb/s over 64 bits. & \cref{ch:overview} \\
+LUTRAM & A small memory built from the lookup tables of the FPGA. The receive clock crossing stores its data in LUTRAM. & \cref{ch:phy}, \cref{ch:verif} \\
+MAC & Media access control. The layer that frames and unframes Ethernet frames. Also a 48-bit hardware address. & \cref{ch:mac} \\
+Match table & The classifier's table of entries. Each compares header fields under a mask and names the sinks that matching frames go to. & \cref{ch:nic} \\
+Metastability & The state of a flip-flop that samples a changing input and takes unbounded time to resolve. Synchronisers give it time. & \cref{ch:phy}, \cref{ch:verif} \\
+MoldUDP64 & A framing protocol for market data over UDP. A header holds a session name, the sequence number of the first message and a message count, followed by length-prefixed messages. & \cref{ch:market} \\
+MTBF & Mean time between failures. For a synchroniser, the expected time between metastability failures. & \cref{ch:verif} \\
+MTU & Maximum transmission unit. The largest payload of an Ethernet frame, 1500 bytes in the standard. The link test also sends 9000-byte frames. & \cref{ch:mac} \\
+Multicast & Delivery of one frame to a group of receivers. The feed is sent to a multicast group address. & \cref{ch:net} \\
+NIC & Network interface card. Here also the two-port design built from \module{nic\_core}. & \cref{ch:nic} \\
+Null beat & A last beat with no valid bytes (\sig{tkeep} zero), produced when a frame ends exactly on a beat boundary. & \cref{ch:overview}, \cref{ch:mac} \\
+OOC & Out of context. Synthesising and routing one module alone, to check its timing in isolation. & \cref{ch:verif} \\
+Order book & The set of resting orders of an instrument, kept by price level. The host builds it from the card's copy of the feed. & \cref{ch:market}, \cref{ch:software} \\
+Order Book ID & The 4-byte instrument identifier of an ITCH message. The card's trigger compares it with its armed table. & \cref{ch:market}, \cref{ch:t2t} \\
+Order token & A client-chosen identifier of an order, carried in OUCH messages. The flow table keeps a token counter per flow. & \cref{ch:market}, \cref{ch:t2t} \\
+OUCH & The exchange's order-entry message protocol (enter, cancel, replace, and replies), carried in SoupBinTCP. & \cref{ch:market} \\
+Partner NIC & The NIC on the other end of the card's cable, an Intel X520, that stands in for the exchange in the lab. & \cref{ch:overview} \\
+PCIe & Peripheral Component Interconnect Express. The card connects as a Gen3 $\times$8 endpoint. & \cref{ch:host} \\
+PCS & Physical coding sublayer. The part of the physical layer that encodes, scrambles and aligns the bit stream (64b/66b). & \cref{ch:phy} \\
+PMA & Physical medium attachment. The serialiser and deserialiser inside the transceiver. Near-end PMA loopback connects a cage's transmitter to its own receiver. & \cref{ch:phy}, \cref{ch:verif} \\
+Poisoning & Sending a frame with a deliberately wrong FCS so that the receiver drops it. The order path poisons an order whose rule checks fail. & \cref{ch:mac}, \cref{ch:t2t} \\
+Pre-emption & The transmit mux's ability to cut a host frame in progress so that a hot-path frame can start. & \cref{ch:nic} \\
+Preamble & Seven bytes of \hex{55} before a frame, followed by the SFD. In 10GBASE-R the start block carries it, with the start character in place of the first \hex{55}. & \cref{ch:mac} \\
+QPLL & Quad phase-locked loop. The transceiver quad's clock multiplier that generates the line rate. & \cref{ch:phy} \\
+Receive ring, transmit ring & The host's frame queues in the card: 64 slots of 2 KB each, with indices that wrap at 128. & \cref{ch:nic} \\
+Risk gate & The check stage of the order path: limits, credits and token buckets, which decide whether a speculative order commits or is poisoned. & \cref{ch:t2t} \\
+Scrambler & A self-synchronising bit scrambler on the 64b/66b payload, which gives the line the statistics of random data, with enough transitions and a balanced average. & \cref{ch:phy} \\
+SEQ, ACK & The TCP sequence number and acknowledgement number. The card owns SEQ of a handed-over flow; the host keeps ACK current. & \cref{ch:net}, \cref{ch:t2t} \\
+Sequence number (Mold) & The number of the first message of a MoldUDP64 packet. A gap means lost messages. & \cref{ch:market} \\
+SFD & Start frame delimiter. The byte \hex{D5} that ends the preamble. & \cref{ch:mac} \\
+SFP+ & A pluggable transceiver module for 10 Gb/s links. The board's cages are SFP28 cages, which also take SFP+ modules. & \cref{ch:phy} \\
+SGX & Singapore Exchange. The venue whose Titan platform the protocol layouts follow. & \cref{ch:market} \\
+Slack (WNS, WHS, TNS, WPWS) & The margin of a timing check. WNS is the worst negative (setup) slack, WHS the worst hold slack, TNS the total negative slack, WPWS the worst pulse-width slack. & \cref{ch:verif} \\
+Snapshot (CDC) & A multi-bit value carried across clock domains as whole copies by a toggle handshake (\module{cdc\_snapshot}). & \cref{ch:verif} \\
+SoupBinTCP & A session protocol over TCP: login, sequenced and unsequenced data packets, heartbeats and end of session. It carries OUCH. & \cref{ch:market} \\
+Speculative send & Starting an order frame before the rule checks have finished, and poisoning the frame if a check fails. & \cref{ch:t2t} \\
+SYSMON & The FPGA's system monitor, which reads die temperature and supply voltages. The NIC maps it into a host window. & \cref{ch:nic} \\
+TAP & A Linux virtual network device. \cmd{make nic-tap} bridges the card's ports to TAP devices so the kernel stack can use them. & \cref{ch:host} \\
+TCP & Transmission Control Protocol. Order sessions run over it. The host runs the TCP stack; the card stamps frames of flows it owns. & \cref{ch:net} \\
+tdata, tkeep, tlast, tuser & The AXI4-Stream signals: the data, the byte-valid mask, the end-of-frame marker and a side-band flag. & \cref{ch:overview} \\
+Tick-to-trade & The delay between a market-data message arriving and the resulting order leaving. & \cref{ch:overview}, \cref{ch:t2t} \\
+TLP & Transaction layer packet. The unit of PCIe traffic: a header (type, length, and an address or a completion tag) and an optional data payload. The XDMA turns AXI transfers into TLPs. & \cref{ch:host} \\
+Trigger byte & The last byte of the Order Book ID of an Add Order, at frame byte 80. The match decision waits for it. & \cref{ch:overview}, \cref{ch:t2t} \\
+UDP & User Datagram Protocol. The market data is carried in UDP datagrams. & \cref{ch:net} \\
+Unverified (status) & The marker in \file{proto/*.yaml} that a layout has not been checked against the exchange's specification document. & \cref{ch:market} \\
+Verilator & An open-source simulator that compiles SystemVerilog to C++. The tests and the lint use it. & \cref{ch:verif} \\
+vfio-pci & A generic Linux driver that hands a PCIe device to user space or a virtual machine. The card is bound to it for the PCIe backend. & \cref{ch:host} \\
+Waiver & A recorded decision that a tool finding is expected and safe, with a reason. The constraints waive the receive FIFO's data crossings. & \cref{ch:verif} \\
+Watchdog & A timer that stops the triggers if the host's heartbeat stops. & \cref{ch:t2t} \\
+XDC & Xilinx design constraints. The Tcl-based constraint files in \file{constraints/}. & \cref{ch:verif} \\
+XDMA & The AMD PCIe DMA endpoint IP used for the PCIe host channel. The BSP's driver library reaches it through vfio-pci. & \cref{ch:host} \\
+XGMII & The 10 Gb/s media-independent interface between a MAC and a PCS. The baseline BSP MAC uses it; the low-latency MAC does not. & \cref{ch:mac} \\
+\end{longtable}

@@ -1,0 +1,20 @@
+\begin{table}[H]
+\centering
+\caption{sgx\_titan\_ouch, message \texttt{replace\_order} (type \texttt{'U'}, 122 bytes)}\label{tab:mkt-ouch-replace-order}
+\begin{tabular}{>{\footnotesize}r>{\footnotesize}r>{\footnotesize}l>{\footnotesize}l>{\footnotesize}p{6.3cm}}
+\toprule Offset & Bytes & Kind & Field & Notes \\ \midrule
+0 & 1 & char & type & \texttt{'U'} \\
+1 & 14 & alpha & \texttt{existing\_order\_token} &  \\
+15 & 14 & alpha & \texttt{replacement\_order\_token} &  \\
+29 & 8 & uint & \texttt{quantity} &  \\
+37 & 4 & int & \texttt{price} &  \\
+41 & 1 & uint & \texttt{open\_close} &  \\
+42 & 16 & alpha & \texttt{client\_account} &  \\
+58 & 15 & alpha & \texttt{customer\_info} &  \\
+73 & 32 & alpha & \texttt{exchange\_info} &  \\
+105 & 8 & uint & \texttt{display\_quantity} &  \\
+113 & 1 & uint & \texttt{client\_category} &  \\
+114 & 8 & alpha & \texttt{reserved\_1} &  \\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -1,0 +1,20 @@
+\begingroup\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}r l l p{5.4cm}@{}}
+\caption{The card's ARP reply (frame 1133, 180 ms after the request).}\label{tab:cap-arp-crep}\\
+\toprule Off & Bytes & Field & Value \\ \midrule \endfirsthead
+\toprule Off & Bytes & Field & Value \\ \midrule \endhead
+\bottomrule \endfoot
+0 & \texttt{b4 96 91 16 fd a0} & Destination MAC & b4:96:91:16:fd:a0 (exchange X520) \\
+6 & \texttt{02 53 42 45 00 02} & Source MAC & 02:53:42:45:00:02 (card port 0) \\
+12 & \texttt{08 06} & EtherType & 0x0806 (ARP) \\
+14 & \texttt{00 01} & Hardware type & 1 (Ethernet) \\
+16 & \texttt{08 00} & Protocol type & 0x0800 (IPv4) \\
+18 & \texttt{06} & Hardware length & 6 \\
+19 & \texttt{04} & Protocol length & 4 \\
+20 & \texttt{00 02} & Operation & 2 (reply) \\
+22 & \texttt{02 53 42 45 00 02} & Sender MAC & 02:53:42:45:00:02 (card port 0) \\
+28 & \texttt{0a 0a 00 02} & Sender IP & 10.10.0.2 \\
+32 & \texttt{b4 96 91 16 fd a0} & Target MAC & b4:96:91:16:fd:a0 (exchange X520) \\
+38 & \texttt{0a 0a 00 01} & Target IP & 10.10.0.1 \\
+42 & \texttt{00 $\times$ 18} & Ethernet padding & zero fill to 60 bytes \\
+\end{longtable}\endgroup

@@ -1,0 +1,19 @@
+\begin{tikzpicture}[x=0.82cm, y=1cm, font=\footnotesize,
+    b/.style={draw, minimum width=0.78cm, minimum height=0.6cm, inner sep=0, font=\scriptsize\ttfamily},
+    lab/.style={anchor=east, font=\footnotesize}]
+  \node[lab] at (-0.1,0) {host frame, no cut};
+  \node[b, fill=blue!10] at (0.5,0) {S}; \foreach \i in {1,...,5} { \node[b, fill=blue!5] at (\i+0.5,0) {D}; }
+  \node[b, fill=blue!10] at (6.5,0) {T}; \node[b, fill=gray!10] at (7.5,0) {I}; \node[b, fill=gray!10] at (8.5,0) {I};
+  \node[lab] at (-0.1,-1.3) {cut on the wire};
+  \node[b, fill=blue!10] at (0.5,-1.3) {S}; \foreach \i in {1,...,3} { \node[b, fill=blue!5] at (\i+0.5,-1.3) {D}; }
+  \node[b, fill=red!25] at (4.5,-1.3) {E};
+  \node[b, fill=gray!10] at (5.5,-1.3) {I}; \node[b, fill=gray!10] at (6.5,-1.3) {I};
+  \node[b, fill=green!20] at (7.5,-1.3) {S}; \node[b, fill=green!10] at (8.5,-1.3) {D};
+  \node[b, fill=green!10] at (9.5,-1.3) {D}; \node[b, fill=green!20] at (10.5,-1.3) {T};
+  \node[font=\scriptsize, align=center, text=red!60!black] at (4.5,-2.1) {error block\\ (\hex{1E}, all lanes /E/)};
+  \node[font=\scriptsize, align=center, text=green!40!black] at (9.0,-2.1) {hot frame, whole,\\ good FCS};
+  \draw[-{Latex}, thick] (3.5,-0.65) -- (3.5,-0.95);
+  \node[font=\scriptsize, anchor=west] at (3.6,-0.8) {hot frame ready};
+  \draw[-{Latex}] (0,-3.0) -- (11.2,-3.0) node[right] {time};
+  \node[font=\scriptsize, anchor=north west, align=left, text width=11cm] at (0,-3.2) {S start block, D data block, T terminate block, E error block, I idle. One block takes 6.4\,ns on the wire; \sig{clk} carries one in 32 of every 33 cycles.};
+\end{tikzpicture}

@@ -1,0 +1,40 @@
+\begingroup\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}r l l p{5.4cm}@{}}
+\caption{Login accepted (frame 1145): headers and the first SoupBinTCP packet.}\label{tab:cap-accepted}\\
+\toprule Off & Bytes & Field & Value \\ \midrule \endfirsthead
+\toprule Off & Bytes & Field & Value \\ \midrule \endhead
+\bottomrule \endfoot
+0 & \texttt{02 53 42 45 00 02} & Destination MAC & 02:53:42:45:00:02 (card port 0) \\
+6 & \texttt{b4 96 91 16 fd a0} & Source MAC & b4:96:91:16:fd:a0 (exchange X520) \\
+12 & \texttt{08 00} & EtherType & 0x0800 (IPv4) \\
+14 & \texttt{45} & Version, IHL & 0x45 (IPv4, 5 words) \\
+15 & \texttt{00} & DSCP, ECN & 0x00 \\
+16 & \texttt{04 58} & Total length & 1112 \\
+18 & \texttt{28 7c} & Identification & 0x287c (10364) \\
+20 & \texttt{40 00} & Flags, fragment & 0x4000 (DF) \\
+22 & \texttt{40} & TTL & 64 \\
+23 & \texttt{06} & Protocol & 6 (TCP) \\
+24 & \texttt{fa 0d} & Header checksum & 0xfa0d (verifies) \\
+26 & \texttt{0a 0a 00 01} & Source IP & 10.10.0.1 \\
+30 & \texttt{0a 0a 00 02} & Destination IP & 10.10.0.2 \\
+34 & \texttt{0f a0} & Source port & 4000 \\
+36 & \texttt{b0 a5} & Destination port & 45221 \\
+38 & \texttt{93 b8 1f 66} & Sequence number & 2478317414 (0x93b81f66) \\
+42 & \texttt{a3 a3 1d 83} & Acknowledgement & 2745376131 (0xa3a31d83) \\
+46 & \texttt{50} & Data offset & 5 (20 bytes) \\
+47 & \texttt{18} & Flags & 0x18 (ACK+PSH) \\
+48 & \texttt{fa bf} & Window & 64191 \\
+50 & \texttt{18 61} & Checksum & 0x1861 \\
+52 & \texttt{00 00} & Urgent pointer & 0 \\
+54 & \texttt{00 1f} & Packet length & 31 (type byte plus payload) \\
+56 & \texttt{41} & Packet type & "A" \\
+57 & \texttt{53 49 4d 30 30 30 30 30} & session & "SIM0000001" \\
+ & \texttt{30 31} &  &  \\
+67 & \texttt{20 20 20 20 20 20 20 20} & sequence\_number & 1 (right-justified, space padded) \\
+ & \texttt{20 20 20 20 20 20 20 20} &  &  \\
+ & \texttt{20 20 20 31} &  &  \\
+87 & \texttt{00 8c 53 41 00 00 1f 3a} & Replayed sequenced data & 1039 bytes: replayed sequenced packets, see \cref{sec:cap-replay} \\
+ & \texttt{09 84 b0 f3 30 30 30 30} &  &  \\
+ & \texttt{30 30 30 30 30 30 30 30} &  &  \\
+ & \texttt{\ldots{} (1039 bytes)} &  &  \\
+\end{longtable}\endgroup

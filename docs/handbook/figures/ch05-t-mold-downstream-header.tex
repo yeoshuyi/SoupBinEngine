@@ -1,0 +1,11 @@
+\begin{table}[H]
+\centering
+\caption{moldudp64, message \texttt{downstream\_header} (20 bytes fixed)}\label{tab:mkt-mold-downstream-header}
+\begin{tabular}{>{\footnotesize}r>{\footnotesize}r>{\footnotesize}l>{\footnotesize}l>{\footnotesize}p{6.3cm}}
+\toprule Offset & Bytes & Kind & Field & Notes \\ \midrule
+0 & 10 & alpha & \texttt{session} &  \\
+10 & 8 & uint & \texttt{sequence\_number} & Sequence number of the first message in the packet. \\
+18 & 2 & uint & \texttt{message\_count} &  \\
+\bottomrule
+\end{tabular}
+\end{table}

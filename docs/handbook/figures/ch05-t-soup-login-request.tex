@@ -1,0 +1,13 @@
+\begin{table}[H]
+\centering
+\caption{soupbintcp, message \texttt{login\_request} (type \texttt{'L'}, 47 bytes)}\label{tab:mkt-soup-login-request}
+\begin{tabular}{>{\footnotesize}r>{\footnotesize}r>{\footnotesize}l>{\footnotesize}l>{\footnotesize}p{6.3cm}}
+\toprule Offset & Bytes & Kind & Field & Notes \\ \midrule
+0 & 1 & char & type & \texttt{'L'} \\
+1 & 6 & alpha & \texttt{username} &  \\
+7 & 10 & alpha & \texttt{password} &  \\
+17 & 10 & alpha & \texttt{requested\_session} & Blank for the current one. \\
+27 & 20 & numeric & \texttt{requested\_sequence\_number} &  \\
+\bottomrule
+\end{tabular}
+\end{table}

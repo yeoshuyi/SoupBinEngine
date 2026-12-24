@@ -1,0 +1,19 @@
+\begin{bytefield}[bitwidth=1.45cm,bitheight=0.9cm,endianness=big]{9}
+\bitbox[]{1}{} \bitbox[]{1}{\tiny 0} \bitbox[]{1}{\tiny 1} \bitbox[]{1}{\tiny 2} \bitbox[]{1}{\tiny 3} \bitbox[]{1}{\tiny 4} \bitbox[]{1}{\tiny 5} \bitbox[]{1}{\tiny 6} \bitbox[]{1}{\tiny 7}\\
+\bitbox[]{1}{\tiny 0} \bitbox{1}{\scriptsize\shortstack{type}} \bitbox{7}{\footnotesize existing order token}\\
+\bitbox[]{1}{\tiny 8} \bitbox{7}{\scriptsize\textit{existing order token}} \bitbox{1}{\scriptsize\shortstack{replacement\\order\\token}}\\
+\bitbox[]{1}{\tiny 16} \bitbox{8}{\scriptsize\textit{replacement order token}}\\
+\bitbox[]{1}{\tiny 24} \bitbox{5}{\scriptsize\textit{replacement order token}} \bitbox{3}{\footnotesize quantity}\\
+\bitbox[]{1}{\tiny 32} \bitbox{5}{\scriptsize\textit{quantity}} \bitbox{3}{\footnotesize price}\\
+\bitbox[]{1}{\tiny 40} \bitbox{1}{\scriptsize\ldots} \bitbox{1}{\scriptsize\shortstack{open\\close}} \bitbox{6}{\footnotesize client account}\\
+\bitbox[]{1}{\tiny 48} \bitbox{8}{\scriptsize\textit{client account}}\\
+\bitbox[]{1}{\tiny 56} \bitbox{2}{\scriptsize\ldots} \bitbox{6}{\footnotesize customer info}\\
+\bitbox[]{1}{\tiny 64} \bitbox{8}{\scriptsize\textit{customer info}}\\
+\bitbox[]{1}{\tiny 72} \bitbox{1}{\scriptsize\ldots} \bitbox{7}{\footnotesize exchange info}\\
+\bitbox[]{1}{\tiny 80} \bitbox{8}{\scriptsize\textit{exchange info}}\\
+\bitbox[]{1}{\tiny 88} \bitbox{8}{\scriptsize\textit{exchange info}}\\
+\bitbox[]{1}{\tiny 96} \bitbox{8}{\scriptsize\textit{exchange info}}\\
+\bitbox[]{1}{\tiny 104} \bitbox{1}{\scriptsize\ldots} \bitbox{7}{\footnotesize display quantity}\\
+\bitbox[]{1}{\tiny 112} \bitbox{1}{\scriptsize\ldots} \bitbox{1}{\scriptsize\shortstack{client\\category}} \bitbox{6}{\footnotesize reserved 1}\\
+\bitbox[]{1}{\tiny 120} \bitbox{2}{\scriptsize\ldots} \bitbox[]{6}{}
+\end{bytefield}

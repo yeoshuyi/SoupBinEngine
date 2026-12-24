@@ -1,0 +1,1119 @@
+\chapter{Market data and order entry protocols}\label{ch:market}
+
+The card exists to read a market and to send orders into it.
+Both jobs use protocols that sit on top of the transport layers of \cref{ch:net}.
+This chapter explains what an exchange publishes and accepts, what a limit order book is, and then walks through the four protocols of the project one at a time: MoldUDP64, ITCH, SoupBinTCP and OUCH.
+Each protocol is introduced first as a protocol, with its purpose, its byte layout and a worked example built from the repository's own codecs.
+The final sections show how the layouts are kept in one place, in the YAML files of \file{proto/}, and how the synthetic feed and the host software use them.
+
+\begin{primer}[A caveat on the layouts]
+The layouts in \file{proto/*.yaml} are the Genium INET baseline for ITCH and OUCH, and the public MoldUDP64 and SoupBinTCP specifications.
+Every file carries \texttt{status: unverified}.
+They have not been checked against the SGX Titan documents.
+The design builds and tests against them, and a field that turns out to differ is a change to one YAML file and a regeneration (\cref{sec:mkt-protogen}).
+Nothing in this chapter claims that a byte matches what the exchange sends.
+\end{primer}
+
+\section{What an exchange publishes and accepts}\label{sec:mkt-overview}
+
+An exchange is a matching engine with two kinds of interface.
+The first is one-way and public: it publishes every change to its order books to everyone, as a stream of small messages, so that all participants see the same market.
+This is the \emph{market data feed}, and for SGX Titan its message format is ITCH.
+The second is a private, two-way conversation between one participant and the exchange: the participant sends orders and cancels, and the exchange answers each with an acknowledgement, a rejection or a fill.
+This is \emph{order entry}, and its message format is OUCH.
+
+The two interfaces use different transports because they have different needs.
+Market data is high rate and the same for everyone, so it goes out once, as UDP multicast, and a receiver that misses a packet notices from the sequence numbers in the framing, MoldUDP64.
+Order entry must never lose or reorder a message, so it uses a TCP connection per session, and SoupBinTCP gives that stream a login, message framing and heartbeats.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[font=\footnotesize,
+  lay/.style={draw,minimum width=3.6cm,minimum height=0.7cm,align=center}]
+  \node[font=\bfseries] at (0,3.5) {Market data};
+  \node[lay,fill=gray!15] (i1) at (0,2.6) {ITCH messages};
+  \node[lay,fill=gray!10,below=0pt of i1] (m1) {MoldUDP64};
+  \node[lay,fill=orange!10,below=0pt of m1] (u1) {UDP (multicast)};
+  \node[lay,fill=green!8,below=0pt of u1] (p1) {IPv4};
+  \node[lay,fill=blue!8,below=0pt of p1] (e1) {Ethernet};
+  \node[font=\bfseries] at (7,3.5) {Order entry};
+  \node[lay,fill=gray!15] (i2) at (7,2.6) {OUCH messages};
+  \node[lay,fill=gray!10,below=0pt of i2] (m2) {SoupBinTCP};
+  \node[lay,fill=orange!10,below=0pt of m2] (u2) {TCP};
+  \node[lay,fill=green!8,below=0pt of u2] (p2) {IPv4};
+  \node[lay,fill=blue!8,below=0pt of p2] (e2) {Ethernet};
+  \node[font=\scriptsize,align=left] at (3.5,2.6) {exchange to us\\one way};
+  \node[font=\scriptsize,align=left] at (3.5,0.4) {both ways};
+\end{tikzpicture}
+\caption{The two protocol stacks. Market data flows from the exchange; order entry flows both ways.}
+\label{fig:mkt-stacks}
+\end{figure}
+
+The two stacks end at different parts of the system.
+The feed reaches the card's receive classifier, which sends it to the hot path (the trigger logic of \cref{ch:t2t}) and mirrors it to the host, where \file{sw/book} builds a book (\cref{sec:mkt-book}).
+The order session is run by the host's \module{OrderSession} (\file{sw/apps/t2tsession}), which hands the TCP connection to the card once it is logged in, so that orders can leave from the hardware.
+In the lab the exchange is the simulator of \file{docs/exchange\_sim.md}, which implements the same protocols, so that everything here can be exercised without the real exchange.
+
+\begin{table}[ht]
+\centering
+\caption{The four protocols and the files that describe them.}
+\label{tab:mkt-protos}
+\begin{tabularx}{\textwidth}{llX}
+\toprule
+Protocol & Layout file & Role \\
+\midrule
+MoldUDP64 & \file{proto/moldudp64.yaml} & sequenced framing of the feed: session, sequence number, message count \\
+ITCH & \file{proto/sgx\_titan\_itch.yaml} & the market data messages: add, execute, delete, trade, directory, state \\
+SoupBinTCP & \file{proto/soupbintcp.yaml} & login, framing and heartbeats of the order stream \\
+OUCH & \file{proto/sgx\_titan\_ouch.yaml} & the order messages: enter, cancel, replace and the replies \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Limit order books}\label{sec:mkt-book}
+
+A limit order is an instruction to buy or sell a quantity at a given price or better.
+Buy orders are \emph{bids} and sell orders are \emph{offers} (or asks).
+An order that cannot trade at once \emph{rests} in the book.
+The book of one instrument lists the resting orders, grouped by price into \emph{levels}: a level holds the total quantity and the number of orders at that price.
+The \emph{best bid} is the highest bid price and the \emph{best offer} is the lowest offer price.
+While the market is quiet the best bid is below the best offer, and the gap between them is the \emph{spread}.
+When an incoming order reaches across the spread it trades with the resting orders, best price first, and within one price the oldest first.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[font=\footnotesize]
+  \node at (-2.6,3.4) {\textbf{Bids}};
+  \node at (2.6,3.4) {\textbf{Offers}};
+  \node[font=\scriptsize] at (0,3.4) {price};
+  \draw[thick] (0,-0.4) -- (0,3.1);
+  \foreach \y/\p/\q/\n in {2.4/32.50/500/2, 1.6/32.40/1200/3, 0.8/32.30/800/1, 0.0/32.20/2000/4}{
+    \node[draw,fill=blue!10,minimum height=0.55cm,minimum width={\q*0.0016*1cm},anchor=east,inner sep=0pt] at (-0.9,\y) {};
+    \node[anchor=east,font=\scriptsize] at (-4.2,\y) {\q\ in \n};
+    \node[anchor=center,fill=white,inner sep=1.5pt] at (0,\y) {\p};
+  }
+  \foreach \y/\p/\q/\n in {2.4/32.60/700/2, 1.6/32.70/300/1, 0.8/32.80/1500/5, 0.0/32.90/900/2}{
+    \node[draw,fill=orange!15,minimum height=0.55cm,minimum width={\q*0.0016*1cm},anchor=west,inner sep=0pt] at (0.9,\y) {};
+    \node[anchor=west,font=\scriptsize] at (3.5,\y) {\q\ in \n};
+  }
+\end{tikzpicture}
+\caption{An illustrative book of one instrument, prices with two decimals. Each row is a level: the total quantity and the number of orders (``500 in 2''). Bar length is proportional to quantity. The best bid is 32.50, the best offer 32.60, and the spread is 0.10.}
+\label{fig:mkt-ladder}
+\end{figure}
+
+\subsection{Market by order}
+
+Exchanges publish books in two ways.
+\emph{Market by price} sends the new total quantity of a level whenever it changes.
+\emph{Market by order}, which ITCH uses here, sends every individual order event: a new order, a trade against an order, a cancel.
+The receiver reconstructs the levels itself.
+This is more work for the receiver and gives exact information: an execution names the order it traded against, so the quantity ahead of an order in its queue is known.
+
+The ITCH messages of the model describe the events of \cref{tab:mkt-events}.
+A \emph{replace} (cancel one order and enter another under a new identifier) has no message of its own in the ITCH model: it appears as a delete followed by an add.
+OUCH has a Replace message on the order entry side (\cref{sec:mkt-ouch}).
+
+\begin{table}[ht]
+\centering
+\caption{What each ITCH event does to a book. The last column is the update kind that \texttt{MarketBook} in \file{sw/book/market.py} reports.}
+\label{tab:mkt-events}
+\begin{tabularx}{\textwidth}{llXl}
+\toprule
+Message & Type & Effect on the book & Update kind \\
+\midrule
+Add Order & \texttt{A} & a new order rests at its price; its level grows by its quantity and count & \texttt{add} \\
+Order Executed & \texttt{E} & part or all of a resting order traded at its own price; its quantity falls, and it leaves the book at zero & \texttt{execute} \\
+Order Executed With Price & \texttt{C} & as above, but the trade price differs from the order's price & \texttt{execute} \\
+Order Delete & \texttt{D} & the order leaves the book with the quantity it had left & \texttt{delete} \\
+Trade & \texttt{P} & a trade with no visible order; the book does not change & \texttt{trade} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+An Order Executed or Order Delete carries the order identifier and the side but not the price.
+The receiver needs a table of every live order to know which level to change, so even the best bid and offer need that table.
+That is the reason \file{docs/order\_book.md} gives for keeping the book on the host: the FPGA's hot path holds no book.
+It matches armed Order Book IDs and checks each message's own fields against limits the host sets, and the board has no external memory for a full order table.
+
+\subsection{The host book}
+
+\file{sw/book/order\_book.py} keeps one instrument.
+Orders are keyed by the pair (side, order ID), because the order ID is unique only within a book and side.
+Each side keeps its levels in a price dictionary and a sorted list of prices, for best and depth queries.
+\Cref{lst:mkt-book-add} is the add and execute logic.
+
+\begin{lstlisting}[language=Python,caption={Adding and executing orders (\file{sw/book/order\_book.py}).},label=lst:mkt-book-add]
+    def add(self, order_id: int, side: str, price: int | None, quantity: int) -> None:
+        levels = self._side(side)
+        key = (side, order_id)
+        if key in self.orders:
+            raise BookError(f"book {self.order_book_id}: order {side}{order_id} added twice")
+        if quantity <= 0:
+            raise BookError(f"book {self.order_book_id}: order {side}{order_id} has no quantity")
+        self.orders[key] = Order(side, price, quantity)
+        if price is not None:
+            levels.add(price, quantity)
+
+    def execute(self, order_id: int, side: str, quantity: int) -> Order:
+        """Take `quantity` off an order; it leaves the book when nothing is left. Returns the order
+        as it was before."""
+        order = self._order(order_id, side)
+        if not 0 < quantity <= order.quantity:
+            raise BookError(
+                f"book {self.order_book_id}: execution of {quantity} on order {side}{order_id} "
+                f"with {order.quantity} left"
+            )
+        before = Order(order.side, order.price, order.quantity)
+        order.quantity -= quantity
+        if order.price is not None:
+            self._sides[side].reduce(order.price, quantity, removed=order.quantity == 0)
+        if order.quantity == 0:
+            del self.orders[(side, order_id)]
+        return before
+\end{lstlisting}
+
+An order without a price (the pattern \texttt{0x80000000}, which the add message uses for ``no price'') is kept in the order table but takes no part in any level.
+An inconsistent message, such as an execution of an order the book never saw, raises a \texttt{BookError}.
+\module{MarketBook} (\file{sw/book/market.py}) catches it, records it in \texttt{problems} and marks the whole book \texttt{stale}, because a book that has missed a message cannot be trusted to drive rules.
+
+\module{MarketBook} turns each ITCH message into an \texttt{Update}: kind, Order Book ID, exchange time in nanoseconds, MoldUDP64 sequence number, side, price and quantity.
+It sets \texttt{top\_changed} when the best bid or best offer changed in price, quantity or order count, which is the cue for strategy logic to recompute its rules.
+Exchange time is the last Seconds message's value times $10^9$ plus the message's own 4-byte nanosecond field (\cref{sec:mkt-itch}).
+
+\file{sw/book/test\_market.py} checks the book against a brute-force reference.
+The reference keeps a plain dictionary of orders and rebuilds every level from scratch, so it shares nothing with the incremental levels or the sequencing.
+The tests run the synthetic feed of \cref{sec:mkt-synth} through real Ethernet and UDP frames.
+A clean feed must give the reference's full depth after every packet.
+Duplicates, reordering and heartbeats must give an identical book that is not stale.
+Gaps must be reported with the exact sequence ranges lost.
+A snapshot taken half way, followed by an overlapping live feed, must end equal to the reference.
+
+\section{MoldUDP64}\label{sec:mkt-mold}
+
+MoldUDP64 is a thin framing protocol for sending a numbered stream of messages over UDP.
+Each UDP datagram carries one packet: a header and then zero or more messages.
+The header names the session, the sequence number of the first message in the packet and the number of messages.
+Because the sequence numbers are contiguous, a receiver can tell exactly which messages it missed, and ask for them again on a separate request channel.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-mold-downstream-header}
+\caption{The 20-byte MoldUDP64 downstream header. One unit is one byte and a row is 8 bytes. Bytes 0--9 hold the session, 10--17 the sequence number of the first message, 18--19 the message count.}
+\label{fig:mkt-mold-hdr}
+\end{figure}
+
+\input{figures/ch05-t-mold-downstream-header}
+
+Every integer is big-endian.
+The session is ten ASCII characters, left-justified and space padded, which the model calls kind \texttt{alpha}.
+After the header come \emph{message count} message blocks.
+Each block is a 2-byte length followed by that many message bytes.
+There is no padding between blocks and no trailer.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-mold-message-block}
+\caption{The message block header: a 2-byte length. The message bytes follow it immediately.}
+\label{fig:mkt-mold-block}
+\end{figure}
+
+Three cases are distinguished by the count.
+
+\begin{description}[leftmargin=2.2cm,style=nextline]
+\item[Heartbeat] A packet with a message count of 0. Its sequence number is the number of the next message to come. A publisher sends one when it has nothing else to say, so that a receiver can tell silence from loss.
+\item[End of session] A count of \texttt{0xFFFF}. Its sequence number is again the next to come. The packet carries no messages.
+\item[Normal packet] A count between 1 and \texttt{0xFFFE} with that many blocks.
+\end{description}
+
+A UDP payload in a 1500-byte IPv4 packet is at most $1500-20-8=\num{1472}$ bytes, the constant \texttt{MAX\_PAYLOAD} in \file{sw/proto/moldudp64.py}.
+The synthetic feed fills some packets to that maximum, so a message can start at every byte alignment of the 64-bit datapath, which the hardware tests need.
+
+\subsection{A worked packet}
+
+\Cref{lst:mkt-mold-hex} is the payload of the multicast frame of \cref{lst:net-frame}: session \texttt{SYNTH00001}, first sequence number 41, two messages, a Seconds message and an Add Order.
+The bytes come from the repository's \texttt{Packet.encode} and the ITCH codec.
+
+\begin{lstlisting}[caption={A MoldUDP64 packet with two ITCH messages, 74 bytes. The notes on the right are annotations.},label=lst:mkt-mold-hex]
+53594e54483030303031          session "SYNTH00001"
+0000000000000029              sequence number of the first message: 41
+0002                          message count: 2
+0005                          block 1: length 5
+546b359b00                      T Seconds: second = 1798675200
+002d                          block 2: length 45
+41 075bcd15                     A Add Order, timestamp 123456789 ns
+   00000000000003e9               order id 1001
+   00000007                       order book id 7
+   42                             side 'B'
+   00000001                       position 1
+   00000000000001f4               quantity 500
+   00000cb2                       price 3250
+   0000 01 0000000000000000       attributes, lot type, ranking time
+\end{lstlisting}
+
+The heartbeat and end-of-session packets of the same session are 20 bytes each, with the sequence number of the next message to come.
+
+\begin{lstlisting}[caption={Heartbeat and end of session after message 42 (the next to come is 43).},label=lst:mkt-mold-hb]
+53594e54483030303031 000000000000002b 0000    heartbeat, next sequence 43
+53594e54483030303031 000000000000002b ffff    end of session
+\end{lstlisting}
+
+The packet's position in the frame matters to the hardware.
+In an untagged IPv4/UDP frame the MoldUDP64 header starts at frame byte $14+20+8=42$.
+The first message's length is at bytes 62--63, so its type byte is at byte 64.
+For a packet whose first message is an Add Order, the Order Book ID is at bytes 77--80, the side at byte 81, the quantity at 86--93 and the price at 94--97, from the offsets of \cref{tab:mkt-itch-add-order}.
+The field taps of \cref{sec:net-framer} reach these positions by adding the message's start, which \module{msg\_framer} reports, to the field's offset from \file{rtl/proto/sgx\_titan\_itch\_pkg.sv}.
+The last of those bytes, byte 97, is in beat 12, and the tap's \sig{valid} comes one cycle later.
+
+\subsection{Decoding in the host}
+
+The host codec is \file{sw/proto/moldudp64.py}.
+\texttt{Packet.decode} takes the datagram payload apart and refuses anything that is not exactly a header and whole blocks.
+
+\begin{lstlisting}[language=Python,caption={Decoding a MoldUDP64 packet (\file{sw/proto/moldudp64.py}).},label=lst:mkt-mold-decode]
+    @classmethod
+    def decode(cls, data: bytes) -> Packet:
+        if len(data) < HEADER.length:
+            raise MoldError(f"{len(data)} bytes is shorter than the header")
+        head = HEADER.decode(data)
+        count = head["message_count"]
+        assert isinstance(count, int)
+        session, sequence = head["session"], head["sequence_number"]
+        assert isinstance(session, str) and isinstance(sequence, int)
+        if count == END_OF_SESSION:
+            if len(data) != HEADER.length:
+                raise MoldError("end-of-session packet with trailing bytes")
+            return cls(session, sequence, (), end_of_session=True)
+        messages: list[bytes] = []
+        pos = HEADER.length
+        for i in range(count):
+            if pos + BLOCK.length > len(data):
+                raise MoldError(f"packet ends before message {i} of {count}")
+            length = BLOCK.decode(data[pos:])["message_length"]
+            assert isinstance(length, int)
+            start = pos + BLOCK.length
+            if start + length > len(data):
+                raise MoldError(f"message {i} runs past the end of the packet")
+            messages.append(data[start : start + length])
+            pos = start + length
+        if pos != len(data):
+            raise MoldError(f"{len(data) - pos} bytes after the last message")
+        return cls(session, sequence, tuple(messages))
+\end{lstlisting}
+
+\subsection{Gap detection and re-request}\label{sec:mkt-gap}
+
+UDP can lose, duplicate and reorder packets.
+A receiver that tracks the next expected sequence number sees all three.
+A packet whose first number is above the expected one means a gap, a packet that ends at or below it is a duplicate, and one that overlaps it is a duplicate in part.
+\texttt{Sequencer} in \file{sw/book/sequencer.py} implements these rules and delivers each message once and in order.
+
+\begin{lstlisting}[language=Python,caption={The sequencer's receive logic (\file{sw/book/sequencer.py}).},label=lst:mkt-seq]
+        if packet.next_sequence <= self.expected:
+            self.duplicates += len(packet.messages)
+            return
+        if packet.sequence > self.expected:
+            if packet.sequence in self._held:
+                self.duplicates += len(packet.messages)
+            self._held.setdefault(packet.sequence, packet)
+            if len(self._held) > self.hold:
+                yield from self._give_up()
+            return
+        yield from self._deliver(packet)
+        yield from self._drain()
+\end{lstlisting}
+
+A packet that is ahead of the gap is held, up to \texttt{hold} packets (64 by default).
+When the missing messages arrive, late or re-sent after a request, the held packets are delivered in order.
+If more than \texttt{hold} packets wait, or the caller calls \texttt{give\_up()}, the missing range is declared lost.
+Delivery then resumes from the first held packet, and the gap is recorded as a \texttt{Gap} (session, first missing number, count).
+The book is marked stale.
+\texttt{Sequencer.missing} returns the pair (first sequence number, count) to ask for while packets wait on a gap.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[font=\footnotesize,>=Stealth,life/.style={thick,dashed,gray}]
+  \node at (0,0.4) {\textbf{Feed publisher}};
+  \node at (8,0.4) {\textbf{Receiver (host book)}};
+  \draw[life] (0,0) -- (0,-7.6);
+  \draw[life] (8,0) -- (8,-7.6);
+  \draw[->,thick] (0,-0.8) -- node[above,sloped]{seq 41, count 2} (8,-1.4);
+  \node[right] at (8.2,-1.4) {expected becomes 43};
+  \draw[->,thick,red!60!black,dashed] (0,-1.9) -- node[above,sloped,pos=0.55]{seq 43, count 3 (lost)} (5,-2.25);
+  \node[red!60!black] at (5.25,-2.25) {$\times$};
+  \draw[->,thick] (0,-2.8) -- node[above,sloped]{seq 46, count 2} (8,-3.4);
+  \node[right,align=left] at (8.2,-3.4) {gap: held;\\\texttt{missing} = (43, 3)};
+  \draw[->,thick,blue!60!black] (8,-4.4) -- node[above,sloped]{request seq 43, count 3} (0,-5.0);
+  \draw[->,thick,blue!60!black] (0,-5.4) -- node[above,sloped]{seq 43, count 3 (re-sent)} (8,-6.0);
+  \node[right,align=left] at (8.2,-6.0) {delivers 43--45, then\\held 46--47; expected 48};
+\end{tikzpicture}
+\caption{Gap detection and re-request. A packet's sequence number is the number of its first message. The request travels on a separate channel to the publisher's re-request server.}
+\label{fig:mkt-gap}
+\end{figure}
+
+The request message is the third layout in \file{proto/moldudp64.yaml}.
+It has the same three fields as the header, with a requested message count where the header has the count.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-mold-request}
+\caption{The 20-byte re-request: the session, the first sequence number wanted and the count wanted.}
+\label{fig:mkt-mold-req}
+\end{figure}
+
+\input{figures/ch05-t-mold-request}
+
+For the packet of \cref{lst:mkt-mold-hex}, a request for its two messages from sequence 41 is 20 bytes: the ten session bytes, the sequence number 41 and a count of 2.
+\texttt{encode\_request} and \texttt{decode\_request} build and check it.
+
+\begin{lstlisting}[caption={A re-request for two messages from sequence 41. The notes on the right are annotations.},label=lst:mkt-mold-req]
+53594e54483030303031          session "SYNTH00001"
+0000000000000029              first sequence number wanted: 41
+0002                          count wanted: 2
+\end{lstlisting}
+
+In the lab exchange, the publisher answers a request from its history, with as many of the messages as fit one packet.
+This is the \texttt{retransmit} method of the publisher.
+The publisher is in the file
+\file{tools/mock\_titan/publisher.py}.
+The repository has the request's encoding and the publisher's answer.
+It has no transport for the request.
+
+The hardware does not track sequence numbers.
+It copies every feed frame to the host ring, where the sequencer lives.
+
+\section{ITCH market data}\label{sec:mkt-itch}
+
+ITCH is a binary protocol of short, fixed-length messages, each starting with a one-byte type.
+There is no length inside an ITCH message, because MoldUDP64 already gave it one in the block header, and the type byte selects the layout.
+\Cref{tab:mkt-itch-types} lists the ten messages the model defines.
+Every integer is big-endian, and each field has one of four kinds.
+
+\begin{description}[leftmargin=2.2cm,style=nextline]
+\item[uint] unsigned binary integer.
+\item[int] two's complement binary integer. A few fields have a ``no value'' pattern, such as \texttt{0x80000000} for 4-byte prices.
+\item[alpha] ASCII text, left-justified and padded with spaces on the right.
+\item[numeric] ASCII decimal digits, right-justified and padded with spaces on the left.
+\end{description}
+
+\begin{table}[ht]
+\centering
+\caption{The ITCH messages in \file{proto/sgx\_titan\_itch.yaml}, with their type bytes and fixed lengths (the \texttt{\_LEN} constants of \file{rtl/proto/sgx\_titan\_itch\_pkg.sv}).}
+\label{tab:mkt-itch-types}
+\begin{tabularx}{\textwidth}{llrX}
+\toprule
+Message & Type & Bytes & Purpose \\
+\midrule
+Seconds & \texttt{T} & 5 & Unix time in seconds; later messages carry nanoseconds since this second \\
+System Event & \texttt{S} & 6 & start or end of a market session or of messages \\
+Order Book Directory & \texttt{R} & 130 & one instrument and how to read its prices and quantities \\
+Order Book State & \texttt{O} & 29 & trading state of an order book \\
+Add Order & \texttt{A} & 45 & a new visible order \\
+Order Executed & \texttt{E} & 52 & a resting order traded at its own price \\
+Order Executed With Price & \texttt{C} & 58 & traded at a price other than its own \\
+Order Delete & \texttt{D} & 18 & an order left the book \\
+Trade & \texttt{P} & 50 & a trade with no visible order, such as a cross \\
+End of Snapshot & \texttt{G} & 21 & GLIMPSE only: the snapshot is complete \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Time and prices}
+
+An ITCH message holds a 4-byte \texttt{timestamp\_ns}, the nanoseconds since the last Seconds message.
+A Seconds message goes out whenever the second changes, so a receiver adds up: exchange time is the second times $10^9$ plus the timestamp.
+A 4-byte nanosecond field reaches 4.29 seconds before it wraps, so it holds any offset within one second.
+\texttt{MarketBook} takes the last Seconds message it saw.
+
+Prices are signed 4-byte integers whose scale is not in the message.
+The Order Book Directory gives each instrument \texttt{decimals\_in\_price}, and the price in an Add Order is a count of $10^{-\text{decimals}}$ units.
+A price of 3250 in a book with two decimals is 32.50.
+Quantities are plain integers.
+The strike price in a directory entry also has a no-value pattern, for instruments that have none.
+
+\subsection{Message by message}
+
+Each message below is a table of its fields, with offsets in bytes from the first byte of the message (the type byte is offset 0), and for most a byte diagram.
+The tables and diagrams are generated from the same layouts as the SystemVerilog constants, so they cannot differ from the code.
+
+\subsubsection{Seconds and System Event}
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-itch-seconds}
+\caption{Seconds (\texttt{T}), 5 bytes.}
+\label{fig:mkt-itch-seconds}
+\end{figure}
+\input{figures/ch05-t-itch-seconds}
+
+System Event carries a timestamp and an event code, for example the start or the end of messages for a session.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-itch-system-event}
+\caption{System Event (\texttt{S}), 6 bytes.}
+\label{fig:mkt-itch-sysevent}
+\end{figure}
+\input{figures/ch05-t-itch-system-event}
+
+\subsubsection{Order Book Directory and State}
+
+The directory is the only long message.
+It describes one instrument: its Order Book ID (the number every later message uses to name it), its symbol and name, the ISIN, the currency, the decimals of its prices, and its lot sizes.
+The host builds its instrument table from it.
+The Order Book State message gives the trading state as a 20-byte name, and the host disarms books that are not in continuous trading.
+
+\input{figures/ch05-t-itch-order-book-directory}
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-itch-order-book-state}
+\caption{Order Book State (\texttt{O}), 29 bytes.}
+\label{fig:mkt-itch-state}
+\end{figure}
+\input{figures/ch05-t-itch-order-book-state}
+
+\subsubsection{Add Order}
+
+Add Order is the message the hot path cares about most.
+It carries the order's identifier, its Order Book ID, side, quantity and price.
+The last four are the fields that the field taps latch (\cref{ch:net}), and the order identifier is for the host's book.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-itch-add-order}
+\caption{Add Order (\texttt{A}), 45 bytes. A field that wraps onto the next row shows its name in italics there.}
+\label{fig:mkt-itch-add}
+\end{figure}
+\input{figures/ch05-t-itch-add-order}
+
+The order's identifier is unique per order book and side.
+The order book position is the rank of the order at its price.
+The attributes, lot type and ranking time are carried as integers that neither the host nor the hot path interprets.
+\Cref{lst:mkt-mold-hex} contains a complete Add Order: a buy of 500 in book 7 at price 3250, order identifier 1001.
+
+\subsubsection{Order Executed, Executed With Price, Delete and Trade}
+
+An execution names the order (identifier and side) and the book, the quantity traded, and the match identifier that ties the two sides of a trade together.
+Executed With Price adds the trade price, a flag for a trade that happened in a cross and a printable flag, for trades that happen at a price other than the order's own.
+The reserved fields in the layout are kept as named byte ranges so that no byte is unaccounted for.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-itch-order-executed}
+\caption{Order Executed (\texttt{E}), 52 bytes.}
+\label{fig:mkt-itch-exec}
+\end{figure}
+\input{figures/ch05-t-itch-order-executed}
+
+\input{figures/ch05-t-itch-order-executed-with-price}
+
+Order Delete is the shortest book message: a timestamp, the order identifier, the book and the side.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-itch-order-delete}
+\caption{Order Delete (\texttt{D}), 18 bytes.}
+\label{fig:mkt-itch-del}
+\end{figure}
+\input{figures/ch05-t-itch-order-delete}
+
+A Trade message reports a trade with no visible order behind it, for example the result of a cross.
+It carries the match identifier but no order identifier, so the book does not change, and \texttt{MarketBook} emits a \texttt{trade} update for it.
+
+\input{figures/ch05-t-itch-trade}
+
+\Cref{lst:mkt-exec-hex} is an Order Executed for the order added above: 200 of the 500 traded as match 88.
+
+\begin{lstlisting}[caption={An Order Executed message, 52 bytes. The notes on the right are annotations.},label=lst:mkt-exec-hex]
+45                    type E
+07641700              timestamp 124000000 ns
+00000000000003e9      order id 1001
+00000007  42          order book 7, side 'B'
+00000000000000c8      executed quantity 200
+0000000000000058      match id 88
+00000000              combo group id 0
+(14 bytes of spaces)  reserved_1 and reserved_2
+\end{lstlisting}
+
+\subsubsection{GLIMPSE and the snapshot}
+
+A market data feed is a stream, so a receiver that starts late, or has lost messages it cannot get again, has no book.
+Exchanges therefore offer a \emph{snapshot} service called GLIMPSE: a recent copy of the state of every book, as a sequence of ITCH messages, that a client reads and then joins the live feed.
+The snapshot is the directory, the states and the resting orders as Add Orders.
+It ends with an End of Snapshot message, the only GLIMPSE-only message in the model.
+Its \texttt{sequence\_number} says which MoldUDP64 sequence number the live feed continues from.
+The field is a 20-byte \texttt{numeric}, so it is ASCII digits, right-justified.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-itch-end-of-snapshot}
+\caption{End of Snapshot (\texttt{G}), 21 bytes.}
+\label{fig:mkt-itch-eos}
+\end{figure}
+\input{figures/ch05-t-itch-end-of-snapshot}
+
+The repository implements the receiving side.
+The method \texttt{load\_snapshot} of \texttt{MarketBook} (in \file{sw/book/market.py}) resets the book and applies every message of the snapshot with a sequence number of 0.
+It then calls the sequencer's \texttt{expect()} with the number in the End of Snapshot message.
+Live packets that overlap the snapshot are dropped as duplicates.
+The snapshot service itself is not implemented: the test builds its snapshot from the reference book (\file{sw/book/test\_market.py}).
+How SGX carries a GLIMPSE session is not in the repository and is not verified here.
+
+\section{SoupBinTCP}\label{sec:mkt-soup}
+
+TCP gives a reliable byte stream with no message boundaries.
+SoupBinTCP adds what an order entry session needs on top of it: a way to cut the stream into packets, a login, sequence numbers that survive a reconnect, and heartbeats that reveal a dead peer.
+Its framing is minimal.
+Every packet is a 2-byte big-endian length, then the packet type, then the fields of that type.
+The length counts the type byte and everything after it, but not itself.
+
+\begin{figure}[ht]
+\centering
+\begin{bytefield}[bitwidth=0.44cm]{32}
+\bitheader{0,15,16,23,24,31}\\
+\bitbox{16}{Packet length $n$} \bitbox{8}{Type} \bitbox{8}{Data \ldots}
+\end{bytefield}
+\caption{A SoupBinTCP packet. The length $n$ counts the type byte and the $n-1$ data bytes, so a packet of a type and no data has length 1.}
+\label{fig:mkt-soup-frame}
+\end{figure}
+
+\input{figures/ch05-t-soup-packet-header}
+
+The packet types are single ASCII characters.
+\Cref{tab:mkt-soup-types} lists them with their direction.
+A packet with no fields carries only the type byte, so its length is 1.
+
+\begin{table}[ht]
+\centering
+\caption{The SoupBinTCP packets in \file{proto/soupbintcp.yaml}. The offsets in the field tables are from the type byte, which is offset 0.}
+\label{tab:mkt-soup-types}
+\begin{tabularx}{\textwidth}{llllX}
+\toprule
+Packet & Type & Direction & Length value & Purpose \\
+\midrule
+Debug & \texttt{+} & either & $1+$text & free-form text \\
+Login Accepted & \texttt{A} & server to client & 31 & login succeeded; the session and next sequence number \\
+Login Rejected & \texttt{J} & server to client & 2 & login failed; one reason code \\
+Sequenced Data & \texttt{S} & server to client & $1+$payload & one OUCH message, sequenced \\
+Server Heartbeat & \texttt{H} & server to client & 1 & the server has said nothing for a second \\
+End of Session & \texttt{Z} & server to client & 1 & no more sequenced messages \\
+Login Request & \texttt{L} & client to server & 47 & user, password, session and sequence number wanted \\
+Unsequenced Data & \texttt{U} & client to server & $1+$payload & one OUCH message, not sequenced \\
+Client Heartbeat & \texttt{R} & client to server & 1 & the client has said nothing for a second \\
+Logout Request & \texttt{O} & client to server & 1 & end the session \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The ``Length value'' column is what goes in the 2-byte prefix, which for fixed packets is the \texttt{\_LEN} constant of \file{rtl/proto/soupbintcp\_pkg.sv}.
+For the data packets \texttt{\_LEN} is 1, the type byte, and the OUCH message follows as the packet's payload.
+
+\subsection{Login}
+
+A session begins with a Login Request from the client.
+It has four fields: a 6-character username, a 10-character password, the name of the session it wants to join and the sequence number of the first message it wants.
+A blank session means the current one.
+The sequence number lets a client that was disconnected ask for what it missed: sequenced messages from the server are numbered from 1, and a client that last saw message 17 asks for 18.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-soup-login-request}
+\caption{Login Request (\texttt{L}), 47 bytes after the length prefix. The username and password are left-justified and space padded; the sequence number is right-justified ASCII digits.}
+\label{fig:mkt-soup-login}
+\end{figure}
+\input{figures/ch05-t-soup-login-request}
+
+The server answers with Login Accepted or Login Rejected.
+Accepted echoes the session and gives the sequence number of the next sequenced message the client will receive.
+Rejected carries one character: \texttt{A} for not authorised and \texttt{S} for the requested session not available.
+
+\input{figures/ch05-t-soup-login-accepted}
+\input{figures/ch05-t-soup-login-rejected}
+
+\begin{lstlisting}[caption={Login packets as the repository's \texttt{soupbintcp.encode} builds them, with the length prefix first. The notes below each packet are annotations.},label=lst:mkt-soup-hex]
+Login Request (49 bytes with the prefix):
+  002f 4c
+  545241444552                  username "TRADER"
+  53454352455420202020          password "SECRET" and 4 spaces
+  20202020202020202020          requested session: 10 spaces (blank)
+  20202020202020202020 2020202020202020 2031   sequence number: 19 spaces, then "1"
+Login Accepted, session SESSION001, next sequence 1:
+  001f 41 53455353494f4e303031  session "SESSION001"
+  (19 spaces then "1")          sequence number, 20 bytes
+Login Rejected, reason 'A' (not authorised):
+  0002 4a 41
+Client Heartbeat:  0001 52
+Logout Request:    0001 4f
+\end{lstlisting}
+
+\subsection{Session sequence}
+
+\Cref{fig:mkt-soup-seq} shows a session from the TCP handshake to logout.
+After the handshake the client sends the Login Request.
+Each OUCH message the client sends is an Unsequenced Data packet.
+The server numbers its replies: each Sequenced Data packet carries one OUCH message, and the sequence number of a message is implicit, counted from the number in Login Accepted.
+The client therefore keeps \texttt{next\_sequence} and adds one for each Sequenced Data packet, which is what \file{sw/apps/t2tsession/session.py} does.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[font=\footnotesize,>=Stealth,life/.style={thick,dashed,gray}]
+  \node at (0,0.4) {\textbf{Client}};
+  \node at (8,0.4) {\textbf{Server}};
+  \draw[life] (0,0) -- (0,-9.6);
+  \draw[life] (8,0) -- (8,-9.6);
+  \draw[->,thick,gray] (0,-0.7) -- node[above,sloped]{TCP handshake} (8,-1.1);
+  \draw[->,thick] (0,-1.8) -- node[above,sloped]{L Login Request (seq 1)} (8,-2.4);
+  \draw[->,thick] (8,-2.9) -- node[above,sloped]{A Login Accepted (session, next seq)} (0,-3.5);
+  \draw[->,thick,blue!60!black] (0,-4.0) -- node[above,sloped]{U Unsequenced Data: Enter Order} (8,-4.6);
+  \draw[->,thick,blue!60!black] (8,-5.0) -- node[above,sloped]{S Sequenced Data: Accepted} (0,-5.6);
+  \draw[->,thick,blue!60!black] (8,-6.0) -- node[above,sloped]{S Sequenced Data: Executed} (0,-6.6);
+  \draw[->,thick,green!40!black] (0,-7.0) -- node[above,sloped]{R Client Heartbeat (1 s quiet)} (8,-7.6);
+  \draw[->,thick,green!40!black] (8,-7.9) -- node[above,sloped]{H Server Heartbeat (1 s quiet)} (0,-8.5);
+  \draw[->,thick] (0,-8.9) -- node[above,sloped]{O Logout Request} (8,-9.5);
+\end{tikzpicture}
+\caption{A SoupBinTCP session. A heartbeat is sent only when its sender has been quiet for a second.}
+\label{fig:mkt-soup-seq}
+\end{figure}
+
+\subsection{Heartbeats and silence}
+
+A TCP connection can look healthy when the peer is gone, so SoupBinTCP has its own keep-alive.
+Each side sends a heartbeat after one second in which it has sent nothing else, and a side that hears nothing for long enough treats the session as dead.
+The client in \file{sw/apps/t2tsession/session.py} sends a Client Heartbeat after a second without sending (\texttt{HEARTBEAT\_S = 1.0}).
+It does so from the host, or through the card's stamp once the connection is handed over.
+Its \texttt{server\_silent} flag turns true after 15 seconds without a packet from the server (\texttt{SERVER\_TIMEOUT\_S}), and the lab exchange disconnects a client that has been silent for more than 15 seconds (\file{docs/exchange\_sim.md}).
+
+\subsection{Logout and end of session}
+
+The client ends the session with a Logout Request, after which the server closes the connection and says nothing more.
+The server ends it with End of Session, which means there will be no further sequenced messages; the lab exchange sends it at the end of the trading day.
+In the lab, a session that ends by logout, timeout or a bad packet has the owner's orders canceled, and the cancels are in the sequenced stream for the next login to replay.
+That is why the client keeps a sequence number across connections: a login that asks for the messages it missed gets the cancels, and the replay updates the order table.
+
+\subsection{Reassembling packets from a stream}
+
+A TCP segment boundary falls anywhere, and a packet may span two segments or share one with another.
+The reader therefore buffers bytes and cuts a packet when it has the 2-byte length and that many bytes more.
+\texttt{PacketReader} in \file{sw/proto/soupbintcp.py} is the host's version.
+
+\begin{lstlisting}[language=Python,caption={Cutting packets from a stream (\file{sw/proto/soupbintcp.py}).},label=lst:mkt-soup-reader]
+    def feed(self, data: bytes) -> list[Decoded]:
+        self._buffer += data
+        packets: list[Decoded] = []
+        while len(self._buffer) >= HEADER.length:
+            length = int.from_bytes(self._buffer[: HEADER.length], "big")
+            end = HEADER.length + length
+            if len(self._buffer) < end:
+                break
+            packets.append(decode(bytes(self._buffer[:end])))
+            del self._buffer[:end]
+        return packets
+\end{lstlisting}
+
+The same property makes hardware order entry possible without a stream parser.
+An order is one 117-byte Unsequenced Data packet in one TCP segment, and its bytes are at fixed offsets from the start of the TCP payload, so a template can hold them (\cref{sec:mkt-ouch}).
+
+\section{OUCH order entry}\label{sec:mkt-ouch}
+
+OUCH is the order entry protocol: a set of short fixed-length messages with a leading type byte, carried one per SoupBinTCP data packet.
+The client sends messages that begin an action: enter an order, cancel one, replace one.
+The server answers with messages that report what happened: accepted, rejected, canceled, executed.
+\Cref{tab:mkt-ouch-types} lists the messages of the model.
+
+\begin{table}[ht]
+\centering
+\caption{The OUCH messages in \file{proto/sgx\_titan\_ouch.yaml}, with the lengths of the \texttt{\_LEN} constants in \file{rtl/proto/sgx\_titan\_ouch\_pkg.sv}.}
+\label{tab:mkt-ouch-types}
+\begin{tabularx}{\textwidth}{llllX}
+\toprule
+Message & Type & Direction & Bytes & Purpose \\
+\midrule
+Enter Order & \texttt{O} & client to server & 114 & a new order; the FPGA sends this one \\
+Cancel Order & \texttt{X} & client to server & 15 & cancel the rest of an order, by token \\
+Replace Order & \texttt{U} & client to server & 122 & new quantity and price under a new token \\
+Order Accepted & \texttt{A} & server to client & 139 & the order is in the book, or was filled on entry \\
+Order Rejected & \texttt{J} & server to client & 27 & the order was not accepted \\
+Order Canceled & \texttt{C} & server to client & 37 & the rest of the order left the book \\
+Order Executed & \texttt{E} & server to client & 54 & part or all of the order traded \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The server's Order Replaced message shares the Replace message's type byte, because the two travel in opposite directions.
+The layout table of the model is keyed by type, so this message is left out.
+The lab exchange answers a replace with an Order Canceled for the old token (reason ``replaced'') and an Order Accepted for the new one, a choice the YAML file records as unverified.
+
+\subsection{The Order Token}
+
+The token is the client's identifier for an order: 14 ASCII characters that every later message about the order carries.
+It must never repeat within a trading day for an account.
+The lab exchange rejects a token it has already seen, even for a finished order.
+That is why the card keeps the token in a counter that only steps up (\module{ascii\_counter}, \cref{sec:net-csum-mods}), and why \file{docs/order\_session.md} divides the token space.
+Each partition draws from its own range of $10^{12}$.
+The lower half of that range is counted by the host for its own orders and, while the card owns the connection, by the card's counter for the trigger's orders.
+The upper half is for host orders sent through the card while the card owns the connection; those frames carry their token and the card does not stamp one.
+The reply messages carry the token, so the session matches a reply to an order by it.
+
+\subsection{Enter Order}
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-ouch-enter-order}
+\caption{Enter Order (\texttt{O}), 114 bytes. The token is at offsets 1--14.}
+\label{fig:mkt-ouch-enter}
+\end{figure}
+\input{figures/ch05-t-ouch-enter-order}
+
+The fields to understand are the token, the Order Book ID (the same number as in the market data), the side (\texttt{B} or \texttt{S}), the quantity, the price and the time in force.
+The price is a signed integer with the same decimals as the market data.
+In the lab exchange a time in force of 0 is a day order, which rests if it cannot trade, and 3 is immediate-or-cancel, which is canceled if it cannot trade at once.
+The remaining fields are the client account, free-text customer and exchange information, the display quantity and the client category.
+They are carried, but the hot path does not interpret them.
+
+\Cref{lst:mkt-ouch-hex} is an Enter Order for 100 units of book 7 at price 3250, with token \texttt{00000000000001} and account \texttt{ACC1}, inside its SoupBinTCP packet.
+
+\begin{lstlisting}[caption={An Enter Order in an Unsequenced Data packet, 117 bytes including the length prefix. The notes on the right are annotations.},label=lst:mkt-ouch-hex]
+0073 55                      length 115, type U (unsequenced data)
+4f                             O Enter Order
+ 3030303030303030303030303031    token "00000000000001" (14 bytes)
+ 00000007                      order book id 7
+ 42                            side 'B'
+ 0000000000000064              quantity 100
+ 00000cb2                      price 3250
+ 00 00                         time in force 0 (day), open/close 0
+ 41434331 + 12 spaces          client account "ACC1" (16 bytes)
+ 15 spaces                     customer info
+ 32 spaces                     exchange info
+ 0000000000000000              display quantity
+ 01                            client category
+ 8 spaces                      reserved
+\end{lstlisting}
+
+An untagged frame that carries this packet is $14+20+20+117=171$ bytes: the Ethernet, IPv4 and TCP headers (54 bytes), then the 3 bytes of SoupBinTCP length and type, then the 114-byte message.
+The Order Token starts at frame byte $54+3+1=58$ and ends at byte 71, which is the position the packet-layer chapter gives for the stamper (\cref{sec:net-stamp}).
+The TCP SEQ advances by 117 for the segment.
+Everything else in that frame is the same for every order the card sends from one template, so only the token, SEQ, ACK, IP ID and the two checksums change.
+
+\subsection{Cancel and Replace}
+
+Cancel Order is the token and nothing else: 15 bytes.
+The server answers a cancel with an Order Canceled if the order was resting, and ignores a cancel of an unknown or finished token, because OUCH has no reply for that.
+Replace Order names the existing token and a new token, then a new quantity and price and the same trailing fields as Enter Order.
+It takes the old order off the book and enters the new one, so the replaced order always loses its place in the queue.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-ouch-cancel-order}
+\caption{Cancel Order (\texttt{X}), 15 bytes.}
+\label{fig:mkt-ouch-cancel}
+\end{figure}
+\input{figures/ch05-t-ouch-cancel-order}
+\input{figures/ch05-t-ouch-replace-order}
+
+\subsection{The replies}
+
+The server answers with one of four messages.
+Each starts with an 8-byte timestamp (nanoseconds since midnight) and carries the token.
+
+\begin{description}[leftmargin=2.2cm,style=nextline]
+\item[Accepted] The order is acknowledged. The \texttt{order\_state} field says whether it is on the book (1) or not (2), as for an order that traded away on entry or an immediate-or-cancel. It echoes the order's fields and adds the exchange's own order identifier, the one that appears in the market data.
+\item[Rejected] The order is refused, with a reject code. The lab exchange uses its own codes (\texttt{RejectCode} in \file{tools/mock\_titan/engine.py}): 1 for an unknown book, 2 for a bad quantity, 4 for a duplicate token, and so on. The real codes are not verified.
+\item[Canceled] The rest of the order left the book. In the lab exchange the reason is a user cancel (1), a replace (2), the unfilled rest of an immediate-or-cancel order (3) or the end of a session (4).
+\item[Executed] Part or all of the order traded: the quantity, the price, and the execution and match group numbers, which together form the 12-byte match identifier that also appears in the market data.
+\end{description}
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-ouch-order-rejected}
+\caption{Order Rejected (\texttt{J}), 27 bytes.}
+\label{fig:mkt-ouch-rej}
+\end{figure}
+\input{figures/ch05-t-ouch-order-rejected}
+
+\input{figures/ch05-t-ouch-order-accepted}
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-ouch-order-canceled}
+\caption{Order Canceled (\texttt{C}), 37 bytes.}
+\label{fig:mkt-ouch-canc}
+\end{figure}
+\input{figures/ch05-t-ouch-order-canceled}
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch05-f-ouch-order-executed}
+\caption{Order Executed (\texttt{E}), 54 bytes.}
+\label{fig:mkt-ouch-exec}
+\end{figure}
+\input{figures/ch05-t-ouch-order-executed}
+
+A reply arrives in a Sequenced Data packet, so the host session reads it from the stream.
+The session of \file{sw/apps/t2tsession/session.py} keeps a table of the orders it sent and updates it from the replies (\cref{tab:mkt-replies}).
+The card's trigger sends orders that the host never filed.
+The tokens the card's counter issued form a range the session knows, and the first reply for a token in that range files the trigger's order, marked \texttt{by\_trigger}.
+An Accepted gives it its book, side, quantity, price and time in force, and a Rejected, which carries only the token, leaves those fields empty.
+
+\begin{table}[ht]
+\centering
+\caption{How a reply changes the host's order table (\file{docs/order\_session.md}).}
+\label{tab:mkt-replies}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+Reply & Effect \\
+\midrule
+\texttt{order\_accepted} & \texttt{LIVE} if the order rests, \texttt{DONE} if it never rested (an immediate-or-cancel) \\
+\texttt{order\_rejected} & \texttt{REJECTED}, with the reject code \\
+\texttt{order\_executed} & a fill; \texttt{DONE} once the whole quantity has traded \\
+\texttt{order\_canceled} & \texttt{DONE}, with the reason \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\Cref{lst:mkt-ouch-reply-hex} shows an Order Accepted and an Order Executed for the order above, each in a Sequenced Data packet.
+
+\begin{lstlisting}[caption={Replies to the Enter Order, each inside a Sequenced Data packet (type \texttt{S}). The notes on the right are annotations.},label=lst:mkt-ouch-reply-hex]
+008c 53                      length 140, type S
+41                             A Order Accepted
+ 000020bde7364000              timestamp 36000000000000 ns (10:00:00)
+ 3030303030303030303030303031    token
+ 00000007 42                   book 7, side 'B'
+ 0000000000001389              order id 5001
+ 0000000000000064              quantity 100
+ 00000cb2                      price 3250
+ ...                           time in force, account, state 1 (on book), ...
+0037 53                      length 55, type S
+45                             E Order Executed
+ 000020bde737c6a0              timestamp 36000000100000 ns
+ 3030303030303030303030303031    token
+ 00000007                      book 7
+ 0000000000000064              traded quantity 100
+ 00000cb2                      trade price 3250
+ 000000000000004d              execution number 77
+ 00000001                      match group number 1
+ 0000 01                       deal source, match attributes
+\end{lstlisting}
+
+\section{One description, two languages}\label{sec:mkt-protogen}
+
+A layout appears in three places: the RTL that taps bytes, the host code that builds and decodes messages, and the tests' models.
+If each had its own copy, a changed offset in one would not reach the others.
+The project keeps one description of each protocol, a YAML file in \file{proto/}, and \cmd{make gen} (\file{tools/protogen}) writes the constants for the other two from it.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[font=\footnotesize,>=Stealth,
+  box/.style={draw,minimum height=0.9cm,align=center,inner sep=4pt}]
+  \node[box,fill=yellow!15] (y) at (0,0) {\file{proto/*.yaml}\\four layouts};
+  \node[box,fill=blue!8] (g) at (3.6,0) {\file{tools/protogen}\\\cmd{make gen}};
+  \node[box,fill=green!8] (sv) at (7.6,1.0) {\file{rtl/proto/*\_pkg.sv}\\offsets, sizes, types};
+  \node[box,fill=green!8] (py) at (7.6,-1.0) {\file{sw/proto/fields/*.py}\\\texttt{PROTOCOL} tables};
+  \draw[->] (y) -- (g);
+  \draw[->] (g) -- (sv);
+  \draw[->] (g) -- (py);
+  \node[box,fill=orange!10,below=0.6cm of py] (host) {codecs, book, test models};
+  \node[box,fill=orange!10,above=0.6cm of sv] (rtl) {field-tap tables};
+  \draw[->] (sv) -- (rtl);
+  \draw[->] (py) -- (host);
+\end{tikzpicture}
+\caption{The single source of the layouts and what is generated from it. \cmd{make gen-check} fails if a generated file no longer matches its YAML.}
+\label{fig:mkt-gen}
+\end{figure}
+
+\subsection{The YAML description}
+
+A protocol file lists messages.
+Each message has a name, an optional type byte, an optional \texttt{variable} flag (a payload follows the fixed fields), and fields with an offset, a size and a kind.
+The offsets are bytes from the start of the message, and a typed message has its type byte at offset 0.
+The loader (\file{tools/protogen/model.py}) requires that the fields cover the message with no gaps or overlaps, in order, so that every byte is accounted for; unknown bytes are named \texttt{reserved\_<n>}.
+An integer field may carry a \texttt{none} pattern, the raw bit pattern that means ``no value''.
+\Cref{lst:mkt-yaml} is the Add Order, with the \texttt{none} pattern on its price.
+
+\begin{lstlisting}[language=yaml,caption={Add Order in \file{proto/sgx\_titan\_itch.yaml}.},label=lst:mkt-yaml]
+  - name: add_order
+    type: A
+    description: A new visible order.
+    fields:
+      - {name: timestamp_ns, offset: 1, size: 4, kind: uint}
+      - {name: order_id, offset: 5, size: 8, kind: uint, description: Unique per order book and side.}
+      - {name: order_book_id, offset: 13, size: 4, kind: uint}
+      - {name: side, offset: 17, size: 1, kind: alpha, description: B (buy) or S (sell).}
+      - {name: order_book_position, offset: 18, size: 4, kind: uint, description: Rank at its price.}
+      - {name: quantity, offset: 22, size: 8, kind: uint}
+      - name: price
+        offset: 30
+        size: 4
+        kind: int
+        none: 0x80000000
+        description: Decimals from the order book directory; 0x80000000 means no price.
+      - {name: order_attributes, offset: 34, size: 2, kind: uint}
+      - {name: lot_type, offset: 36, size: 1, kind: uint}
+      - {name: ranking_time, offset: 37, size: 8, kind: uint}
+\end{lstlisting}
+
+\subsection{The generated SystemVerilog}
+
+For each message \file{tools/protogen/gen\_sv.py} writes \texttt{<MSG>\_TYPE} (the type byte), \texttt{<MSG>\_LEN} (the bytes of the fixed part, type byte included) and, for each field, \texttt{<MSG>\_<FIELD>\_OFF} and \texttt{<MSG>\_<FIELD>\_SIZE}.
+Each package also has \texttt{VERIFIED}, a bit that is 0 while the layouts are unverified.
+\Cref{lst:mkt-sv} is the part of \file{rtl/proto/sgx\_titan\_itch\_pkg.sv} for the message above.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The generated constants for Add Order (\file{rtl/proto/sgx\_titan\_itch\_pkg.sv}).},label=lst:mkt-sv]
+    localparam bit VERIFIED = 1'b0;
+    ...
+    localparam logic [7:0]  ADD_ORDER_TYPE                     = 8'h41;
+    localparam int unsigned ADD_ORDER_LEN                      = 45;
+    localparam int unsigned ADD_ORDER_TIMESTAMP_NS_OFF         = 1;
+    localparam int unsigned ADD_ORDER_TIMESTAMP_NS_SIZE        = 4;
+    localparam int unsigned ADD_ORDER_ORDER_ID_OFF             = 5;
+    localparam int unsigned ADD_ORDER_ORDER_ID_SIZE            = 8;
+    localparam int unsigned ADD_ORDER_ORDER_BOOK_ID_OFF        = 13;
+    localparam int unsigned ADD_ORDER_ORDER_BOOK_ID_SIZE       = 4;
+    localparam int unsigned ADD_ORDER_SIDE_OFF                 = 17;
+    localparam int unsigned ADD_ORDER_SIDE_SIZE                = 1;
+    ...
+    localparam int unsigned ADD_ORDER_QUANTITY_OFF             = 22;
+    localparam int unsigned ADD_ORDER_QUANTITY_SIZE            = 8;
+    localparam int unsigned ADD_ORDER_PRICE_OFF                = 30;
+    localparam int unsigned ADD_ORDER_PRICE_SIZE               = 4;
+\end{lstlisting}
+
+The package comment says what the offsets mean: bytes from the start of a message, with integers big-endian.
+These are the numbers for the \texttt{OFFS} and \texttt{WIDTHS} tables of \module{byte\_tap}, which are packed parameters with room for 16 fields in 16 sets so that a generator can fill them (\cref{ch:net}).
+At this revision no RTL module imports the packages directly.
+
+\subsection{The generated Python}
+
+The Python output, \file{sw/proto/fields/sgx\_titan\_itch.py}, is a \texttt{PROTOCOL} object that holds the same messages as \texttt{Message} and \texttt{Field} records.
+
+\begin{lstlisting}[language=Python,caption={The generated Python for the start of Add Order.},label=lst:mkt-py]
+        Message(
+            name="add_order",
+            type="A",
+            description="A new visible order.",
+            fields=(
+                Field(name="timestamp_ns", offset=1, size=4, kind=Kind.UINT),
+                Field(
+                    name="order_id",
+                    offset=5,
+                    size=8,
+                    kind=Kind.UINT,
+                    description="Unique per order book and side.",
+                ),
+                Field(name="order_book_id", offset=13, size=4, kind=Kind.UINT),
+\end{lstlisting}
+
+The shared model in \file{sw/proto/model.py} gives each \texttt{Field} its own \texttt{decode} and \texttt{encode}: big-endian integers for \texttt{uint} and \texttt{int}, space-padded text for \texttt{alpha}, right-justified digits for \texttt{numeric}, and the \texttt{none} pattern for a missing value.
+The typed-message codec in \file{sw/proto/codec.py} looks the message up by its type byte.
+
+\begin{lstlisting}[language=Python,caption={The typed-message decoder (\file{sw/proto/codec.py}).},label=lst:mkt-codec]
+def decode(protocol: Protocol, data: bytes) -> Decoded:
+    """One message of `protocol`. Bytes past the fixed part are the payload of a variable message;
+    a fixed message may be longer than its layout (fields added by a later version are ignored)."""
+    if not data:
+        raise ValueError(f"{protocol.name}: empty message")
+    try:
+        message = protocol.by_type(chr(data[0]))
+    except KeyError:
+        raise UnknownMessage(f"{protocol.name}: unknown message type {data[:1]!r}") from None
+    if len(data) < message.length:
+        raise ValueError(f"{message.name}: {len(data)} bytes, needs {message.length}")
+    payload = data[message.length :] if message.variable else b""
+    return Decoded(message.name, message.decode(data), payload)
+\end{lstlisting}
+
+\file{sw/proto/itch.py}, \file{sw/proto/ouch.py} and \file{sw/proto/soupbintcp.py} wrap it for each protocol.
+\cmd{make gen-check}, which CI also runs, fails if any generated file no longer matches its YAML, so a hand edit to a generated file is caught.
+
+\subsection{Verification status}
+
+Each file's \texttt{status} line says whether its layouts have been checked against the exchange's document, which \texttt{source} names.
+All four say \texttt{unverified}.
+The RTL sees this as the \texttt{VERIFIED} constant of each package and the host as \texttt{PROTOCOL.status}.
+The layouts are good enough to build and test against, and not to trade on.
+Once a file is verified, the version of the document it was checked against is recorded in \file{docs/specs/VERSIONS.md}.
+
+\section{The synthetic feed and how the host reads it}\label{sec:mkt-synth}
+
+Hardware and software tests need a market feed with known properties and no exchange.
+\file{tools/synth\_titan\_feed} builds one: a consistent synthetic market, packed into MoldUDP64 packets and Ethernet frames, with impairments, written to a pcap file.
+The same seed always gives the same file.
+
+\subsection{The market}
+
+\texttt{Market} in \file{tools/synth\_titan\_feed/market.py} generates ITCH messages one event at a time, and every message is consistent with the market's own state.
+Executions and deletes refer to live orders, executed quantities never exceed what is left, and a side's prices never cross the other side's.
+Time runs forward in nanoseconds, and a Seconds message starts every new second.
+The event mix is fixed by the weights \texttt{WEIGHTS}: add 40, delete 20, execute 20, execute at another price 5, and a trade with no visible order 5.
+A session starts with the opening messages and each instrument's directory, and ends with the closing ones.
+
+\subsection{Packing and impairments}
+
+\texttt{\_packetise} in \file{tools/synth\_titan\_feed/feed.py} fills each packet to a random target size, and one packet in ten is filled to the 1472-byte maximum.
+Messages therefore start at every byte alignment of the 64-bit datapath, which the hardware framer and taps must handle.
+Each packet gets the sequence number of its first message.
+
+\begin{lstlisting}[language=Python,caption={Packing messages into MoldUDP64 packets (\file{tools/synth\_titan\_feed/feed.py}).},label=lst:mkt-pack]
+def _packetise(rng: random.Random, session: str, messages: list[bytes]) -> list[Packet]:
+    packets: list[Packet] = []
+    sequence = 1
+    i = 0
+    while i < len(messages):
+        target = (
+            MAX_PAYLOAD if rng.random() < 0.1 else rng.randrange(HEADER.length + 8, MAX_PAYLOAD)
+        )
+        size = HEADER.length
+        batch: list[bytes] = []
+        while i < len(messages):
+            need = BLOCK.length + len(messages[i])
+            if batch and size + need > target:
+                break
+            batch.append(messages[i])
+            size += need
+            i += 1
+        packets.append(Packet(session, sequence, tuple(batch)))
+        sequence += len(batch)
+    return packets
+\end{lstlisting}
+
+On top of the clean sequence the feed can drop packets (gaps), send packets twice (duplicates), swap neighbours (out of order) and send heartbeats.
+It always ends with an end-of-session packet.
+The configuration (\texttt{Config}) sets the seed, the number of events and instruments, the session name, and how many of each impairment.
+The defaults give 5000 events across 8 instruments for session \texttt{SYNTH00001}, from \texttt{10.0.0.1} port 50000 to the group \texttt{239.1.1.1} port 31001.
+The feed returns a record of what it dropped, duplicated and reordered, so a test can compare what the receiver reports against it.
+\texttt{records()} turns each packet into an Ethernet frame to the group's multicast MAC using \file{sw/pktio/udp.py}, with the IP ID counting packets.
+
+The feed is written from the command line.
+Besides \texttt{--out}, the options are the seed, the event and instrument counts, one count per impairment, and the group and port.
+
+\begin{lstlisting}[language=bash,caption={Writing a synthetic feed with some impairments.},label=lst:mkt-synth-cmd]
+python -m tools.synth_titan_feed --out feed.pcap --seed 1 --events 5000 \
+    --gaps 3 --duplicates 2 --reorders 2 --heartbeats 4
+\end{lstlisting}
+
+The feed has its own test in \file{tools/synth\_titan\_feed/test\_synth\_titan\_feed.py}.
+
+\subsection{Decoding on the host}
+
+The host decodes in layers that mirror the protocol layers.
+
+\begin{enumerate}
+\item \texttt{parse} in \file{sw/pktio/udp.py} takes an Ethernet frame apart, checking the IPv4 and UDP lengths and both checksums (\cref{ch:net}).
+\item \texttt{Packet.decode} of \file{sw/proto/moldudp64.py} turns the UDP payload into a session, a sequence number and a list of message byte strings.
+\item \texttt{Sequencer} puts the messages in order and drops duplicates, as in \cref{sec:mkt-gap}.
+\item \texttt{itch.decode} (the codec of \cref{lst:mkt-codec}) picks the layout by the type byte and decodes the fields.
+\item \texttt{MarketBook} applies the decoded message to the instrument's book and returns an \texttt{Update}.
+\end{enumerate}
+
+The same chain runs from a pcap file or from the card's host ring.
+\texttt{FeedCopy} in \file{sw/pktio/feed.py} takes frames from a card port, keeps the UDP datagrams of the feed's group and port, and hands their payloads to \texttt{MarketBook}.
+It counts and leaves alone everything else on the port, frames that arrived with a bad FCS, and IPv4 fragments, which carry only part of a datagram and are not reassembled.
+\file{tb/top/test\_top\_nic\_feed\_copy.py} runs it against the RTL: a synthetic feed with a gap, a duplicate and a reordered pair, mixed with other traffic, goes through the cable into the card.
+The book built from the host ring must equal the book built straight from the pcap, both while it waits for the missing packet and after it gives up.
+
+The tests of this part are:
+\begin{itemize}
+\item \file{sw/proto/test\_codecs.py}, \file{sw/proto/test\_model.py} and \file{sw/proto/test\_tables.py} for the codecs and the generated tables;
+\item \file{tools/protogen/test\_protogen.py} for the generator;
+\item \file{sw/book/test\_market.py} for the book on the synthetic feed.
+\end{itemize}
+Captured frames of the feed and of a login and an order, as they appear on the wire, are decoded in \cref{ch:captures}.

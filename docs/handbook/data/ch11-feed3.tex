@@ -1,0 +1,67 @@
+\begingroup\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}r l l p{5.4cm}@{}}
+\caption{MoldUDP64 datagram with a Seconds message, two Order Deletes and two Add Orders (frame 3).}\label{tab:cap-feed3}\\
+\toprule Off & Bytes & Field & Value \\ \midrule \endfirsthead
+\toprule Off & Bytes & Field & Value \\ \midrule \endhead
+\bottomrule \endfoot
+0 & \texttt{01 00 5e 01 01 01} & Destination MAC & 01:00:5e:01:01:01 (IPv4 multicast 239.1.1.1) \\
+6 & \texttt{b4 96 91 16 fd a0} & Source MAC & b4:96:91:16:fd:a0 (exchange X520) \\
+12 & \texttt{08 00} & EtherType & 0x0800 (IPv4) \\
+14 & \texttt{45} & Version, IHL & 0x45 (IPv4, 5 words) \\
+15 & \texttt{00} & DSCP, ECN & 0x00 \\
+16 & \texttt{00 bd} & Total length & 189 \\
+18 & \texttt{cc af} & Identification & 0xccaf (52399) \\
+20 & \texttt{40 00} & Flags, fragment & 0x4000 (DF) \\
+22 & \texttt{01} & TTL & 1 \\
+23 & \texttt{11} & Protocol & 17 (UDP) \\
+24 & \texttt{b2 73} & Header checksum & 0xb273 (verifies) \\
+26 & \texttt{0a 0a 00 01} & Source IP & 10.10.0.1 \\
+30 & \texttt{ef 01 01 01} & Destination IP & 239.1.1.1 \\
+34 & \texttt{8d 1c} & Source port & 36124 \\
+36 & \texttt{79 19} & Destination port & 31001 \\
+38 & \texttt{00 a9} & Length & 169 \\
+40 & \texttt{fa c7} & Checksum & 0xfac7 (offloaded, see text) \\
+42 & \texttt{53 49 4d 30 30 30 30 30} & Session & "SIM0000001" \\
+ & \texttt{30 31} &  &  \\
+52 & \texttt{00 00 00 00 00 00 00 0b} & Sequence number & 11 \\
+60 & \texttt{00 05} & Message count & 5 \\
+62 & \texttt{00 05} & Block 0 length & 5 \\
+64 & \texttt{54} & Message type & "T" \\
+65 & \texttt{6b 2c e5 0e} & second & 1798104334 \\
+69 & \texttt{00 12} & Block 1 length & 18 \\
+71 & \texttt{44} & Message type & "D" \\
+72 & \texttt{34 77 77 1e} & timestamp\_ns & 880244510 \\
+76 & \texttt{00 00 00 00 00 00 00 01} & order\_id & 1 \\
+84 & \texttt{00 00 00 09} & order\_book\_id & 9 \\
+88 & \texttt{42} & side & "B" \\
+89 & \texttt{00 12} & Block 2 length & 18 \\
+91 & \texttt{44} & Message type & "D" \\
+92 & \texttt{34 77 77 1e} & timestamp\_ns & 880244510 \\
+96 & \texttt{00 00 00 00 00 00 00 02} & order\_id & 2 \\
+104 & \texttt{00 00 00 09} & order\_book\_id & 9 \\
+108 & \texttt{53} & side & "S" \\
+109 & \texttt{00 2d} & Block 3 length & 45 \\
+111 & \texttt{41} & Message type & "A" \\
+112 & \texttt{34 77 77 1e} & timestamp\_ns & 880244510 \\
+116 & \texttt{00 00 00 00 00 00 00 05} & order\_id & 5 \\
+124 & \texttt{00 00 00 09} & order\_book\_id & 9 \\
+128 & \texttt{42} & side & "B" \\
+129 & \texttt{00 00 00 01} & order\_book\_position & 1 \\
+133 & \texttt{00 00 00 00 00 00 00 05} & quantity & 5 \\
+141 & \texttt{00 00 03 e5} & price & 997 \\
+145 & \texttt{00 00} & order\_attributes & 0 \\
+147 & \texttt{02} & lot\_type & 2 \\
+148 & \texttt{18 f4 26 5d a5 a0 83 1e} & ranking\_time & 1798104334880244510 \\
+156 & \texttt{00 2d} & Block 4 length & 45 \\
+158 & \texttt{41} & Message type & "A" \\
+159 & \texttt{34 77 77 1e} & timestamp\_ns & 880244510 \\
+163 & \texttt{00 00 00 00 00 00 00 06} & order\_id & 6 \\
+171 & \texttt{00 00 00 09} & order\_book\_id & 9 \\
+175 & \texttt{53} & side & "S" \\
+176 & \texttt{00 00 00 01} & order\_book\_position & 1 \\
+180 & \texttt{00 00 00 00 00 00 00 05} & quantity & 5 \\
+188 & \texttt{00 00 03 e9} & price & 1001 \\
+192 & \texttt{00 00} & order\_attributes & 0 \\
+194 & \texttt{02} & lot\_type & 2 \\
+195 & \texttt{18 f4 26 5d a5 a0 83 1e} & ranking\_time & 1798104334880244510 \\
+\end{longtable}\endgroup

@@ -1,0 +1,11 @@
+\begin{bytefield}[bitwidth=1.45cm,bitheight=0.9cm,endianness=big]{9}
+\bitbox[]{1}{} \bitbox[]{1}{\tiny 0} \bitbox[]{1}{\tiny 1} \bitbox[]{1}{\tiny 2} \bitbox[]{1}{\tiny 3} \bitbox[]{1}{\tiny 4} \bitbox[]{1}{\tiny 5} \bitbox[]{1}{\tiny 6} \bitbox[]{1}{\tiny 7}\\
+\bitbox[]{1}{\tiny 0} \bitbox{1}{\scriptsize\shortstack{type}} \bitbox{4}{\footnotesize timestamp ns} \bitbox{3}{\footnotesize order id}\\
+\bitbox[]{1}{\tiny 8} \bitbox{5}{\scriptsize\textit{order id}} \bitbox{3}{\footnotesize order book id}\\
+\bitbox[]{1}{\tiny 16} \bitbox{1}{\scriptsize\ldots} \bitbox{1}{\scriptsize\shortstack{side}} \bitbox{6}{\footnotesize executed quantity}\\
+\bitbox[]{1}{\tiny 24} \bitbox{2}{\scriptsize\ldots} \bitbox{6}{\footnotesize match id}\\
+\bitbox[]{1}{\tiny 32} \bitbox{2}{\scriptsize\ldots} \bitbox{4}{\footnotesize combo group id} \bitbox{2}{\scriptsize\shortstack{reserved\\1}}\\
+\bitbox[]{1}{\tiny 40} \bitbox{5}{\scriptsize\textit{reserved 1}} \bitbox{3}{\footnotesize reserved 2}\\
+\bitbox[]{1}{\tiny 48} \bitbox{4}{\scriptsize\textit{reserved 2}} \bitbox{4}{\footnotesize trade price}\\
+\bitbox[]{1}{\tiny 56} \bitbox{1}{\scriptsize\shortstack{occurred\\at\\cross}} \bitbox{1}{\scriptsize\shortstack{printable}} \bitbox[]{6}{}
+\end{bytefield}

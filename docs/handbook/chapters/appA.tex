@@ -1,0 +1,313 @@
+\chapter{Register maps}\label{app:regs}
+
+This appendix lists every register of the three generated blocks.
+The tables are produced from the YAML descriptions in \file{csr/} by a short script, so they match the generated RTL (\file{rtl/csr/*\_csr.sv}) and the host maps (\file{sw/hal/regmaps/*.py}).
+All registers are 32 bits wide and are read and written at word-aligned byte offsets over AXI4-Lite.
+A read or write of an offset with no register answers SLVERR, and a write to a read-only register is ignored.
+
+\section{Address map of the NIC}\label{sec:regs-map}
+
+\Cref{tab:regs-map} gives the host address map of \module{nic\_core}, which is a 32-bit AXI4-Lite space cut into 128 KB windows (\cref{ch:nic}).
+Window 0 is shared by two halves of 64 KB, the register block and the DRP window of the SYSMONE4.
+Windows 1 to 4 belong to port 0 and windows 5 to 8 to port 1.
+The tick-to-trade block, in the designs that have it, takes window 9 (\cref{ch:t2t}).
+An address past the last window of a design answers DECERR.
+
+\begin{table}[ht]
+\centering
+\caption{Host address map of the NIC (\file{rtl/nic/nic\_core.sv}, \file{docs/nic.md}).}\label{tab:regs-map}
+\small
+\begin{tabularx}{\textwidth}{@{}lllX@{}}
+\toprule
+Address & Window & Access & Contents \\
+\midrule
+\hex{00000} & 0, low half & rw & \module{nic\_csr}: the registers of \cref{sec:regs-nic}; the 1 KB block repeats up to \hex{10000} \\
+\hex{10000} & 0, high half & rw & SYSMONE4 DRP: DRP register $n$ at $\hex{10000}+4n$, low 16 bits; repeats every 1 KB \\
+\hex{20000} & 1, port 0 & r & receive ring data: slot $s$, word $k$ at $8(256s+k)$ \\
+\hex{40000} & 2, port 0 & r & receive ring headers: slot $s$ at $16s$ \\
+\hex{60000} & 3, port 0 & w & transmit ring data \\
+\hex{80000} & 4, port 0 & w & transmit ring headers \\
+\hex{A0000} & 5, port 1 & r & receive ring data \\
+\hex{C0000} & 6, port 1 & r & receive ring headers \\
+\hex{E0000} & 7, port 1 & w & transmit ring data \\
+\hex{100000} & 8, port 1 & w & transmit ring headers \\
+\hex{120000} & 9 & rw & tick-to-trade block (\module{t2t\_csr}, \cref{sec:regs-t2t}); the 512-byte block repeats through the window \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Window $w$ starts at $w\times\hex{20000}$; port $p$'s ring windows are $w=1+4p$ (receive data), $2+4p$ (receive headers), $3+4p$ (transmit data) and $4+4p$ (transmit headers), as \texttt{sw.hal.nic.window} computes.
+A ring has 64 slots of 2 KB.
+A 64-bit data word or a 128-bit header is written 32 bits at a time, low lane first and top lane last, and the write lands with the top lane.
+
+\section{Conventions}\label{sec:regs-conv}
+
+The \emph{Acc} column uses the generator's access types.
+\begin{description}[leftmargin=2.5em,style=nextline]
+\item[\texttt{rw}] read and write; byte strobes are honoured.
+\item[\texttt{ro}] read only; the value comes from hardware.
+\item[\texttt{w1c}] reads the sticky value; writing a 1 clears that bit.
+\item[\texttt{wo}] write only; reads return 0; each write pulses a one-cycle strobe.
+\item[\texttt{const}] read only constant, either fixed or set by a build parameter.
+\end{description}
+\emph{Bits} are \texttt{msb:lsb} within the 32-bit word.
+A register marked $+s\,i$, $i<n$ has $n$ copies, one per port or per table entry, $s$ bytes apart; copy $i$ is at the listed offset plus $s\cdot i$.
+In the reset column, a plain number is decimal and a hex number is shown with its full width.
+
+\section{NIC registers (\texttt{csr/nic.yaml})}\label{sec:regs-nic}
+
+Registers of the two-port NIC. Port p is SFP0 (p = 0) or SFP1 (p = 1). Each port has a receive ring and a transmit ring of 2 KB frame slots in card memory; the host moves frames through them and these registers hold the ring indices (frames, wrapping at twice the slot count). The match table routes received frames: entry e (port e / 4, entry e \% 4 of that port, lowest first) sends a matching frame to its sinks (bit 0 the host ring, bit 1 the hot path), plus the host ring if mirror is set; a frame no entry matches goes to the host ring. Counters run freely from reset and wrap; the port counters (0x380 + 0x20 p) and preemptions are snapshots a few cycles behind the line.
+
+The block decodes 10 address bits (1024 bytes).
+
+{\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{longtable}{@{}p{2.3cm}p{3.3cm}p{1.1cm}p{0.8cm}p{1.7cm}p{5.2cm}@{}}
+\toprule
+Offset & Register / field & Bits & Acc & Reset & Description \\
+\midrule
+\endfirsthead
+\toprule
+Offset & Register / field & Bits & Acc & Reset & Description \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+
+\rowcolor{gray!12} \texttt{0x000} & \texttt{id} & 31:0 & const & \texttt{0x41533032} & Board family, "AS02". \\
+\rowcolor{gray!12} \texttt{0x004} & \texttt{version} & 31:0 & const & \texttt{0x00010001} & Register map version, 0xMMMMmmmm. \\
+\rowcolor{gray!12} \texttt{0x008} & \texttt{design} & 31:0 & const & \texttt{0x4E494331} & Design, "NIC1". \\
+\rowcolor{gray!12} \texttt{0x00C} & \texttt{scratch} & 31:0 & rw & \texttt{0} & Free for software, to check register access. \\
+\rowcolor{gray!12} \texttt{0x010} & \texttt{ctrl} & & & & Transceiver and transmit controls. \\
+ & \quad \texttt{sfp0\_\allowbreak{}loopback} & 6:4 & rw & \texttt{0} & SFP0 transceiver loopback (0 normal, 2 near-end PMA, 4 far-end PMA). \\
+ & \quad \texttt{sfp1\_\allowbreak{}loopback} & 10:8 & rw & \texttt{0} & SFP1 transceiver loopback. \\
+ & \quad \texttt{tx\_\allowbreak{}polarity} & 13:12 & rw & \texttt{0} & TX polarity invert per port. \\
+ & \quad \texttt{rx\_\allowbreak{}polarity} & 15:14 & rw & \texttt{0} & RX polarity invert per port. \\
+ & \quad \texttt{preempt\_\allowbreak{}en} & 16 & rw & \texttt{1} & The hot path may cut a host frame on the wire to send at once. \\
+ & \quad \texttt{gt\_\allowbreak{}reset} & 31 & rw & \texttt{0} & Transceiver reset (set, then clear). \\
+\rowcolor{gray!12} \texttt{0x014} & \texttt{status} & & & & Link and datapath status. \\
+ & \quad \texttt{qpll0\_\allowbreak{}lock} & 0 & ro & \texttt{0} &  \\
+ & \quad \texttt{tx\_\allowbreak{}done} & 1 & ro & \texttt{0} & TX reset done (and aligned, if bypassed). \\
+ & \quad \texttt{rx\_\allowbreak{}done} & 2 & ro & \texttt{0} & RX reset done (and aligned) on both. \\
+ & \quad \texttt{block\_\allowbreak{}lock} & 5:4 & ro & \texttt{0} & BASE-R block lock per port. \\
+ & \quad \texttt{power\_\allowbreak{}good} & 9:8 & ro & \texttt{0} & Transceiver power good per port. \\
+ & \quad \texttt{mod\_\allowbreak{}abs} & 13:12 & ro & \texttt{0} & SFP module absent per port. \\
+ & \quad \texttt{los} & 15:14 & ro & \texttt{0} & SFP loss of signal per port. \\
+ & \quad \texttt{tx\_\allowbreak{}fault} & 17:16 & ro & \texttt{0} & SFP TX fault per port. \\
+ & \quad \texttt{cdc\_\allowbreak{}overflow} & 19:18 & w1c & \texttt{0} & Receive clock crossing overflowed per port (must stay 0). \\
+ & \quad \texttt{demux\_\allowbreak{}overflow} & 21:20 & w1c & \texttt{0} & Receive classifier buffer overflowed per port (must stay 0). \\
+ & \quad \texttt{ring\_\allowbreak{}reset} & 24 & ro & \texttt{0} & The host rings are being reset on both sides; their indices and windows are not to be used until this reads 0. \\
+\rowcolor{gray!12} \texttt{0x040}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}head} & 6:0 & ro & \texttt{0} & Frames written into the port's receive ring. \\
+\rowcolor{gray!12} \texttt{0x044}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}tail} & 6:0 & rw & \texttt{0} & Frames the host has finished with in the receive ring; only ever advance it. \\
+\rowcolor{gray!12} \texttt{0x048}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}drops} & 31:0 & ro & \texttt{0} & Received frames dropped because the receive ring was full. \\
+\rowcolor{gray!12} \texttt{0x04C}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}oversize} & 31:0 & ro & \texttt{0} & Received frames dropped because they don't fit a 2 KB slot. \\
+\rowcolor{gray!12} \texttt{0x050}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{tx\_\allowbreak{}head} & 6:0 & rw & \texttt{0} & Frames the host has written into the transmit ring; only ever advance it. \\
+\rowcolor{gray!12} \texttt{0x054}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{tx\_\allowbreak{}tail} & 6:0 & ro & \texttt{0} & Frames sent from the transmit ring (their slots are free again). \\
+\rowcolor{gray!12} \texttt{0x058}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{tx\_\allowbreak{}bad} & 31:0 & ro & \texttt{0} & Transmit slots skipped for a length of 0 or more than 2 KB. \\
+\rowcolor{gray!12} \texttt{0x05C}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{preemptions} & 31:0 & ro & \texttt{0} & Host frames cut on the wire for the hot path. \\
+\rowcolor{gray!12} \texttt{0x100}\newline $+\,$\texttt{0x40}$\,i$, $i<8$ & \texttt{match\_\allowbreak{}ctrl} & & & & Match table entry e (port e / 4). \\
+ & \quad \texttt{enable} & 0 & rw & \texttt{0} &  \\
+ & \quad \texttt{mirror} & 1 & rw & \texttt{0} & Also send a matching frame to the host. \\
+ & \quad \texttt{sinks} & 9:8 & rw & \texttt{0} & Bit 0 host ring, bit 1 hot path. \\
+\rowcolor{gray!12} \texttt{0x104}\newline $+\,$\texttt{0x40}$\,i$, $i<8$ & \texttt{match\_\allowbreak{}mac\_\allowbreak{}lo} & 31:0 & rw & \texttt{0} & Destination MAC to match, its last four bytes (byte 5 in bits [7:0]). \\
+\rowcolor{gray!12} \texttt{0x108}\newline $+\,$\texttt{0x40}$\,i$, $i<8$ & \texttt{match\_\allowbreak{}mac\_\allowbreak{}hi} & & & & Destination MAC to match, its first two bytes, and the ethertype. \\
+ & \quad \texttt{mac} & 15:0 & rw & \texttt{0} &  \\
+ & \quad \texttt{ethertype} & 31:16 & rw & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x10C}\newline $+\,$\texttt{0x40}$\,i$, $i<8$ & \texttt{match\_\allowbreak{}ip} & 31:0 & rw & \texttt{0} & Destination IPv4 address to match (first byte in bits [31:24]). \\
+\rowcolor{gray!12} \texttt{0x110}\newline $+\,$\texttt{0x40}$\,i$, $i<8$ & \texttt{match\_\allowbreak{}l4} & & & & IP protocol and UDP/TCP destination port to match. \\
+ & \quad \texttt{ip\_\allowbreak{}proto} & 7:0 & rw & \texttt{0} &  \\
+ & \quad \texttt{dst\_\allowbreak{}port} & 31:16 & rw & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x114}\newline $+\,$\texttt{0x40}$\,i$, $i<8$ & \texttt{mask\_\allowbreak{}mac\_\allowbreak{}lo} & 31:0 & rw & \texttt{0} & Mask for match\_\allowbreak{}mac\_\allowbreak{}lo (1 = compare this bit). \\
+\rowcolor{gray!12} \texttt{0x118}\newline $+\,$\texttt{0x40}$\,i$, $i<8$ & \texttt{mask\_\allowbreak{}mac\_\allowbreak{}hi} & & & & Mask for match\_\allowbreak{}mac\_\allowbreak{}hi. \\
+ & \quad \texttt{mac} & 15:0 & rw & \texttt{0} &  \\
+ & \quad \texttt{ethertype} & 31:16 & rw & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x11C}\newline $+\,$\texttt{0x40}$\,i$, $i<8$ & \texttt{mask\_\allowbreak{}ip} & 31:0 & rw & \texttt{0} & Mask for match\_\allowbreak{}ip. \\
+\rowcolor{gray!12} \texttt{0x120}\newline $+\,$\texttt{0x40}$\,i$, $i<8$ & \texttt{mask\_\allowbreak{}l4} & & & & Mask for match\_\allowbreak{}l4. \\
+ & \quad \texttt{ip\_\allowbreak{}proto} & 7:0 & rw & \texttt{0} &  \\
+ & \quad \texttt{dst\_\allowbreak{}port} & 31:16 & rw & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x300} & \texttt{flow\_\allowbreak{}cmd} & & & & A command to port 0's flow table (an order port built with flows; otherwise inert). Set flow\_\allowbreak{}cmd and flow\_\allowbreak{}value, write flow\_\allowbreak{}go, and wait for flow\_\allowbreak{}status.busy to clear; then flow\_\allowbreak{}status.refused and flow\_\allowbreak{}rd hold the answer. Op 0 writes field of flow to flow\_\allowbreak{}value (refused while the card owns the flow, except the ACK); op 1 hands flow to the card (flow\_\allowbreak{}value bit 0 = 1) or takes it back (0), once its frame in progress ends; op 2 reads field. Fields: 0 local IP, 1 remote IP, 2 ports (local \textless{}\textless{} 16 | remote), 3 SEQ, 4 ACK, 5 IP ID, 6 counter, 7 counter layout, 8 enable (read: bit 1 card owns it, 2 hand-over pending, 3 counter wrapped). \\
+ & \quad \texttt{op} & 1:0 & rw & \texttt{0} &  \\
+ & \quad \texttt{flow} & 7:4 & rw & \texttt{0} &  \\
+ & \quad \texttt{field} & 11:8 & rw & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x304} & \texttt{flow\_\allowbreak{}value\_\allowbreak{}lo} & 31:0 & rw & \texttt{0} & The value of a flow write, bits 31..0. \\
+\rowcolor{gray!12} \texttt{0x308} & \texttt{flow\_\allowbreak{}value\_\allowbreak{}hi} & 31:0 & rw & \texttt{0} & The value of a flow write, bits 63..32. \\
+\rowcolor{gray!12} \texttt{0x30C} & \texttt{flow\_\allowbreak{}go} & & & & Write to send flow\_\allowbreak{}cmd. Ignored (and counted in flow\_\allowbreak{}lost) while busy. \\
+ & \quad \texttt{go} & 0 & wo & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x310} & \texttt{flow\_\allowbreak{}status} & & & & The flow command's state. \\
+ & \quad \texttt{busy} & 0 & ro & \texttt{0} &  \\
+ & \quad \texttt{refused} & 1 & ro & \texttt{0} & The last write was refused. \\
+ & \quad \texttt{flows} & 12:8 & ro & \texttt{0} & Flows in the table (0 without). \\
+\rowcolor{gray!12} \texttt{0x314} & \texttt{flow\_\allowbreak{}rd\_\allowbreak{}lo} & 31:0 & ro & \texttt{0} & The last read's value, bits 31..0. \\
+\rowcolor{gray!12} \texttt{0x318} & \texttt{flow\_\allowbreak{}rd\_\allowbreak{}hi} & 31:0 & ro & \texttt{0} & The last read's value, bits 63..32. \\
+\rowcolor{gray!12} \texttt{0x31C} & \texttt{flow\_\allowbreak{}lost} & 31:0 & ro & \texttt{0} & Commands sent while busy, and so ignored. \\
+\rowcolor{gray!12} \texttt{0x380}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}frames} & 31:0 & ro & \texttt{0} & Frames received, the bad ones included. \\
+\rowcolor{gray!12} \texttt{0x384}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}bytes\_\allowbreak{}lo} & 31:0 & ro & \texttt{0} & Bytes received, without the FCS, bits 31..0. Read rx\_\allowbreak{}bytes\_\allowbreak{}hi, this, then rx\_\allowbreak{}bytes\_\allowbreak{}hi again; if it changed, read again. \\
+\rowcolor{gray!12} \texttt{0x388}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}bytes\_\allowbreak{}hi} & 31:0 & ro & \texttt{0} & Bytes received, bits 63..32. \\
+\rowcolor{gray!12} \texttt{0x38C}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}fcs\_\allowbreak{}errors} & 31:0 & ro & \texttt{0} & Frames received with a bad FCS, or cut short. \\
+\rowcolor{gray!12} \texttt{0x390}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{tx\_\allowbreak{}frames} & 31:0 & ro & \texttt{0} & Frames sent, the bad ones included. \\
+\rowcolor{gray!12} \texttt{0x394}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{tx\_\allowbreak{}bytes\_\allowbreak{}lo} & 31:0 & ro & \texttt{0} & Bytes sent, without the FCS, bits 31..0 (read as rx\_\allowbreak{}bytes\_\allowbreak{}lo). \\
+\rowcolor{gray!12} \texttt{0x398}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{tx\_\allowbreak{}bytes\_\allowbreak{}hi} & 31:0 & ro & \texttt{0} & Bytes sent, bits 63..32. \\
+\rowcolor{gray!12} \texttt{0x39C}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{tx\_\allowbreak{}fcs\_\allowbreak{}errors} & 31:0 & ro & \texttt{0} & Frames sent with a bad FCS on purpose: poisoned or cut. \\
+\end{longtable}
+}
+
+\section{Bring-up design registers (\texttt{csr/eth\_ll.yaml})}\label{sec:regs-ethll}
+
+Registers of the bring-up design: a frame generator and checker per SFP cage on the low-latency MAC/PCS. Up to 0x3C the layout matches the BSP's Ethernet example, so the same JTAG test drives both; above it are a frame injector on SFP1 and a loop latency probe per port. Port p is SFP0 (p = 0) or SFP1 (p = 1). Counters run freely from reset; take differences.
+
+The block decodes 8 address bits (256 bytes).
+
+{\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{longtable}{@{}p{2.3cm}p{3.3cm}p{1.1cm}p{0.8cm}p{1.7cm}p{5.2cm}@{}}
+\toprule
+Offset & Register / field & Bits & Acc & Reset & Description \\
+\midrule
+\endfirsthead
+\toprule
+Offset & Register / field & Bits & Acc & Reset & Description \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+
+\rowcolor{gray!12} \texttt{0x000} & \texttt{id} & 31:0 & const & \texttt{0x41533032} & Board family, "AS02". \\
+\rowcolor{gray!12} \texttt{0x004} & \texttt{version} & 31:0 & const & \texttt{0x00030000} & Register map version, 0xMMMMmmmm. \\
+\rowcolor{gray!12} \texttt{0x008} & \texttt{example} & 31:0 & const & \texttt{0x4531304C} & Design, "E10L" with the transceiver buffers or "E10B" with them bypassed. Build parameter. \\
+\rowcolor{gray!12} \texttt{0x00C} & \texttt{scratch} & 31:0 & rw & \texttt{0} & Free for software, to check register access. \\
+\rowcolor{gray!12} \texttt{0x010} & \texttt{ctrl} & & & & Generators and transceiver controls. \\
+ & \quad \texttt{gen\_\allowbreak{}enable} & 1:0 & rw & \texttt{0} & Frame generator enable per port. \\
+ & \quad \texttt{sfp0\_\allowbreak{}loopback} & 6:4 & rw & \texttt{0} & SFP0 transceiver loopback (0 normal, 2 near-end PMA, 4 far-end PMA). \\
+ & \quad \texttt{sfp1\_\allowbreak{}loopback} & 10:8 & rw & \texttt{0} & SFP1 transceiver loopback. \\
+ & \quad \texttt{tx\_\allowbreak{}polarity} & 13:12 & rw & \texttt{0} & TX polarity invert per port. \\
+ & \quad \texttt{rx\_\allowbreak{}polarity} & 15:14 & rw & \texttt{0} & RX polarity invert per port. \\
+ & \quad \texttt{gt\_\allowbreak{}reset} & 31 & rw & \texttt{0} & Transceiver reset (set, then clear). \\
+\rowcolor{gray!12} \texttt{0x014} & \texttt{frame\_\allowbreak{}len} & 13:0 & rw & \texttt{0x05EA} & Generated frame length in bytes without the FCS (60..9000). Change it only while the generators are disabled. \\
+\rowcolor{gray!12} \texttt{0x018} & \texttt{status} & & & & Link and transceiver status. \\
+ & \quad \texttt{qpll0\_\allowbreak{}lock} & 0 & ro & \texttt{0} &  \\
+ & \quad \texttt{tx\_\allowbreak{}done} & 1 & ro & \texttt{0} & TX reset done (and aligned, if bypassed). \\
+ & \quad \texttt{rx\_\allowbreak{}done} & 2 & ro & \texttt{0} & RX reset done (and aligned) on both. \\
+ & \quad \texttt{block\_\allowbreak{}lock} & 5:4 & ro & \texttt{0} & BASE-R block lock per port. \\
+ & \quad \texttt{power\_\allowbreak{}good} & 9:8 & ro & \texttt{0} & Transceiver power good per port. \\
+ & \quad \texttt{mod\_\allowbreak{}abs} & 13:12 & ro & \texttt{0} & SFP module absent per port. \\
+ & \quad \texttt{los} & 15:14 & ro & \texttt{0} & SFP loss of signal per port. \\
+ & \quad \texttt{tx\_\allowbreak{}fault} & 17:16 & ro & \texttt{0} & SFP TX fault per port. \\
+ & \quad \texttt{cdc\_\allowbreak{}overflow} & 19:18 & ro & \texttt{0} & Receive clock-crossing overflow per port (sticky until a transceiver reset). \\
+ & \quad \texttt{tx\_\allowbreak{}align\_\allowbreak{}error} & 20 & ro & \texttt{0} & TX buffer-bypass alignment failed (bypassed build only). \\
+ & \quad \texttt{rx\_\allowbreak{}align\_\allowbreak{}error} & 22:21 & ro & \texttt{0} & RX buffer-bypass alignment failed, per port (bypassed build only). \\
+\rowcolor{gray!12} \texttt{0x020}\newline $+\,$\texttt{0x10}$\,i$, $i<2$ & \texttt{tx\_\allowbreak{}frames} & 31:0 & ro & \texttt{0} & Frames sent by port p's generator. \\
+\rowcolor{gray!12} \texttt{0x024}\newline $+\,$\texttt{0x10}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}ok} & 31:0 & ro & \texttt{0} & Good frames received on port p. \\
+\rowcolor{gray!12} \texttt{0x028}\newline $+\,$\texttt{0x10}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}bad} & 31:0 & ro & \texttt{0} & Frames received on port p with a bad FCS, an error or wrong content. \\
+\rowcolor{gray!12} \texttt{0x02C}\newline $+\,$\texttt{0x10}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}seq\_\allowbreak{}err} & 31:0 & ro & \texttt{0} & Good frames received out of sequence on port p (lost frames). \\
+\rowcolor{gray!12} \texttt{0x040} & \texttt{inject\_\allowbreak{}ctrl} & & & & Frame injector on SFP1. \\
+ & \quad \texttt{sel} & 0 & rw & \texttt{0} & SFP1 sends the injector's frames instead of its generator's (change while idle). \\
+ & \quad \texttt{run} & 1 & rw & \texttt{0} & Set to send inject\_\allowbreak{}frame.count frames; clear it before the next run. \\
+ & \quad \texttt{busy} & 8 & ro & \texttt{0} & The injector is sending. \\
+\rowcolor{gray!12} \texttt{0x044} & \texttt{inject\_\allowbreak{}frame} & & & &  \\
+ & \quad \texttt{len} & 15:0 & rw & \texttt{0x003C} & Frame length in bytes, 1 to 2048 (the buffer); a run with a length outside that range does not start. \\
+ & \quad \texttt{count} & 31:16 & rw & \texttt{1} & Frames per run. \\
+\rowcolor{gray!12} \texttt{0x048} & \texttt{inject\_\allowbreak{}gap} & 15:0 & rw & \texttt{0} & Idle cycles after each injected frame. \\
+\rowcolor{gray!12} \texttt{0x04C} & \texttt{inject\_\allowbreak{}addr} & 7:0 & rw & \texttt{0} & Buffer word (8 bytes) that the next inject\_\allowbreak{}data[1] write stores. \\
+\rowcolor{gray!12} \texttt{0x050}\newline $+\,$\texttt{0x4}$\,i$, $i<2$ & \texttt{inject\_\allowbreak{}data} & 31:0 & wo & \texttt{0} & Frame bytes 0-3 (copy 0) and 4-7 (copy 1) of buffer word inject\_\allowbreak{}addr, byte 0 in bits 7:0. Writing copy 1 stores the word. \\
+\rowcolor{gray!12} \texttt{0x060} & \texttt{probe\_\allowbreak{}ctrl} & & & & Loop latency probes, one per receiving port. \\
+ & \quad \texttt{cross} & 1:0 & rw & \texttt{0} & Per receiving port, time frames sent by the other cage (a cable between the cages) instead of its own (transceiver loopback). \\
+ & \quad \texttt{freeze} & 4 & rw & \texttt{0} & Stop counting so a consistent set is read. \\
+ & \quad \texttt{clear} & 5 & rw & \texttt{0} & Set, then clear: empty the statistics and histogram. \\
+ & \quad \texttt{bin\_\allowbreak{}sel} & 15:8 & rw & \texttt{0} & Histogram bin that lat\_\allowbreak{}bin reads. \\
+\rowcolor{gray!12} \texttt{0x080}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{lat\_\allowbreak{}min} & 15:0 & ro & \texttt{0} & Least loop latency in transmit-clock cycles seen by port p. \\
+\rowcolor{gray!12} \texttt{0x084}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{lat\_\allowbreak{}max} & 15:0 & ro & \texttt{0} & Greatest loop latency seen by port p. \\
+\rowcolor{gray!12} \texttt{0x088}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{lat\_\allowbreak{}count} & 31:0 & ro & \texttt{0} & Loop latency samples taken by port p. \\
+\rowcolor{gray!12} \texttt{0x08C}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{lat\_\allowbreak{}sum\_\allowbreak{}lo} & 31:0 & ro & \texttt{0} & Sum of port p's samples, bits 31:0. \\
+\rowcolor{gray!12} \texttt{0x090}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{lat\_\allowbreak{}sum\_\allowbreak{}hi} & 15:0 & ro & \texttt{0} & Sum of port p's samples, bits 47:32. \\
+\rowcolor{gray!12} \texttt{0x094}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{lat\_\allowbreak{}bin} & 31:0 & ro & \texttt{0} & Samples of port p in histogram bin probe\_\allowbreak{}ctrl.bin\_\allowbreak{}sel (bin 255 holds every larger value); read while frozen. \\
+\rowcolor{gray!12} \texttt{0x098}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{lat\_\allowbreak{}status} & & & &  \\
+ & \quad \texttt{unmatched} & 0 & ro & \texttt{0} & A frame start and end did not pair up; the samples are not trustworthy. \\
+ & \quad \texttt{busy} & 1 & ro & \texttt{0} & The statistics are being cleared. \\
+\end{longtable}
+}
+
+\section{Tick-to-trade registers (\texttt{csr/t2t.yaml})}\label{sec:regs-t2t}
+
+Registers of the tick-to-trade block: the trigger on the feed port and its hot frames on the order port (docs/t2t.md). Large tables sit behind one indirect port (tbl\_\allowbreak{}addr, tbl\_\allowbreak{}wdata, tbl\_\allowbreak{}rdata): the CAM of armed Order Book IDs, the rule rows, the order templates, the per-flow frame headers and the event log. Writes go to the shadow bank; bank.swap makes it the active one between frames. Credits and counters are live, not banked.
+
+The block decodes 9 address bits (512 bytes).
+
+{\footnotesize\setlength{\tabcolsep}{3pt}
+\begin{longtable}{@{}p{2.3cm}p{3.3cm}p{1.1cm}p{0.8cm}p{1.7cm}p{5.2cm}@{}}
+\toprule
+Offset & Register / field & Bits & Acc & Reset & Description \\
+\midrule
+\endfirsthead
+\toprule
+Offset & Register / field & Bits & Acc & Reset & Description \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+
+\rowcolor{gray!12} \texttt{0x000} & \texttt{id} & 31:0 & const & \texttt{0x54325431} & Block, "T2T1". \\
+\rowcolor{gray!12} \texttt{0x004} & \texttt{version} & 31:0 & const & \texttt{0x00020000} & Register map version, 0xMMMMmmmm. \\
+\rowcolor{gray!12} \texttt{0x008} & \texttt{geometry} & & & & Sizes this build was made with. \\
+ & \quad \texttt{cam\_\allowbreak{}entries} & 7:0 & const & \texttt{0x40} &  Build parameter. \\
+ & \quad \texttt{tpl\_\allowbreak{}slots} & 15:8 & const & \texttt{0x40} &  Build parameter. \\
+ & \quad \texttt{flows} & 20:16 & const & \texttt{0x10} &  Build parameter. \\
+ & \quad \texttt{log\_\allowbreak{}records} & 31:24 & const & \texttt{0x80} & Records in the log ring. \\
+\rowcolor{gray!12} \texttt{0x00C} & \texttt{feed\_\allowbreak{}port} & 0 & const & \texttt{0} & The port the trigger listens to (a build parameter). Build parameter. \\
+\rowcolor{gray!12} \texttt{0x010} & \texttt{ctrl} & & & & Global settings. A trigger also needs the card not killed (kill). \\
+ & \quad \texttt{arm\_\allowbreak{}all} & 1 & rw & \texttt{0} & Triggers may fire at all. \\
+ & \quad \texttt{deadline\_\allowbreak{}margin} & 15:8 & rw & \texttt{2} & Cycles the ingress FCS verdict must come before the order's last beat; a trigger that would miss it is suppressed. \\
+\rowcolor{gray!12} \texttt{0x040}\newline $+\,$\texttt{0x4}$\,i$, $i<16$ & \texttt{flow\_\allowbreak{}mode} & & & & Send mode per flow. \\
+ & \quad \texttt{confirmed} & 0 & rw & \texttt{0} & 0 fires at the last Order Book ID byte and poisons the order if a rule fails; 1 waits for the message's rule fields, so only a bad ingress FCS can poison it. \\
+\rowcolor{gray!12} \texttt{0x014} & \texttt{bank} & & & & The table banks. \\
+ & \quad \texttt{swap} & 0 & wo & \texttt{0} & Write 1 to make the shadow bank active. \\
+ & \quad \texttt{active} & 8 & ro & \texttt{0} & The active bank. \\
+\rowcolor{gray!12} \texttt{0x018} & \texttt{tbl\_\allowbreak{}addr} & & & & Sets the table port's cursor (read it back in tbl\_\allowbreak{}cursor). Write it before each run of tbl\_\allowbreak{}wdata writes or tbl\_\allowbreak{}rdata reads. \\
+ & \quad \texttt{word} & 7:0 & wo & \texttt{0} & 32-bit word in the row. \\
+ & \quad \texttt{row} & 17:8 & wo & \texttt{0} &  \\
+ & \quad \texttt{table} & 22:20 & wo & \texttt{0} & 0 CAM, 1 rules, 2 templates, 3 flow headers, 4 log (read only). \\
+ & \quad \texttt{autoinc} & 24 & wo & \texttt{0} & Step word after each tbl\_\allowbreak{}wdata write. \\
+ & \quad \texttt{from\_\allowbreak{}active} & 25 & wo & \texttt{0} & Read the active bank, not the shadow. \\
+\rowcolor{gray!12} \texttt{0x01C} & \texttt{tbl\_\allowbreak{}wdata} & 31:0 & wo & \texttt{0} & Writes the word at tbl\_\allowbreak{}addr in the shadow bank. \\
+\rowcolor{gray!12} \texttt{0x020} & \texttt{tbl\_\allowbreak{}rdata} & 31:0 & ro & \texttt{0} & The word at tbl\_\allowbreak{}addr. \\
+\rowcolor{gray!12} \texttt{0x024} & \texttt{credit\_\allowbreak{}cmd} & & & & Sets or adds to a CAM entry's credits at once (adds saturate at 255). \\
+ & \quad \texttt{entry} & 7:0 & wo & \texttt{0} &  \\
+ & \quad \texttt{value} & 15:8 & wo & \texttt{0} &  \\
+ & \quad \texttt{add} & 16 & wo & \texttt{0} & 1 adds value, 0 sets it. \\
+\rowcolor{gray!12} \texttt{0x028} & \texttt{credit\_\allowbreak{}sel} & 7:0 & rw & \texttt{0} & The CAM entry credit reads. \\
+\rowcolor{gray!12} \texttt{0x02C} & \texttt{credit} & 7:0 & ro & \texttt{0} & Credits of the entry credit\_\allowbreak{}sel names; a committed order takes one. \\
+\rowcolor{gray!12} \texttt{0x030} & \texttt{log\_\allowbreak{}head} & 8:0 & ro & \texttt{0} & Log records written, modulo twice the ring size. \\
+\rowcolor{gray!12} \texttt{0x034} & \texttt{log\_\allowbreak{}tail} & 8:0 & rw & \texttt{0} & Log records the host has read, modulo twice the ring size. \\
+\rowcolor{gray!12} \texttt{0x038} & \texttt{mold\_\allowbreak{}next\_\allowbreak{}lo} & 31:0 & ro & \texttt{0} & The next MoldUDP64 sequence number the feed is expected to carry. \\
+\rowcolor{gray!12} \texttt{0x03C} & \texttt{mold\_\allowbreak{}next\_\allowbreak{}hi} & 31:0 & ro & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x0C0} & \texttt{tbl\_\allowbreak{}cursor} & & & & The table port's cursor, laid out as tbl\_\allowbreak{}addr. \\
+ & \quad \texttt{word} & 7:0 & ro & \texttt{0} &  \\
+ & \quad \texttt{row} & 17:8 & ro & \texttt{0} &  \\
+ & \quad \texttt{table} & 22:20 & ro & \texttt{0} &  \\
+ & \quad \texttt{autoinc} & 24 & ro & \texttt{0} &  \\
+ & \quad \texttt{from\_\allowbreak{}active} & 25 & ro & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x0C4} & \texttt{tbl\_\allowbreak{}status} & & & & The table port's errors. \\
+ & \quad \texttt{range\_\allowbreak{}error} & 0 & w1c & \texttt{0} & A tbl\_\allowbreak{}wdata write or tbl\_\allowbreak{}rdata read fell outside its table (no such table, row or word, or a write to the log). The write was dropped; the read gave 0. \\
+\rowcolor{gray!12} \texttt{0x0C8} & \texttt{kill} & & & & KILL suppresses every trigger and stays set until cleared on purpose: set it with set; clear it only with clear and key 0xC1EA in one write. \\
+ & \quad \texttt{set} & 0 & wo & \texttt{0} &  \\
+ & \quad \texttt{clear} & 1 & wo & \texttt{0} &  \\
+ & \quad \texttt{key} & 31:16 & wo & \texttt{0} &  \\
+ & \quad \texttt{killed} & 8 & ro & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x0CC} & \texttt{hb} & & & & The host heartbeat. With hb\_\allowbreak{}timeout set, the watchdog expires when no kick comes for that many cycles: every entry is disarmed and triggers stop until the next kick. \\
+ & \quad \texttt{kick} & 0 & wo & \texttt{0} &  \\
+ & \quad \texttt{expired} & 8 & ro & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x0D0} & \texttt{hb\_\allowbreak{}timeout} & 31:0 & rw & \texttt{0} & Watchdog timeout in cycles; 0 turns it off. \\
+\rowcolor{gray!12} \texttt{0x0D4} & \texttt{bucket\_\allowbreak{}period} & 31:0 & rw & \texttt{0x003A8A0D} & Each flow's token bucket gains a token every this many cycles; 0 turns it off. At reset, a token every 1/42 s, which with a burst of 8 keeps a flow at or under 50 orders in any second. \\
+\rowcolor{gray!12} \texttt{0x0D8} & \texttt{limits} & & & & Risk limits. \\
+ & \quad \texttt{bucket\_\allowbreak{}burst} & 7:0 & rw & \texttt{8} & Tokens a flow's bucket holds. \\
+ & \quad \texttt{poison\_\allowbreak{}burst} & 15:8 & rw & \texttt{4} & Poisons the limiter allows at once. \\
+ & \quad \texttt{max\_\allowbreak{}outstanding} & 23:16 & rw & \texttt{0} & Committed orders per flow not yet reported done by the host; 0 is no cap. \\
+ & \quad \texttt{disarm\_\allowbreak{}ports} & 25:24 & rw & \texttt{1} & Ports whose loss of block lock disarms every entry. \\
+\rowcolor{gray!12} \texttt{0x0DC} & \texttt{poison\_\allowbreak{}period} & 31:0 & rw & \texttt{0x099AA610} & The poison limiter gains a token every this many cycles (one a second at reset). \\
+\rowcolor{gray!12} \texttt{0x0E0} & \texttt{risk\_\allowbreak{}status} & & & & Sticky risk flags. \\
+ & \quad \texttt{poison\_\allowbreak{}limited} & 0 & w1c & \texttt{0} & The poison limiter ran dry. \\
+\rowcolor{gray!12} \texttt{0x0E4} & \texttt{outstanding\_\allowbreak{}cmd} & & & & The host reports orders of a flow done (filled, canceled or rejected). \\
+ & \quad \texttt{flow} & 3:0 & wo & \texttt{0} &  \\
+ & \quad \texttt{done} & 15:8 & wo & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x180}\newline $+\,$\texttt{0x4}$\,i$, $i<16$ & \texttt{bucket\_\allowbreak{}level} & 7:0 & ro & \texttt{0} & Tokens in each flow's bucket. \\
+\rowcolor{gray!12} \texttt{0x1C0}\newline $+\,$\texttt{0x4}$\,i$, $i<16$ & \texttt{outstanding} & 7:0 & ro & \texttt{0} & Each flow's committed orders not yet reported done. \\
+\rowcolor{gray!12} \texttt{0x100}\newline $+\,$\texttt{0x4}$\,i$, $i<32$ & \texttt{count} & 31:0 & ro & \texttt{0} & Counters by reason (docs/t2t.md), running freely from reset. \\
+\end{longtable}
+}

@@ -1,0 +1,17 @@
+\begin{tikzpicture}[font=\footnotesize,
+    ev/.style={draw, rounded corners=1pt, align=left, fill=white, inner sep=3pt},
+    arr/.style={-{Latex[length=2mm]}, thick}]
+  \node[font=\bfseries] at (0,0.7) {host side (\sig{host\_\allowbreak{}clk})};
+  \node[font=\bfseries] at (9.5,0.7) {line side (\sig{line\_\allowbreak{}clk})};
+  \draw[dotted] (0,0.4) -- (0,-8.2); \draw[dotted] (9.5,0.4) -- (9.5,-8.2);
+  \node[ev] (a) at (0,-0.5) {\sig{host\_\allowbreak{}rst}: \sig{req} $\leftarrow$ 1,\\ \sig{host\_\allowbreak{}ring\_\allowbreak{}rst} $\leftarrow$ 1};
+  \node[ev] (b) at (9.5,-1.9) {\sig{req\_\allowbreak{}s} = 1: \sig{line\_\allowbreak{}ring\_\allowbreak{}rst} $\leftarrow$ 1,\\ \sig{ack} $\leftarrow$ 1};
+  \node[ev] (c) at (0,-3.3) {\sig{ack\_\allowbreak{}s} = 1: \sig{req} $\leftarrow$ 0};
+  \node[ev] (d) at (9.5,-4.7) {\sig{req\_\allowbreak{}s} = 0: \sig{ack} $\leftarrow$ 0;\\ \sig{line\_\allowbreak{}ring\_\allowbreak{}rst} falls one cycle later};
+  \node[ev] (e) at (0,-6.3) {\sig{ack\_\allowbreak{}s} = 0 and \sig{req} = 0:\\ \sig{host\_\allowbreak{}ring\_\allowbreak{}rst} $\leftarrow$ 0};
+  \draw[arr] (a.east) -- node[above, sloped, font=\scriptsize] {\sig{req} through \module{bsp\_\allowbreak{}sync\_\allowbreak{}bit}} (b.west);
+  \draw[arr] (b.west) -- node[above, sloped, font=\scriptsize] {\sig{ack} through \module{bsp\_\allowbreak{}sync\_\allowbreak{}bit}} (c.east);
+  \draw[arr] (c.east) -- node[above, sloped, font=\scriptsize] {\sig{req} falls} (d.west);
+  \draw[arr] (d.west) -- node[above, sloped, font=\scriptsize] {\sig{ack} falls} (e.east);
+  \node[font=\scriptsize, align=center] at (4.75,-8.7) {the line side's indices are 0 and released before the host side's indices leave reset};
+\end{tikzpicture}

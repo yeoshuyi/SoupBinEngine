@@ -1,0 +1,34 @@
+\begingroup\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}r l l p{5.4cm}@{}}
+\caption{Order Book Directory message for SIMA (frame 0, message 3), offsets from the message start.}\label{tab:cap-dir}\\
+\toprule Off & Bytes & Field & Value \\ \midrule \endfirsthead
+\toprule Off & Bytes & Field & Value \\ \midrule \endhead
+\bottomrule \endfoot
+0 & \texttt{52} & Message type & "R" \\
+1 & \texttt{32 7d 0e d3} & timestamp\_ns & 847056595 \\
+5 & \texttt{00 00 00 07} & order\_book\_id & 7 \\
+9 & \texttt{53 49 4d 41 20 20 20 20} & symbol & "SIMA" + 28 spaces \\
+ & \texttt{20 20 20 20 20 20 20 20} &  &  \\
+ & \texttt{20 20 20 20 20 20 20 20} &  &  \\
+ & \texttt{20 20 20 20 20 20 20 20} &  &  \\
+41 & \texttt{53 69 6d 75 6c 61 74 65} & long\_name & "Simulated future SIMA" + 11 spaces \\
+ & \texttt{64 20 66 75 74 75 72 65} &  &  \\
+ & \texttt{20 53 49 4d 41 20 20 20} &  &  \\
+ & \texttt{20 20 20 20 20 20 20 20} &  &  \\
+73 & \texttt{20 $\times$ 12} & isin & 12 spaces \\
+85 & \texttt{03} & financial\_product & 3 \\
+86 & \texttt{55 53 44} & trading\_currency & "USD" \\
+89 & \texttt{00 02} & decimals\_in\_price & 2 \\
+91 & \texttt{00 00} & decimals\_in\_nominal\_value & 0 \\
+93 & \texttt{00 00 00 00} & odd\_lot\_size & 0 \\
+97 & \texttt{00 00 00 01} & round\_lot\_size & 1 \\
+101 & \texttt{00 00 00 00} & block\_lot\_size & 0 \\
+105 & \texttt{00 $\times$ 8} & nominal\_value & 0 \\
+113 & \texttt{00} & number\_of\_legs & 0 \\
+114 & \texttt{00 00 00 00} & underlying\_order\_book\_id & 0 \\
+118 & \texttt{80 00 00 00} & strike\_price & none \\
+122 & \texttt{01 35 50 7f} & expiration\_date & 20271231 \\
+126 & \texttt{00 00} & decimals\_in\_strike\_price & 0 \\
+128 & \texttt{00} & put\_or\_call & 0 \\
+129 & \texttt{01} & ranking\_type & 1 \\
+\end{longtable}\endgroup

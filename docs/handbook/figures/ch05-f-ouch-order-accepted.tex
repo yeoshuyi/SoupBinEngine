@@ -1,0 +1,21 @@
+\begin{bytefield}[bitwidth=1.45cm,bitheight=0.9cm,endianness=big]{9}
+\bitbox[]{1}{} \bitbox[]{1}{\tiny 0} \bitbox[]{1}{\tiny 1} \bitbox[]{1}{\tiny 2} \bitbox[]{1}{\tiny 3} \bitbox[]{1}{\tiny 4} \bitbox[]{1}{\tiny 5} \bitbox[]{1}{\tiny 6} \bitbox[]{1}{\tiny 7}\\
+\bitbox[]{1}{\tiny 0} \bitbox{1}{\scriptsize\shortstack{type}} \bitbox{7}{\footnotesize timestamp}\\
+\bitbox[]{1}{\tiny 8} \bitbox{1}{\scriptsize\ldots} \bitbox{7}{\footnotesize order token}\\
+\bitbox[]{1}{\tiny 16} \bitbox{7}{\scriptsize\textit{order token}} \bitbox{1}{\scriptsize\shortstack{order\\book\\id}}\\
+\bitbox[]{1}{\tiny 24} \bitbox{3}{\scriptsize\textit{order book id}} \bitbox{1}{\scriptsize\shortstack{side}} \bitbox{4}{\footnotesize order id}\\
+\bitbox[]{1}{\tiny 32} \bitbox{4}{\scriptsize\textit{order id}} \bitbox{4}{\footnotesize quantity}\\
+\bitbox[]{1}{\tiny 40} \bitbox{4}{\scriptsize\textit{quantity}} \bitbox{4}{\footnotesize price}\\
+\bitbox[]{1}{\tiny 48} \bitbox{1}{\scriptsize\shortstack{time\\in\\force}} \bitbox{1}{\scriptsize\shortstack{open\\close}} \bitbox{6}{\footnotesize client account}\\
+\bitbox[]{1}{\tiny 56} \bitbox{8}{\scriptsize\textit{client account}}\\
+\bitbox[]{1}{\tiny 64} \bitbox{2}{\scriptsize\ldots} \bitbox{1}{\scriptsize\shortstack{order\\state}} \bitbox{5}{\footnotesize customer info}\\
+\bitbox[]{1}{\tiny 72} \bitbox{8}{\scriptsize\textit{customer info}}\\
+\bitbox[]{1}{\tiny 80} \bitbox{2}{\scriptsize\ldots} \bitbox{6}{\footnotesize exchange info}\\
+\bitbox[]{1}{\tiny 88} \bitbox{8}{\scriptsize\textit{exchange info}}\\
+\bitbox[]{1}{\tiny 96} \bitbox{8}{\scriptsize\textit{exchange info}}\\
+\bitbox[]{1}{\tiny 104} \bitbox{8}{\scriptsize\textit{exchange info}}\\
+\bitbox[]{1}{\tiny 112} \bitbox{2}{\scriptsize\ldots} \bitbox{6}{\footnotesize pre trade quantity}\\
+\bitbox[]{1}{\tiny 120} \bitbox{2}{\scriptsize\ldots} \bitbox{6}{\footnotesize display quantity}\\
+\bitbox[]{1}{\tiny 128} \bitbox{2}{\scriptsize\ldots} \bitbox{1}{\scriptsize\shortstack{client\\category}} \bitbox{5}{\footnotesize reserved 1}\\
+\bitbox[]{1}{\tiny 136} \bitbox{3}{\scriptsize\textit{reserved 1}} \bitbox[]{5}{}
+\end{bytefield}

@@ -1,0 +1,900 @@
+\chapter{ARP, IPv4, UDP and TCP on the card}\label{ch:net}
+
+The MAC of \cref{ch:mac} hands the rest of the design a stream of Ethernet frames.
+This chapter explains what is inside those frames, in the order the bytes arrive: the Ethernet header, then ARP or IPv4, then UDP or TCP.
+It teaches each protocol first, with its byte layout and a worked example, and then shows how the RTL packet layer in \file{rtl/l2\_pkt} reads, checks and rewrites the same bytes while a frame is still streaming.
+The last section explains how a TCP segment built by the hardware stays valid for a peer whose TCP stack runs in an ordinary kernel.
+
+\section{The layers and where the bytes sit}\label{sec:net-layers}
+
+A frame on the wire is a stack of headers, each one describing the bytes behind it.
+Ethernet addresses a frame to a station on one link.
+IPv4 addresses a packet to a host anywhere.
+UDP or TCP names a program on that host by port number.
+The market data and the order entry of \cref{ch:market} ride on top of UDP and TCP.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[font=\footnotesize,
+  blk/.style={draw,minimum height=0.9cm,inner sep=2pt,align=center}]
+  \node[blk,minimum width=2.4cm,fill=blue!8] (eth) at (0,0) {Ethernet\\14 B};
+  \node[blk,minimum width=2.4cm,fill=green!8,right=0pt of eth] (ip) {IPv4\\20 B};
+  \node[blk,minimum width=2.6cm,fill=orange!10,right=0pt of ip] (l4) {UDP 8 B\\or TCP 20 B};
+  \node[blk,minimum width=5.4cm,fill=gray!10,right=0pt of l4] (pl) {payload\\(MoldUDP64 or SoupBinTCP)};
+  \node[blk,minimum width=1.4cm,fill=blue!8,right=0pt of pl] (fcs) {FCS\\4 B};
+  \node[below=0.15cm of eth,font=\scriptsize] {bytes 0--13};
+  \node[below=0.15cm of ip,font=\scriptsize] {14--33};
+  \node[below=0.15cm of l4,font=\scriptsize] {34--41 or 34--53};
+\end{tikzpicture}
+\caption{An untagged Ethernet frame carrying IPv4. The byte ranges are frame offsets. The receive path strips the FCS before the packet layer sees the frame.}
+\label{fig:net-stack}
+\end{figure}
+
+The card's datapath is 64 bits wide, so a frame arrives as a series of 8-byte beats.
+Frame byte $i$ travels in bits $[8i+:8]$ of its beat, which means byte 0 sits in lane 0 and the first byte on the wire is the least significant byte of the first word.
+Beat $k$ carries frame bytes $8k$ to $8k+7$.
+A header field that is more than one byte wide is big-endian on the wire, so the RTL assembles it by concatenating bytes with the first byte most significant, for example \texttt{\{b(12), b(13)\}} for the ethertype.
+At the datapath clock of \qty{161.13}{\mega\hertz} (the figure the timing checks in \file{docs/packet.md} use) one beat takes \qty{6.2}{\nano\second}.
+The untagged TCP header ends in byte 53, so it is complete after beat 6, seven beats or about \qty{43}{\nano\second} after the frame's first byte.
+
+\begin{table}[ht]
+\centering
+\caption{Where each header ends, as a frame byte and as a beat, for an untagged frame and for one with an 802.1Q tag. The IPv4 and TCP headers have no options.}
+\label{tab:net-beats}
+\begin{tabular}{lrrrr}
+\toprule
+Header ends with byte & untagged & beat & tagged & beat \\
+\midrule
+Ethernet & 13 & 1 & 17 & 2 \\
+IPv4 & 33 & 4 & 37 & 4 \\
+UDP & 41 & 5 & 45 & 5 \\
+TCP & 53 & 6 & 57 & 7 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{tab:net-beats} is plain arithmetic on byte offsets.
+The packet layer's design rule follows from it: a parser produces a header's fields in the cycle after the beat that contains the header's last byte, because nothing earlier exists to be decoded.
+
+\section{Ethernet II}\label{sec:net-eth}
+
+An Ethernet II header is 14 bytes: destination MAC, source MAC and a 16-bit ethertype.
+A MAC address is 48 bits.
+The least significant bit of the first byte marks a group address, so \texttt{ff:ff:ff:ff:ff:ff} (broadcast) and the multicast addresses of \cref{sec:net-mcast} have it set.
+The second least significant bit marks a locally administered address.
+The lab profile in \file{docs/ports.md} gives the card \texttt{02:53:42:45:00:02}, where the leading \texttt{02} sets that bit.
+
+\begin{figure}[ht]
+\centering
+\begin{bytefield}[bitwidth=0.3cm]{48}
+\bitheader{0,16,32,47}\\
+\bitbox{48}{Destination MAC (bytes 0--5)}\\
+\bitbox{48}{Source MAC (bytes 6--11)}\\
+\bitbox{16}{Ethertype} \bitbox{32}{Payload \ldots}
+\end{bytefield}
+\caption{The Ethernet II header. Bytes 12--13 hold the ethertype: \texttt{0x0800} for IPv4, \texttt{0x0806} for ARP, \texttt{0x8100} for a VLAN tag.}
+\label{fig:net-eth}
+\end{figure}
+
+The ethertype tells the receiver what the payload is.
+Two values matter here: \texttt{0x0800} marks IPv4 and \texttt{0x0806} marks ARP.
+A third, \texttt{0x8100}, is the tag protocol identifier (TPID) of an 802.1Q VLAN tag.
+The tag is four bytes, the TPID plus a 16-bit tag control information field, inserted between the source MAC and the real ethertype.
+A tagged frame therefore has an 18-byte Ethernet header, and every later header sits four bytes further on.
+A frame's length without the FCS must be at least 60 bytes, and the MAC pads shorter frames with zeros.
+That is why the ARP frames below are 60 bytes long although the ARP message is only 28 bytes.
+
+\subsection{The Ethernet parser}\label{sec:net-eth-parse}
+
+\module{eth\_parse} (\file{rtl/l2\_pkt/eth\_parse.sv}) decodes the header from a register window of the frame's first bytes.
+It is combinational: latency 0 cycles from the window.
+\Cref{lst:net-eth-parse} is the whole decode.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The decode of \module{eth\_parse} (\file{rtl/l2\_pkt/eth\_parse.sv}).},label=lst:net-eth-parse]
+    localparam logic [15:0] TPID = 16'h8100;
+
+    function automatic logic [7:0] b(input int unsigned i);
+        return win[8*i +: 8];
+    endfunction
+
+    wire [15:0] type0 = {b(12), b(13)};
+    wire        vlan  = type0 == TPID;
+
+    always_comb begin
+        hdr.dst       = {b(0), b(1), b(2), b(3), b(4), b(5)};
+        hdr.src       = {b(6), b(7), b(8), b(9), b(10), b(11)};
+        hdr.vlan      = vlan;
+        hdr.tci       = vlan ? {b(14), b(15)} : 16'd0;
+        hdr.ethertype = vlan ? {b(16), b(17)} : type0;
+        hdr.l3_off    = vlan ? OFF_W'(18) : OFF_W'(14);
+        valid         = nbytes >= OFF_W'(14) && nbytes >= hdr.l3_off;
+    end
+\end{lstlisting}
+
+The window \sig{win} holds frame byte $i$ in bits $[8i+:8]$, and \sig{nbytes} counts how many frame bytes it holds so far.
+The output type \texttt{eth\_hdr\_t} in \file{rtl/l2\_pkt/l2\_pkt\_pkg.sv} carries the destination, the source, a \sig{vlan} flag, the tag control information, the ethertype after any tag, and \sig{l3\_off}, the offset where the next header starts.
+\sig{valid} needs 14 bytes, or 18 with a tag, to be in the window.
+Only one tag is supported.
+A double-tagged frame shows its second tag's identifier as the ethertype, which is not \texttt{0x0800}, so the IPv4 decoder never becomes valid for it.
+
+The test \file{tb/l2\_pkt/test\_eth\_parse.py} runs the decoder on random frames cut at random lengths, with stale bytes beyond those seen, and compares every output against the Python model in \file{tb/lib/l2l4.py}.
+That model is itself checked against scapy.
+
+\section{ARP}\label{sec:net-arp}
+
+An IPv4 packet is addressed to an IP address, but the link delivers frames to MAC addresses.
+The Address Resolution Protocol (ARP) maps one to the other.
+A station that wants to send to \texttt{10.10.0.1} on its own subnet broadcasts the question ``who has 10.10.0.1?'' and the owner answers with its MAC, by unicast.
+The asker keeps the answer in a table and sends later packets straight to that MAC.
+
+\begin{figure}[ht]
+\centering
+\begin{bytefield}[bitwidth=0.44cm]{32}
+\bitheader{0,8,16,24,31}\\
+\bitbox{16}{Hardware type (1)} \bitbox{16}{Protocol type (0x0800)}\\
+\bitbox{8}{HLEN 6} \bitbox{8}{PLEN 4} \bitbox{16}{Operation (1 or 2)}\\
+\bitbox{32}{Sender MAC, bytes 0--3}\\
+\bitbox{16}{Sender MAC, 4--5} \bitbox{16}{Sender IP, 0--1}\\
+\bitbox{16}{Sender IP, 2--3} \bitbox{16}{Target MAC, 0--1}\\
+\bitbox{32}{Target MAC, bytes 2--5}\\
+\bitbox{32}{Target IP}
+\end{bytefield}
+\caption{The 28-byte ARP message for IPv4 over Ethernet. It follows the 14-byte Ethernet header, whose ethertype is \texttt{0x0806}.}
+\label{fig:net-arp}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\caption{The fields of an ARP message as \texttt{build\_arp} in \file{sw/flow/packet.py} writes them.}
+\label{tab:net-arp}
+\begin{tabularx}{\textwidth}{lrrX}
+\toprule
+Field & Offset & Bytes & Value \\
+\midrule
+Hardware type & 0 & 2 & 1 (Ethernet) \\
+Protocol type & 2 & 2 & \texttt{0x0800} (IPv4) \\
+Hardware length & 4 & 1 & 6 \\
+Protocol length & 5 & 1 & 4 \\
+Operation & 6 & 2 & 1 request, 2 reply \\
+Sender MAC & 8 & 6 & the asker's MAC (request) or the owner's (reply) \\
+Sender IP & 14 & 4 & the sender's IPv4 address \\
+Target MAC & 18 & 6 & all zero in a request; the asker's MAC in a reply \\
+Target IP & 24 & 4 & the address being asked about \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The request goes to the broadcast address, with a target MAC of zero because that is what is being asked.
+The reply is a unicast frame to the asker.
+\texttt{build\_arp} pads both to 60 bytes.
+\Cref{lst:net-arp-hex} is a request from the card (\texttt{02:53:42:45:00:02}, \texttt{10.10.0.2}) for the exchange simulator's address \texttt{10.10.0.1}, as \texttt{build\_arp} produces it.
+
+\begin{lstlisting}[caption={An ARP request, 60 bytes, as built by \texttt{build\_arp} (\file{sw/flow/packet.py}). The notes on the right are annotations.},label=lst:net-arp-hex]
+ffffffffffff 025342450002 0806        Ethernet: broadcast, card MAC, ARP
+0001 0800 06 04 0001                  Ethernet/IPv4, 6/4, request
+025342450002 0a0a0002                 sender: card MAC, 10.10.0.2
+000000000000 0a0a0001                 target: unknown MAC, 10.10.0.1
+000000000000000000000000000000000000  18 bytes of padding to 60
+\end{lstlisting}
+
+\subsection{How this design handles ARP}
+
+The card does not answer ARP in hardware.
+The design keeps TCP's slow path on the host and ARP belongs to it: \file{docs/flow.md} states that the host does ARP, the handshake, the login, retransmission and teardown, and hands a quiet connection to the card afterwards.
+Three places in the repository show the whole story.
+
+\begin{itemize}
+\item On the card, the receive classifier \module{line\_demux} routes frames by a match table, and a frame that matches no entry goes to the host sink alone.
+ARP is not an IPv4 frame, so it matches no feed or session entry and reaches the host. \file{docs/ports.md} lists it with the session traffic that takes the default route to the host ring.
+\item On the host, \module{TcpClient} in \file{sw/flow/tcp.py} calls \texttt{resolve()} before it connects.
+It sends a request and retries every \texttt{rto} seconds until it sees a reply whose sender IP is the peer's.
+The same \texttt{poll()} loop answers a request that asks for the client's own address, so the peer can resolve the card in turn.
+\item On the exchange side, the lab stack in \file{tools/mock\_titan/netstack.py} answers ARP for its own address and learns peer MACs from the frames that arrive, so its replies need no ARP of their own.
+\end{itemize}
+
+There is no ARP table in the RTL.
+Once a flow is handed over, the destination MAC is fixed in the frame template that the host built, so the hot path never asks anyone anything.
+The routing of ARP by the line demux is also checked at the unit level: \file{tb/l1\_line/test\_line\_demux.py} sends an ARP frame to its own sink and drops a broadcast that is not ARP.
+
+\section{IPv4}\label{sec:net-ipv4}
+
+IPv4 gives every packet a source and destination address and a length, so that a router, or a card, can find the end of the packet and the protocol inside.
+
+\begin{figure}[ht]
+\centering
+\begin{bytefield}[bitwidth=0.44cm]{32}
+\bitheader{0,4,8,16,19,31}\\
+\bitbox{4}{Ver} \bitbox{4}{IHL} \bitbox{8}{ToS} \bitbox{16}{Total length}\\
+\bitbox{16}{Identification} \bitbox{1}{\tiny R} \bitbox{1}{\tiny DF} \bitbox{1}{\tiny MF} \bitbox{13}{Fragment offset}\\
+\bitbox{8}{TTL} \bitbox{8}{Protocol} \bitbox{16}{Header checksum}\\
+\bitbox{32}{Source address}\\
+\bitbox{32}{Destination address}\\
+\bitbox[tlr]{32}{Options (IHL $>$ 5): up to 40 bytes}\\
+\bitbox[blr]{32}{}
+\end{bytefield}
+\caption{The IPv4 header: 20 bytes, or up to 60 with options. IHL counts 32-bit words.}
+\label{fig:net-ipv4}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\caption[The IPv4 header fields]{The IPv4 header fields, with the names of the fields of the \texttt{ipv4\_hdr\_t} type in the packet-layer package.}
+\label{tab:net-ipv4}
+\begin{tabularx}{\textwidth}{llrX}
+\toprule
+Field & \texttt{ipv4\_hdr\_t} & Bits & Meaning \\
+\midrule
+Version & (checked, not kept) & 4 & always 4 \\
+IHL & \texttt{ihl} & 4 & header length in 32-bit words; 5 without options \\
+Type of service & \texttt{tos} & 8 & DSCP and ECN; the host builders send 0 \\
+Total length & \texttt{total\_len} & 16 & IPv4 header plus payload in bytes \\
+Identification & \texttt{id} & 16 & distinguishes the fragments of one datagram; the flow table steps it per frame \\
+Flags & \texttt{df}, \texttt{mf} & 3 & reserved, Don't Fragment, More Fragments \\
+Fragment offset & \texttt{frag\_off} & 13 & position of this fragment in 8-byte units \\
+Time to live & \texttt{ttl} & 8 & hop limit; the host builders use 64 \\
+Protocol & \texttt{proto} & 8 & 6 TCP, 17 UDP \\
+Header checksum & \texttt{csum} & 16 & see below \\
+Source, destination & \texttt{src}, \texttt{dst} & 32 each & the addresses \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The parser derives two more outputs from these.
+\sig{fragment} is set if \sig{mf} is set or the fragment offset is non-zero: only part of a datagram is present.
+\sig{l4\_off} is the offset where the next header starts, which is the start of the IP header plus four times IHL.
+The Python builders in \file{sw/pktio/udp.py} and \file{sw/flow/packet.py} always write version and IHL \texttt{0x45}, flags and offset \texttt{0x4000} (DF set, offset 0) and a ToS of 0.
+The DF bit tells routers not to fragment, and the frames the host builds are small enough to need no fragmentation.
+
+\subsection{The header checksum}\label{sec:net-ip-csum}
+
+The IPv4 checksum protects the header only.
+It is the 16-bit complement of the ones'-complement sum of all 16-bit words in the header, computed with the checksum field set to zero.
+Ones'-complement addition means that a carry out of bit 15 is added back in at bit 0, the \emph{end-around carry}.
+The receiver sums the whole header, checksum field included, and the result must be \texttt{0xFFFF}.
+
+Ones'-complement addition is commutative and associative, so the sum does not depend on the order or the grouping of the words, and the carries can be folded in at the end instead of after every addition (RFC 1071).
+That is what lets hardware add several words per cycle and fold once at the end.
+The worked example is the header of the multicast feed frame in \cref{lst:net-frame}: version and IHL with ToS \texttt{4500}, total length \texttt{0066}, ID \texttt{0003}, flags and offset \texttt{4000}, TTL and protocol \texttt{4011}, checksum \texttt{0000} for now, source \texttt{0a00 0001}, destination \texttt{ef01 0101}.
+
+\begin{table}[ht]
+\centering
+\caption{The header checksum of the feed frame, step by step. All values are hexadecimal.}
+\label{tab:net-csum-ex}
+\begin{tabular}{lrr}
+\toprule
+Word & Value & Running sum \\
+\midrule
+Version, IHL, ToS & \texttt{4500} & \texttt{4500} \\
+Total length & \texttt{0066} & \texttt{4566} \\
+Identification & \texttt{0003} & \texttt{4569} \\
+Flags, offset & \texttt{4000} & \texttt{8569} \\
+TTL, protocol & \texttt{4011} & \texttt{C57A} \\
+Checksum (zero) & \texttt{0000} & \texttt{C57A} \\
+Source, high & \texttt{0A00} & \texttt{CF7A} \\
+Source, low & \texttt{0001} & \texttt{CF7B} \\
+Destination, high & \texttt{EF01} & \texttt{1BE7C} \\
+Destination, low & \texttt{0101} & \texttt{1BF7D} \\
+\midrule
+End-around carry & $\texttt{BF7D}+1$ & \texttt{BF7E} \\
+Complement & $\sim\texttt{BF7E}$ & \texttt{4081} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The checksum is \texttt{0x4081}, which is the value in the frame.
+The receiver's check adds \texttt{BF7E} and \texttt{4081} and gets \texttt{FFFF}.
+The same computation for the card's TCP SYN of \cref{lst:net-syn}, whose header is \texttt{4500 0028 0000 4000 4006 0000 0a0a 0002 0a0a 0001}, sums to \texttt{D945} with no carry and complements to \texttt{26BA}.
+
+\subsection{The IPv4 parser and its streaming checksum}
+
+\module{ipv4\_parse} reads every field from the window at the offset \sig{l3\_off} that the Ethernet parser gave.
+It takes the checksum verdict from a sum that \module{hdr\_parse\_l2l4} keeps while the header streams in, because adding up to 30 words in one cycle would not meet timing at \qty{161}{\mega\hertz}.
+\Cref{lst:net-ipv4-fold} is the verdict and the validity rule.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The checksum verdict and validity in \module{ipv4\_parse} (\file{rtl/l2\_pkt/ipv4\_parse.sv}).},label=lst:net-ipv4-fold]
+        fold          = 17'(hdr_sum[15:0]) + 17'(hdr_sum[20:16]);
+        // Right when the folded sum is 0xFFFF. Folding at most 31 carries into 16 bits can't wrap
+        // twice, so a carry out of the fold means it isn't, and no end-around add is needed.
+        hdr.csum_ok   = fold == 17'h0FFFF;
+
+        hdr_end    = {1'b0, l3_off} + (OFF_W + 1)'({hdr.ihl, 2'b00});
+        hdr.l4_off = hdr_end[OFF_W-1:0];
+        valid      = l3_valid && version == 4'd4 && hdr.ihl >= 4'd5
+                  && hdr_end <= (OFF_W + 1)'(WIN) && {1'b0, nbytes} >= hdr_end;
+\end{lstlisting}
+
+The sum register \sig{hdr\_sum} is 21 bits wide: a header has at most 30 words (IHL 15), each below $2^{16}$, so the plain sum is below $30\cdot 2^{16} < 2^{21}$.
+The fold adds the low 16 bits to the upper 5.
+A folded value above \texttt{0xFFFF} cannot be a correct sum, and since at most 31 carries fold in, the result wraps at most once, so a single comparison with \texttt{0xFFFF} decides.
+A header with a bad checksum still becomes \sig{valid}, with \sig{csum\_ok} low, and the consumer decides what to do.
+
+\section{UDP and multicast}\label{sec:net-udp}
+
+UDP adds ports and an optional integrity check to IP and nothing else.
+There is no connection, no ordering and no retransmission.
+A datagram arrives whole or not at all, and the application above must deal with loss itself.
+This suits market data, which arrives continuously and carries its own sequence numbers (\cref{ch:market}).
+
+\begin{figure}[ht]
+\centering
+\begin{bytefield}[bitwidth=0.44cm]{32}
+\bitheader{0,16,31}\\
+\bitbox{16}{Source port} \bitbox{16}{Destination port}\\
+\bitbox{16}{Length} \bitbox{16}{Checksum}
+\end{bytefield}
+\caption{The 8-byte UDP header. Length counts the header and the payload.}
+\label{fig:net-udp}
+\end{figure}
+
+\subsection{The pseudo-header checksum}
+
+The UDP checksum covers the UDP header, the payload and a \emph{pseudo-header} that is never sent.
+The pseudo-header repeats the IP source and destination, a zero byte, the protocol number and the UDP length.
+A datagram delivered to the wrong host, or with the wrong protocol, then fails the check even though the UDP bytes are intact.
+
+\begin{figure}[ht]
+\centering
+\begin{bytefield}[bitwidth=0.44cm]{32}
+\bitheader{0,8,16,31}\\
+\bitbox{32}{Source IP address}\\
+\bitbox{32}{Destination IP address}\\
+\bitbox{8}{0} \bitbox{8}{Protocol} \bitbox{16}{UDP or TCP length}
+\end{bytefield}
+\caption{The pseudo-header that is summed in front of the UDP or TCP segment. For TCP the length is the header plus payload; it is not a header field.}
+\label{fig:net-pseudo}
+\end{figure}
+
+For the feed frame in \cref{lst:net-frame} the pseudo-header is \texttt{0a00 0001 ef01 0101 0011 0052} and sums to \texttt{FA66}.
+The UDP header with a zero checksum (\texttt{C350 7919 0052 0000}) sums to \texttt{13CBB} and the 74-byte payload to \texttt{4C323}, which is \texttt{5FFDE} together.
+With the pseudo-header the total is \texttt{6FA44}, which folds to \texttt{FA4A}.
+Its complement, \texttt{05B5}, is the checksum in the frame.
+In IPv4 a transmitted checksum of zero means ``no checksum'', so a computed zero is sent as \texttt{FFFF}; \texttt{\_udp\_checksum} in \file{sw/pktio/udp.py} does exactly that.
+
+\begin{lstlisting}[caption={A multicast feed frame, 116 bytes, built by \file{sw/pktio/udp.py} for a MoldUDP64 packet of two messages (session \texttt{SYNTH00001}, first sequence number 41). The notes on the right are annotations.},label=lst:net-frame]
+01005e010101 020000000001 0800        Ethernet: group MAC, source, IPv4
+45 00 0066 0003 4000 40 11 4081       IPv4: ver/IHL, ToS, len 102, id 3, DF, TTL 64, UDP, csum
+0a000001 ef010101                     10.0.0.1 -> 239.1.1.1
+c350 7919 0052 05b5                   UDP: 50000 -> 31001, length 82, csum
+53594e54483030303031 ...              MoldUDP64 payload, 74 bytes (next chapter)
+\end{lstlisting}
+
+\subsection{Multicast addressing}\label{sec:net-mcast}
+
+A market data feed goes to many subscribers.
+IPv4 reserves \texttt{224.0.0.0/4} for multicast: the destination address names a group, not a host, and any station that joins the group receives the packets.
+The Ethernet destination for an IPv4 group follows RFC 1112's fixed mapping: the prefix \texttt{01:00:5e}, then a zero bit, then the low 23 bits of the group address.
+For \texttt{239.1.1.1} the low 23 bits are \texttt{01.01.01}, so the MAC is \texttt{01:00:5e:01:01:01}, the first six bytes of \cref{lst:net-frame}.
+Five bits of the group address are lost in the mapping, so 32 groups share each MAC, and receivers resolve the collision by checking the IP destination.
+\texttt{multicast\_mac()} in \file{sw/pktio/udp.py} is this mapping.
+
+\begin{lstlisting}[language=Python,caption={The multicast MAC mapping (\file{sw/pktio/udp.py}).},label=lst:net-mcast]
+def multicast_mac(ip: str) -> bytes:
+    """The Ethernet address of an IPv4 multicast group (RFC 1112)."""
+    addr = ipaddress.IPv4Address(ip)
+    if not addr.is_multicast:
+        raise ValueError(f"{ip} is not a multicast address")
+    return bytes([0x01, 0x00, 0x5E]) + (int(addr) & 0x7FFFFF).to_bytes(3, "big")
+\end{lstlisting}
+
+The lab feed group is \texttt{239.1.1.1} and the UDP port is 31001 (\file{docs/ports.md}).
+The receive classifier matches on exactly these header fields.
+It decides after frame byte 37, the last byte of the UDP destination port in an untagged frame, which is why \module{line\_demux} holds a frame in a small buffer until then (\cref{ch:nic}).
+
+\section{TCP}\label{sec:net-tcp}
+
+UDP leaves loss, reordering and duplicates to the application.
+TCP removes all three: it delivers a reliable, ordered byte stream between two ports.
+SoupBinTCP, the order entry protocol of \cref{ch:market}, depends on this.
+Every order is also a TCP payload, which is why the card cannot send one without keeping TCP's state exact.
+
+A TCP stream is a numbered sequence of bytes, and each direction has its own numbering.
+The numbers are 32 bits, wrap modulo $2^{32}$, and start from an \emph{initial sequence number} (ISN) chosen when the connection opens.
+A segment carries the sequence number of its first payload byte.
+Its acknowledgement number carries the next sequence number the sender of the segment expects to receive, which says that everything below it has arrived.
+
+\begin{figure}[ht]
+\centering
+\begin{bytefield}[bitwidth=0.46cm]{32}
+\bitheader{0,4,7,16,31}\\
+\bitbox{16}{Source port} \bitbox{16}{Destination port}\\
+\bitbox{32}{Sequence number}\\
+\bitbox{32}{Acknowledgement number}\\
+\bitbox{4}{Offs} \bitbox{3}{Rsv} \bitbox{1}{\scriptsize N} \bitbox{1}{\scriptsize C} \bitbox{1}{\scriptsize E} \bitbox{1}{\scriptsize U} \bitbox{1}{\scriptsize A} \bitbox{1}{\scriptsize P} \bitbox{1}{\scriptsize R} \bitbox{1}{\scriptsize S} \bitbox{1}{\scriptsize F} \bitbox{16}{Window}\\
+\bitbox{16}{Checksum} \bitbox{16}{Urgent pointer}\\
+\bitbox[tlr]{32}{Options (data offset $>$ 5)}\\
+\bitbox[blr]{32}{}
+\end{bytefield}
+\caption{The TCP header: 20 bytes, up to 60 with options. ``Offs'' is the data offset, which counts 32-bit words. The nine one-bit flags are, in order, NS (the low bit of byte 12), then CWR, ECE, URG, ACK, PSH, RST, SYN and FIN (byte 13, high bit first).}
+\label{fig:net-tcp}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\caption[The TCP header fields]{The TCP header fields, with the names of the \texttt{l4\_hdr\_t} fields and their offsets from the start of the TCP header.}
+\label{tab:net-tcp}
+\begin{tabularx}{\textwidth}{llrX}
+\toprule
+Field & \texttt{l4\_hdr\_t} & Offset & Meaning \\
+\midrule
+Source, destination port & \texttt{src\_port}, \texttt{dst\_port} & 0, 2 & identify the connection together with the IP addresses \\
+Sequence number & \texttt{seq} & 4 & number of the first payload byte (or of the SYN or FIN) \\
+Acknowledgement number & \texttt{ack} & 8 & next number expected from the peer; valid when ACK is set \\
+Data offset & \texttt{data\_off} & 12, high nibble & header length in 32-bit words \\
+Flags & \texttt{flags} (9 bits) & 12 bit 0, 13 & NS CWR ECE URG ACK PSH RST SYN FIN \\
+Window & \texttt{window} & 14 & bytes the sender of this segment will still accept \\
+Checksum & \texttt{csum} & 16 & pseudo-header, header and payload \\
+Urgent pointer & \texttt{urgent} & 18 & used only with URG; unused here \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Flags}
+
+\begin{description}[leftmargin=2.2cm,style=nextline]
+\item[SYN] opens a connection and carries the ISN. It consumes one sequence number.
+\item[ACK] says the acknowledgement number is valid. Every segment after the first SYN has it set.
+\item[FIN] ends this direction of the stream. It also consumes one sequence number.
+\item[RST] aborts the connection at once. The lab exchange stack answers a segment for no connection with one.
+\item[PSH] asks the receiver to pass buffered data up. The host sets it on every order segment.
+\item[URG] marks the urgent pointer valid. Nothing here uses it.
+\item[NS, CWR, ECE] congestion signalling bits. The parser keeps them (\texttt{flags} has 9 bits) and nothing acts on them.
+\end{description}
+
+The constants in \file{sw/flow/packet.py} are \texttt{FIN = 0x01}, \texttt{SYN = 0x02}, \texttt{RST = 0x04}, \texttt{PSH = 0x08} and \texttt{ACK = 0x10}, the low byte of the flag field.
+
+\subsection{Sequence arithmetic}
+
+A segment's \emph{sequence length} is its payload bytes plus one for a SYN and one for a FIN.
+\texttt{Segment.length} in \file{sw/flow/packet.py} says so, and the card's flow table advances its SEQ by the same rule (\cref{sec:net-handoff}).
+Because the numbers wrap, comparing two of them needs a modular test: $a$ is before $b$ if $b - a$, taken modulo $2^{32}$, is non-zero and less than $2^{31}$.
+The host's version is a single expression.
+
+\begin{lstlisting}[language=Python,caption={Sequence comparison modulo $2^{32}$ (\file{sw/flow/tcp.py}).},label=lst:net-seqlt]
+def seq_lt(a: int, b: int) -> bool:
+    return 0 < (b - a) % SEQ_MOD < SEQ_MOD // 2
+\end{lstlisting}
+
+\subsection{Window and flow control}
+
+The window field tells the peer how many bytes the sender of the segment can still buffer, counted from the acknowledgement number.
+A sender must never have more unacknowledged bytes in flight than the peer's window.
+The host builds its segments with a window of \texttt{0xFFFF}, the largest value without window scaling (\texttt{Segment.window} in \file{sw/flow/packet.py}).
+Order entry is a stream of messages of about 100 bytes, so in the lab neither side's window limits the other.
+
+\subsection{Options}\label{sec:net-tcp-opts}
+
+When the data offset is above 5, the extra words are options.
+Each option is a kind byte, usually a length byte, and its data.
+Kind 0 ends the list and kind 1 is a one-byte pad.
+\Cref{tab:net-tcp-opts} lists the four that appear in practice.
+
+\begin{table}[ht]
+\centering
+\caption{The common TCP options. They appear mostly on SYN segments.}
+\label{tab:net-tcp-opts}
+\begin{tabular}{rllp{6.2cm}}
+\toprule
+Kind & Length & Name & Purpose \\
+\midrule
+2 & 4 & Maximum segment size (MSS) & the largest payload the sender of the SYN will accept in one segment \\
+3 & 3 & Window scale & shift count that multiplies the window field, so windows above \qty{64}{\kilo\byte} can be described \\
+4 & 2 & SACK permitted & the sender can use selective acknowledgements \\
+8 & 10 & Timestamps & two 32-bit values used for round-trip measurement \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A kernel's SYN-ACK carries options, and \texttt{parse\_segment} in \file{sw/flow/packet.py} has to read past them.
+It takes the header length from the data offset field rather than assuming 20 bytes.
+Its docstring states the rule: it ``checks both checksums and skips TCP options, which a peer's kernel sends (the MSS on its SYN-ACK); it refuses IPv4 options and fragments''.
+The test in \file{sw/flow/test\_packet.py} builds a segment with an MSS option and two pads and checks that it parses, and \file{sw/pktio/test\_tap\_cable.py} connects through a real kernel stack, whose SYN-ACK carries the MSS option.
+
+The segments the host and the card send carry no options.
+That matters for the stamper of \cref{sec:net-stamp}: the hot path writes SEQ, ACK, IP ID and the Order Token at fixed offsets, and the flow stamper poisons a frame that has IPv4 or TCP options, because the layout is fixed.
+
+\subsection{Connection set-up and tear-down}\label{sec:net-tcp-hs}
+
+A connection opens with a three-way handshake.
+The client sends a SYN with its ISN $x$.
+The server answers SYN+ACK with its own ISN $y$ and acknowledgement $x+1$.
+The client answers ACK with sequence $x+1$ and acknowledgement $y+1$.
+After that, both sides are in the ESTABLISHED state.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[font=\footnotesize,>=Stealth,
+  life/.style={thick,dashed,gray}]
+  \node at (0,0.4) {\textbf{Client (host or card)}};
+  \node at (8,0.4) {\textbf{Server (exchange)}};
+  \draw[life] (0,0) -- (0,-9.2);
+  \draw[life] (8,0) -- (8,-9.2);
+  \draw[->,thick] (0,-0.8) -- node[above,sloped]{SYN seq=$x$} (8,-1.5);
+  \draw[->,thick] (8,-1.9) -- node[above,sloped]{SYN+ACK seq=$y$ ack=$x{+}1$} (0,-2.6);
+  \draw[->,thick] (0,-3.0) -- node[above,sloped]{ACK seq=$x{+}1$ ack=$y{+}1$} (8,-3.7);
+  \draw[->,thick,blue!60!black] (0,-4.3) -- node[above,sloped]{PSH+ACK seq=$x{+}1$, $n$ bytes} (8,-5.0);
+  \draw[->,thick,blue!60!black] (8,-5.3) -- node[above,sloped]{ACK ack=$x{+}1{+}n$} (0,-6.0);
+  \draw[->,thick,red!60!black] (0,-6.4) -- node[above,sloped]{FIN+ACK seq=$x{+}1{+}n$} (8,-7.1);
+  \draw[->,thick,red!60!black] (8,-7.4) -- node[above,sloped]{FIN+ACK ack=$x{+}2{+}n$} (0,-8.1);
+  \draw[->,thick,red!60!black] (0,-8.4) -- node[above,sloped]{ACK} (8,-9.1);
+  \node[left] at (-0.2,-1.2) {SYN\_SENT};
+  \node[left] at (-0.2,-3.3) {ESTABLISHED};
+  \node[left] at (-0.2,-6.6) {FIN\_WAIT};
+  \node[right] at (8.2,-1.8) {SYN\_RCVD};
+  \node[right] at (8.2,-4.3) {ESTABLISHED};
+\end{tikzpicture}
+\caption{Handshake, one data segment and its acknowledgement, then teardown. The host performs the handshake and the teardown. The blue data segment may come from the card once it owns the flow.}
+\label{fig:net-handshake}
+\end{figure}
+
+The SYN and the FIN each use one sequence number, which is why the third segment has sequence $x+1$ and the first data byte is numbered $x+1$.
+The server may acknowledge the client's FIN and send its own in one segment, as drawn, so the teardown takes three segments; a server that sends the ACK and its FIN separately makes it four.
+\texttt{TcpClient} in \file{sw/flow/tcp.py} has five states: \texttt{CLOSED}, \texttt{SYN\_SENT}, \texttt{ESTABLISHED}, \texttt{FIN\_WAIT} (its FIN is out) and \texttt{DONE} (both FINs acknowledged).
+It does not model TIME\_WAIT or simultaneous close, and the lab exchange stack keeps no TIME\_WAIT either (\file{docs/exchange\_sim.md}).
+
+\Cref{lst:net-syn} is the card's SYN as \texttt{build\_segment} writes it.
+It is 54 bytes with no padding, and the MAC pads it to 60 on the wire.
+
+\begin{lstlisting}[caption={A TCP SYN from the card, port 40000 to the exchange's port 4000, with ISN \texttt{0x1000}, built by \texttt{build\_segment}. The exchange MAC \texttt{02:53:42:45:00:01} is an example value. The notes on the right are annotations.},label=lst:net-syn]
+025342450001 025342450002 0800        Ethernet: exchange MAC, card MAC, IPv4
+45 00 0028 0000 4000 40 06 26ba       IPv4: len 40, DF, TTL 64, TCP, header checksum
+0a0a0002 0a0a0001                     10.10.0.2 -> 10.10.0.1
+9c40 0fa0                             ports 40000 -> 4000
+00001000 00000000                     seq 0x1000, ack 0
+50 02 ffff dfeb 0000                  data offset 5, SYN, window 65535, csum, urgent 0
+\end{lstlisting}
+
+\subsection{Retransmission}
+
+TCP detects loss by the absence of an acknowledgement.
+The sender keeps every segment that has not been acknowledged and runs a retransmission timer on the oldest.
+When it expires, the sender resends.
+A full stack measures the round-trip time and backs the timer off exponentially.
+Both stacks in this project use a fixed timeout and \emph{go-back-N}: when the oldest segment has waited too long, everything from it onwards is sent again.
+\texttt{TcpClient.poll()} does this with a default \texttt{rto} of 0.2 seconds, and the lab exchange stack does the same with \texttt{rto\_ns}.
+
+The receiving side accepts a segment only if its sequence number equals the next expected number, \texttt{rcv\_nxt}.
+A segment that arrives ahead of it is dropped and answered with the current acknowledgement, which tells the sender where the hole is.
+That is the only loss recovery the lab needs, and it works because both ends do it.
+The card keeps no copy of the frames it sent, so only the host can resend.
+The hand-over of \cref{sec:net-handoff} is therefore made only when everything sent has been acknowledged.
+
+\subsection{The TCP checksum}
+
+The TCP checksum has the same form as UDP's: the pseudo-header of \cref{fig:net-pseudo} with protocol 6 and the TCP length, then the TCP header and payload, all in ones'-complement.
+The difference is that it is never optional.
+A kernel that finds a bad checksum drops the segment silently, so nobody corrects a hardware-built segment with a wrong checksum.
+\texttt{build\_segment} computes both checksums, and \texttt{parse\_segment} checks both before it accepts a segment.
+
+\section{The packet layer in the RTL}\label{sec:net-pkt}
+
+The modules of \file{rtl/l2\_pkt} fall into two groups.
+The first reads a frame as it streams: header parsers, a message framer and field taps.
+The second changes a frame on its way out: checksum tools, a field stamper, a template emitter and the token counter.
+\Cref{tab:net-modules} lists them with the latency from each module's header comment.
+\file{docs/packet.md} is the narrative, and this section follows the same order and adds the bytes.
+
+\begin{table}[ht]
+\centering
+\caption{The modules of \file{rtl/l2\_pkt}, with the latency each header comment states.}
+\label{tab:net-modules}
+\begin{tabularx}{\textwidth}{llX}
+\toprule
+Module & Latency (cycles) & Role \\
+\midrule
+\module{eth\_parse} & 0 & Ethernet and VLAN fields from the window \\
+\module{ipv4\_parse} & 0 & IPv4 fields, checksum verdict, fragment flag \\
+\module{l4\_parse} & 0 & UDP or TCP fields, payload offset \\
+\module{hdr\_parse\_l2l4} & 1, from the beat with a header's last byte & window, offsets and the streaming IP sum around the three above \\
+\module{msg\_framer} & 0 & finds length-prefixed records (MoldUDP64) in a payload \\
+\module{byte\_tap\_field}, \module{byte\_tap} & 1, from the block with a field's last byte & latches fields at given offsets \\
+\module{csum16} & 1, from the beat with the range's last byte & Internet checksum of a byte range \\
+\module{csum\_incr} & 0 & RFC 1624 update of a checksum \\
+\module{field\_stamp} & 0 & overwrites fields and fixes their checksums \\
+\module{tpl\_emit} & 1, from \sig{fire} to word 0 & streams a template frame \\
+\module{ascii\_counter} & 1 for the digits, 3 for sum and delta & Order Token counter with checksum contribution \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{The window and \module{hdr\_parse\_l2l4}}
+
+\module{hdr\_parse\_l2l4} is the top of the three parsers.
+It is fed by the lane-0 aligned receive stream (\sig{s\_axis\_tdata}, \sig{s\_axis\_tkeep}, \sig{s\_axis\_tvalid}, \sig{s\_axis\_tlast}) and has no back-pressure; \sig{s\_axis\_tvalid} may have gaps.
+Its outputs are three \sig{valid} strobes with their fields: \sig{eth\_valid} and \sig{eth}, \sig{ipv4\_valid} and \sig{ipv4}, \sig{l4\_valid} and \sig{l4}.
+Each \sig{valid} rises the cycle after the beat that carries the header's last byte.
+The fields hold with it until the next frame's first beat, so downstream logic may use them up to \sig{tlast}, at it and after it.
+A header that is missing, cut short, or longer than the window never becomes valid.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[font=\footnotesize,>=Stealth,
+  blk/.style={draw,minimum height=1.0cm,minimum width=2.6cm,align=center,fill=blue!6},
+  reg/.style={draw,minimum height=1.0cm,minimum width=2.6cm,align=center,fill=orange!10}]
+  \node[reg] (win) at (0,0) {window\\WIN $\times$ 8 bits,\\\sig{nbytes}};
+  \node[blk] (eth) at (4.6,1.8) {\module{eth\_parse}};
+  \node[blk] (ip)  at (4.6,0)   {\module{ipv4\_parse}};
+  \node[blk] (l4)  at (4.6,-1.8){\module{l4\_parse}};
+  \node[reg] (sum) at (0,-3.2) {IPv4 beat sum\\\sig{ip\_sum} (21 bit)};
+  \draw[->] (-3.4,0) -- node[above]{beats} (win);
+  \draw[->] (win) -- (eth);
+  \draw[->] (win) -- (ip);
+  \draw[->] (win) -- (l4);
+  \draw[->] (-3.4,-3.2) -- (sum);
+  \draw[->] (sum.east) -| (ip.south);
+  \draw[->] (eth.east) -- ++(1.2,0) |- node[near end,above,font=\scriptsize]{\sig{l3\_off\_q}} (ip.east);
+  \draw[->] (ip.east) -- ++(0.5,0) |- node[near end,below,font=\scriptsize]{\sig{l4\_off\_q}} (l4.east);
+\end{tikzpicture}
+\caption{\module{hdr\_parse\_l2l4}: a register window filled beat by beat, three combinational decoders, registered offsets between the layers and a running IPv4 sum.}
+\label{fig:net-hdrparse}
+\end{figure}
+
+\paragraph{The window.}
+It is a register array of \texttt{WIN} bytes, 80 by default, filled one 64-bit block at a time.
+Each beat's data goes to the block selected by the byte count before the beat.
+80 bytes cover a tagged frame with a 20-byte IPv4 header and a TCP header with 20 bytes of options ($18+20+40=78$ bytes, rounded up to a whole beat).
+
+\begin{lstlisting}[language=SystemVerilog,caption={The window and byte count (\file{rtl/l2\_pkt/hdr\_parse\_l2l4.sv}).},label=lst:net-window]
+    always_ff @(posedge clk) begin
+        if (s_axis_tvalid) begin
+            for (int unsigned k = 0; k < BEATS; k++) begin
+                if (base[OFF_W-1:3] == (OFF_W - 3)'(k)) win[64*k +: 64] <= s_axis_tdata;
+            end
+            nbytes   <= total[OFF_W] ? '1 : total[OFF_W-1:0];
+            in_frame <= !s_axis_tlast;
+        end
+        if (rst) begin
+            nbytes   <= '0;
+            in_frame <= 1'b0;
+        end
+    end
+\end{lstlisting}
+
+\sig{base} is \sig{nbytes} inside a frame and zero at a frame's first beat, so a new frame overwrites the window from the start.
+The count saturates at 255.
+The window is not cleared between frames, so bytes beyond \sig{nbytes} are stale.
+Every decoder compares \sig{nbytes} against the end of its header before it asserts \sig{valid}, and the tests present stale bytes beyond those seen to prove it.
+
+\paragraph{Registered offsets.}
+\module{ipv4\_parse} needs the Ethernet header's length, 14 or 18, to find its fields, and \module{l4\_parse} needs the IPv4 header's length.
+Taking them straight from the decoders below would chain two multiplexers.
+\module{hdr\_parse\_l2l4} registers them instead (\sig{l3\_off\_q}, \sig{l4\_off\_q}).
+Each offset is known at least two beats before the header that needs it is complete, so the register costs no latency.
+For an untagged frame the Ethernet header ends in beat 1 and the IPv4 header ends in beat 4.
+The IPv4 header's own length is known once its first byte has arrived, in beat 1 or 2, and the UDP header cannot end before beat 5.
+
+\paragraph{Streaming IP checksum.}
+\Cref{lst:net-ipsum} takes four 16-bit words out of each beat and adds those that lie inside the IPv4 header.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The per-beat IPv4 sum (\file{rtl/l2\_pkt/hdr\_parse\_l2l4.sv}).},label=lst:net-ipsum]
+    always_comb begin
+        for (int unsigned w = 0; w < 4; w++) begin
+            if (beat1) begin
+                take[w] = w == 3 && !vlan1;
+            end else begin
+                take[w] = (OFF_W + 2)'(base) + (OFF_W + 2)'(2 * w) >= (OFF_W + 2)'(eth.l3_off)
+                       && (OFF_W + 2)'(base) + (OFF_W + 2)'(2 * w) < ip_end;
+            end
+            take[w] = take[w] && s_axis_tkeep[2*w+1];
+        end
+        beat_sum = '0;
+        for (int unsigned w = 0; w < 4; w++) begin
+            if (take[w]) beat_sum += 18'({s_axis_tdata[16*w +: 8], s_axis_tdata[16*w+8 +: 8]});
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (s_axis_tvalid) ip_sum <= (in_frame ? ip_sum : 21'd0) + 21'(beat_sum);
+\end{lstlisting}
+
+The IPv4 header starts at an even byte (14 or 18), so no 16-bit word straddles two beats.
+In beat 1 the only candidate is the word at bytes 14--15, and it belongs to the header only when there is no VLAN tag, because bytes 12--13 are in that beat and tell which case applies.
+From beat 2 on, a word is taken when it starts at or after the header's start and before its end.
+The end is not known until the IHL byte has arrived.
+Until then the header is known to extend past the beat anyway, since it is at least 20 bytes long.
+The \sig{tkeep} test drops words that are not present in a short last beat.
+The cost is a four-word adder and a 21-bit accumulator, in place of a 30-word adder at the end of the header.
+
+\paragraph{Limits.}
+IPv4 needs ethertype \texttt{0x0800} behind at most one tag.
+UDP and TCP are parsed only for a packet that is not a fragment.
+A later fragment has no UDP or TCP header, and a first one may be cut short.
+
+\paragraph{Tests.}
+\file{tb/l2\_pkt/test\_hdr\_parse\_l2l4.py} drives a streaming test over 600 frames with gaps and null last beats, and checks every output in every cycle against the model for the bytes seen so far.
+That pins the latency to the cycle.
+The frames cover tags, IPv4 options with random bytes, fragments, bad checksums, UDP, TCP with options, ICMP, ARP and IPv6.
+\texttt{make ooc MOD=hdr\_parse\_l2l4} synthesises the module alone in Vivado and checks timing at \qty{161.13}{\mega\hertz}.
+
+\subsection{\module{ipv4\_parse} and \module{l4\_parse}}
+
+Both read from the window with a run-time base offset, so each field is a multiplexer over the offset.
+\module{l4\_parse} serves UDP and TCP from one module and picks the layout by \sig{proto} (17 or 6).
+Fields of the other protocol read zero.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The UDP and TCP field decode (\file{rtl/l2\_pkt/l4\_parse.sv}).},label=lst:net-l4]
+        hdr          = '0;
+        hdr.udp      = proto == PROTO_UDP;
+        hdr.tcp      = proto == PROTO_TCP;
+        hdr.src_port = {b(0), b(1)};
+        hdr.dst_port = {b(2), b(3)};
+        b12          = b(12);
+        data_off     = b12[7:4];
+        if (hdr.udp) begin
+            hdr.udp_len = {b(4), b(5)};
+            hdr.csum    = {b(6), b(7)};
+            hdr_end     = {1'b0, l4_off} + (OFF_W + 1)'(8);
+        end else begin
+            hdr.seq      = {b(4), b(5), b(6), b(7)};
+            hdr.ack      = {b(8), b(9), b(10), b(11)};
+            hdr.data_off = data_off;
+            hdr.flags    = {b12[0], b(13)};
+            hdr.window   = {b(14), b(15)};
+            hdr.csum     = {b(16), b(17)};
+            hdr.urgent   = {b(18), b(19)};
+            hdr_end      = {1'b0, l4_off} + (OFF_W + 1)'({data_off, 2'b00});
+        end
+        hdr.payload_off = hdr_end[OFF_W-1:0];
+        valid = l4_valid && (hdr.udp || (hdr.tcp && data_off >= 4'd5))
+             && hdr_end <= (OFF_W + 1)'(WIN) && {1'b0, nbytes} >= hdr_end;
+\end{lstlisting}
+
+The 9-bit \sig{flags} field is the NS bit (byte 12, bit 0) in front of the flag byte, the layout of \cref{fig:net-tcp}.
+TCP options are skipped through \sig{payload\_off}, which counts the whole header including options.
+A header whose data offset is below 5 is not valid.
+\file{tb/l2\_pkt/test\_l4\_parse.py} cuts random UDP and TCP headers at random lengths with stale bytes beyond, as the other decoder tests do.
+\module{ipv4\_parse} has the same structure and its test is \file{tb/l2\_pkt/test\_ipv4\_parse.py}.
+
+\subsection{\module{msg\_framer}}\label{sec:net-framer}
+
+A MoldUDP64 payload (\cref{ch:market}) is a 20-byte header followed by messages, each preceded by a 2-byte big-endian length.
+\module{msg\_framer} finds those records as the beats stream.
+It tells a downstream field tap, in the same cycle, which lane of the beat belongs to which message and where that lane sits in the message.
+It takes the payload's offset and length from the header parser and has two parameters, \texttt{HDR\_SKIP} (20 for MoldUDP64, at least 16) and \texttt{LEN\_W} (2).
+
+\begin{table}[ht]
+\centering
+\caption{The outputs of \module{msg\_framer}.}
+\label{tab:net-framer}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+Output & Meaning \\
+\midrule
+\sig{lane\_msg} & the lane holds a message byte (not a length, not the payload header, not what follows) \\
+\sig{lane\_off} & its offset in that message; 0 is the first byte, for ITCH the message type \\
+\sig{lane\_idx} & the record's index in the payload, from 0 \\
+\sig{rec\_valid}, \sig{rec\_start}, \sig{rec\_len}, \sig{rec\_idx} & records whose length completed in this beat \\
+\sig{error} & a record runs past the payload, or three lengths complete in one beat; framing stops for the frame \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The latency is zero: the marks for the beat on the bus are decoded from registered state and the beat itself.
+The state is kept relative to the next beat.
+It holds how far ahead the next length starts, where the payload and the current message end, and how many payload bytes remain after the next length.
+Each beat moves the first three back by its byte count, and only a record changes the last.
+A length may begin in one beat and end in the next.
+Two lengths can complete in the same beat when a short message sits between them: the 5-byte ITCH Seconds message fits between two lengths.
+A third needs two messages of 3 bytes or less, which no ITCH message is, so it sets \sig{error}.
+The payload's offset comes from the header parser a cycle after the UDP header ends, so the first length must come at least 16 bytes into the payload.
+MoldUDP64's 20-byte header satisfies that.
+
+\file{tb/l2\_pkt/test\_msg\_framer.py} runs 500 frames per run at every payload alignment, with messages down to 0 bytes so that two or three lengths often land in one beat.
+It covers MoldUDP64's layout and two others, a 1-byte length after 16 bytes and a 4-byte length after 24.
+
+\subsection{Field taps}
+
+\module{byte\_tap\_field} latches one field of up to 8 bytes as its bytes go by.
+\module{byte\_tap} holds up to 16 of them and picks the offsets from a table that a generator fills from \file{proto/*.yaml} (\cref{sec:mkt-protogen}).
+The input is the frame as 8-byte blocks, each tagged with the frame index of its lane 0.
+That is either the aligned stream (index $8k$) or the receiver's earlier view, where a frame that starts in lane 4 has lane 0 at $8k-4$.
+
+A tap is armed with the frame position of the field's first byte.
+It keeps the last two blocks it saw, so the field's bytes can be in the block on the bus, in the block before it, or still to come.
+\sig{valid} pulses with the value (first byte most significant) the cycle after the block holding the last byte, a latency of one cycle.
+If a byte went by more than one block before the arm, \sig{missed} pulses instead.
+In \module{byte\_tap}, a message reference gives the message's start, its length and an offset-set selector.
+Every field of the selected set that fits inside the message is armed, and \sig{present} says which.
+A new reference cancels whatever the previous message left unfinished, so a field's \sig{valid} always belongs to the latest message.
+
+The tests (\file{tb/l2\_pkt/test\_byte\_tap\_field.py} and \file{tb/l2\_pkt/test\_byte\_tap.py}) give the aligned stream or the early view with a lane-0 or lane-4 start, with gaps.
+They arm each field while its bytes are still to come, on the bus, a block late, after the frame has ended, or too late.
+A model in \file{tb/lib/taps.py} gives the exact cycle of every \sig{valid} or \sig{missed}.
+The \module{byte\_tap} test uses an ITCH-shaped table with four fields in three layouts, a selector past the table, lengths that cut fields off, and up to three messages per frame.
+
+\subsection{Checksum helpers}\label{sec:net-csum-mods}
+
+\module{csum16} sums the Internet checksum of a byte range of a frame as the frame streams.
+\sig{arm} gives the range's start (any byte alignment), its length and an initial value, for example a pseudo-header sum.
+It applies to the frame in progress, or to the next one if it comes between frames or with a frame's last beat, and it must come before the beat that holds the range's first byte.
+The words are summed on the frame's even-offset grid.
+A range that starts at an odd byte gets its result byte-swapped, which equals the sum paired from the range's first byte, because ones'-complement addition is independent of byte order.
+\sig{done} comes one cycle after the beat holding the range's last byte, with the folded \sig{sum} and the field value \sig{csum}, which is $\sim\mathrm{sum}$.
+\file{tb/l2\_pkt/test\_csum16.py} checks 430 ranges at every alignment against \file{tb/lib/csum.py}, with 30 picked so that the fold carries, which random data rarely does.
+
+\module{csum\_incr} updates a checksum for changed words without summing again.
+It implements RFC 1624 equation 3,
+\[
+  HC' = \sim\!\bigl(\sim\!HC + \textstyle\sum \sim m + \sum m'\bigr),
+\]
+where $m$ are the old words and $m'$ the new ones.
+It is combinational (latency 0) over $N$ words.
+Equation 3 matters because the older equation 2 can turn a checksum into \texttt{0x0000} by mistake.
+The test uses 3,000 updates of one and four words, including unchanged words and all-ones and nearly-zero data.
+
+\subsection{\module{field\_stamp}: overwriting a frame as it passes}\label{sec:net-stamp}
+
+The hardware builds an order from a template frame that the host prepared, and overwrites a few fields: SEQ, ACK, the IP ID and the Order Token.
+Each overwrite changes a checksum, and the checksum bytes can come before the changed bytes, as the TCP checksum (byte 50) comes before an OUCH token (byte 58).
+\module{field\_stamp} (\file{rtl/l2\_pkt/field\_stamp.sv}) handles that by working out the change early.
+
+It stamps up to four fields (offset from byte 8, width 1 to 16 bytes) and fixes up to two checksums.
+The values come with the frame and are taken with its first beat: \sig{new\_value}, what to write; \sig{old\_value}, what the frame holds there (zeros for a template built with a partial checksum); and \sig{stamp\_en}, which fields to stamp.
+Each checksum's change, $\sum \mathrm{new} + \sum \sim\mathrm{old}$ (RFC 1624), is worked out by the cycle after the first beat.
+The stream passes through with \sig{tready} honoured and no added cycle: the latency is 0, \sig{s\_axis\_tready} equals \sig{m\_axis\_tready}, and only stamped bytes and their checksums change.
+A field that covers only part of a 16-bit word, at an odd distance from the checksum's start or of odd width, takes that word out with its full 16-bit complement.
+
+Packed parameters set the layout: field offsets and widths, checksum offsets, range starts, and the fields each checksum covers.
+The test builds TCP order frames with scapy, stamps random fields under random back-pressure, and requires every output frame to equal scapy's own rebuild, checksums included.
+A second layout with fields at odd distances and odd widths is checked against the Python checksum.
+
+\subsection{\module{tpl\_emit} and \module{ascii\_counter}}
+
+\module{tpl\_emit} streams a host-built frame from template memory when \sig{fire} arrives.
+Templates live in block RAM: \texttt{SLOTS} slots of \texttt{SLOT\_WORDS} 64-bit words, each with a length, written by the host.
+\sig{tvalid} and word 0 arrive in the cycle after \sig{fire}, straight from the block RAM's output register.
+That is the ``fire and word 0 in one register'' step of the latency budget (\file{docs/packet.md}).
+The words follow with no gap to \sig{tlast}, as the transmit mux \module{line\_mux} requires, and \sig{tkeep} on the last beat comes from the length.
+On back-pressure the RAM is simply not read, so its output holds.
+Up to four stamp-list entries accompany \sig{fire} and are overwritten as their bytes pass.
+A \sig{fire} while busy, or for a slot of length 0 or longer than a slot, is refused and pulses \sig{rejected}.
+
+\module{ascii\_counter} keeps the OUCH Order Token as \texttt{DIGITS} ASCII digits (14 for an OUCH token), decimal or upper-case hex, and supplies the token's contribution to the TCP checksum.
+\sig{sum} is the ones'-complement sum of the digits on the checksum grid, which the FPGA adds to the template's partial checksum.
+\sig{delta} is the change from the previous value, for a frame that already carries the old token: the checksum becomes $\sim(\sim HC + \mathrm{delta})$.
+The step's carry chain, the digit sum and the delta do not fit one 161~MHz cycle at 14 digits.
+So the module computes them in the cycles after a change: \sig{ascii} changes one cycle after \sig{inc} or \sig{load}, and \sig{sum}, \sig{delta} and \sig{ready} follow two cycles after that.
+A token steps once per order, so \sig{inc} at most every third cycle costs nothing.
+The counter wraps to zero and sets \sig{wrapped}, which is sticky, when it steps past the highest value, because a token would then repeat.
+\file{tb/l2\_pkt/test\_ascii\_counter.py} runs 14 decimal digits, 6 hex, 1 decimal and 3 hex at both grid parities with 1,500 random steps and loads each, and checks \sig{ready} exactly three cycles later.
+
+\section{Hardware-built segments and a kernel TCP peer}\label{sec:net-handoff}
+
+The exchange's TCP stack knows nothing about this project.
+It treats a segment from the card like one from any other client, and it drops one that does not fit: a wrong checksum, a sequence number that is not the next one expected, or an acknowledgement it does not accept.
+Everything in the order path therefore comes down to keeping a few numbers right: SEQ, ACK, the IP ID, the two checksums and the Order Token.
+The card does not run TCP.
+The host does everything that needs judgement, and the card does only arithmetic.
+
+\begin{enumerate}
+\item The host runs ARP, the handshake and the SoupBinTCP login through \module{TcpClient} (\file{sw/flow/tcp.py}).
+\item When everything sent has been acknowledged, \texttt{give\_to\_fpga} writes the connection's state into a card flow: its 4-tuple, the next SEQ (\texttt{snd\_nxt}), the ACK (\texttt{rcv\_nxt}), the IP ID and the counter.
+It refuses to hand over a connection that has unacknowledged data.
+\item From then on the card owns SEQ, the IP ID and the counter.
+Each frame it sends advances them: SEQ by the payload length (plus one for SYN or FIN), the IP ID by one, and the counter by one if the frame carried the token.
+A frame that ended in error, was poisoned or was cut by pre-emption changes nothing, so the stream has no gap and no duplicate.
+\item The host keeps receiving.
+It reads each ACK and updates the flow's ACK, the only field the host may write while the card owns the flow.
+It sends its own pure ACKs through the card's stamp, because only the card knows SEQ.
+\item \texttt{take\_back} reads the final SEQ, IP ID and token, and the host resumes the connection from them.
+\end{enumerate}
+
+\Cref{ch:t2t} describes the flow table, the stamper and the trigger.
+Two points matter for protocol correctness, and both are TCP facts.
+
+\paragraph{The peer cannot tell the difference.}
+A TCP segment is valid if its fields are consistent, whoever wrote them.
+The kernel peer checks the checksums, the 4-tuple, and that the sequence number is the one it expects.
+A frame built from a template, with SEQ, ACK, IP ID and token overwritten and both checksums corrected by \module{field\_stamp}, equals byte for byte what \texttt{build\_segment} would have produced for those values.
+The flow-stamper test checks this against scapy for 400 frames (\file{docs/flow.md}).
+
+\paragraph{A stale ACK is harmless, a wrong SEQ is not.}
+The acknowledgement the card sends is the last one the host wrote.
+If it is behind the true value, the peer simply sees a duplicate acknowledgement.
+A wrong SEQ leaves a hole or an overlap in the peer's byte stream.
+That is why only the card advances SEQ, once per frame that reached the wire whole, and why the host's updates are limited to ACK.
+\texttt{TcpClient.\_acked} follows the same rule on the host: when the card owns the connection, an incoming acknowledgement moves \texttt{snd\_una} only forward, by the comparison of \cref{lst:net-seqlt}, because an old ACK arriving late says nothing new.
+
+The flow stamper also protects the peer.
+It poisons a frame, with a bad FCS so that the peer's NIC drops it and the flow does not advance, if its 4-tuple is not the flow's, if it has IPv4 or TCP options, or if it asks for a token but its message type is not the configured one.
+The flow table, the stamper and the full order path are described and tested in \cref{ch:t2t} and \cref{ch:verif}.
+A captured handshake and an order frame are decoded in \cref{ch:captures}.

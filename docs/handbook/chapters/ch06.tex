@@ -1,0 +1,1477 @@
+\chapter{The NIC: line side, rings and registers}\label{ch:nic}
+
+The previous chapters described how bytes become Ethernet frames and how those frames carry IP, UDP, TCP and the exchange protocols.
+This chapter describes the block that sits between the transceivers and the host: the two-port network interface card that the rest of the design builds on.
+It receives every frame from either SFP cage, decides which frames go to the host and which go to the hot path, and sends the frames that the host or the hot path hands over.
+It also owns the registers, the address map of the host bus, and the traffic counters.
+
+The reader should be comfortable with AXI4-Stream and with clock domain crossings.
+Everything that is specific to Ethernet is explained where it first appears.
+The top of the NIC is \module{nic\_\allowbreak{}core}, with one instance of \module{nic\_\allowbreak{}port} per cage and a few shared blocks.
+\Cref{sec:nic-arch} gives the overall structure, \cref{sec:nic-ts,sec:nic-classify,sec:nic-ring-rx} follow a frame from the wire to host memory, \cref{sec:nic-ring-tx,sec:nic-mux} follow a frame the other way, and the remaining sections cover the counters, the clock crossings, the bus and the registers.
+
+\section{Architecture}\label{sec:nic-arch}
+
+\subsection{What a NIC does for software}
+
+A network interface card gives software a way to send and receive frames without knowing about the line.
+On a PC the card reads descriptors from a queue in host memory, copies frames by DMA, and raises an interrupt.
+This design inverts the arrangement.
+The frame buffers live in block RAM on the FPGA, and the host reaches them through a 32-bit memory-mapped bus.
+The host polls two small indices per ring and copies frames in and out with ordinary reads and writes.
+Nothing on the card interrupts the host and nothing on the card reads host memory.
+
+\begin{primer}[Rings, head and tail]
+A ring buffer is a fixed array of slots used as a queue.
+One side, the producer, writes slots and advances a \emph{head} index.
+The other side, the consumer, reads slots and advances a \emph{tail} index.
+The queue is empty when head equals tail.
+It is full when head is one lap ahead of tail.
+To tell the two cases apart, the indices here count to twice the number of slots: with 64 slots they wrap at 128, so head minus tail is 0 when empty and 64 when full.
+Each index has exactly one writer, so the two sides never need a lock.
+\end{primer}
+
+\subsection{The two ports}
+
+The card has two SFP cages.
+The NIC treats them identically; \sig{PORT} is a parameter of \module{nic\_\allowbreak{}port} that ends up in the received frame header.
+A port has these parts:
+\begin{itemize}[nosep]
+\item the low-latency MAC and PCS (\module{eth\_\allowbreak{}mac\_\allowbreak{}pcs\_\allowbreak{}ll}), described in \cref{ch:phy,ch:mac};
+\item a receive timestamp (\module{line\_\allowbreak{}ts}) and a receive classifier (\module{line\_\allowbreak{}demux});
+\item a receive ring (\module{host\_\allowbreak{}pkt\_\allowbreak{}rx}) and a transmit ring (\module{host\_\allowbreak{}pkt\_\allowbreak{}tx}), each of 64 slots of 2~KB;
+\item a transmit mux (\module{line\_\allowbreak{}mux}) with two inputs, the hot path and the host ring;
+\item traffic counters (\module{port\_\allowbreak{}stats}) and a clock crossing for them (\module{cdc\_\allowbreak{}snapshot}).
+\end{itemize}
+\module{nic\_\allowbreak{}core} instantiates two ports, the register block, the host bus decode, the time base, and the reset handshake for the rings.
+Port 0 optionally carries a flow table and a stamper for TCP order flows (\cref{ch:t2t}); this chapter treats that block as a pass-through.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch06-arch}
+\caption{The structure of \module{nic\_\allowbreak{}core}. Arrows show the bus, the settings and the time base; the SFP side carries frames.}\label{fig:nic-arch}
+\end{figure}
+
+\Cref{fig:nic-arch} shows the structure.
+The host bus enters at the top, runs in \sig{host\_\allowbreak{}clk}, and is cut into nine windows.
+Window 0 holds the register block and the SYSMON window.
+The other eight are the ring windows, four per port.
+The frame datapath runs in \sig{clk}, the 161.13~MHz clock of the 10GBASE-R transmit path (6.206~ns a cycle, \file{docs/\allowbreak{}mac.md}).
+The receive side of the MAC runs in the transceiver's recovered clock and crosses into \sig{clk} inside \module{eth\_\allowbreak{}mac\_\allowbreak{}pcs\_\allowbreak{}ll} (\cref{ch:mac}).
+Everything in this chapter after that crossing is in \sig{clk}, except the host side of the rings and the registers, which run in \sig{host\_\allowbreak{}clk}.
+
+\begin{table}[ht]
+\centering
+\caption{Clocks in the NIC.}\label{tab:nic-clocks}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+Clock & Rate & Used by \\
+\midrule
+\sig{clk} & 161.13 MHz & the frame datapath after the MAC's receive crossing: \module{line\_\allowbreak{}ts}, \module{line\_\allowbreak{}demux}, \module{line\_\allowbreak{}mux}, the line side of the rings, \module{port\_\allowbreak{}stats}, \module{ts\_\allowbreak{}counter} \\
+\sig{rx\_\allowbreak{}clk} & recovered, per port & the MAC's receive side up to its crossing FIFO \\
+\sig{host\_\allowbreak{}clk} & 100 MHz (JTAG top) or 250 MHz (PCIe top) & the AXI4-Lite bus, \module{nic\_\allowbreak{}csr}, the host side of the rings and the DRP \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The host clock is the system clock of the JTAG build (\module{top\_\allowbreak{}nic}) and the AXI clock of the XDMA endpoint in the PCIe build (\module{top\_\allowbreak{}nic\_\allowbreak{}pcie}), as \file{docs/\allowbreak{}nic.md} states.
+The NIC does not care which, because every crossing in it is built for two unrelated clocks.
+
+\subsection{The hot path ports}
+
+The hot path is the part of the design that reacts to a market data frame with an order frame in as few cycles as possible (\cref{ch:t2t}).
+The NIC gives it two ports per cage.
+\sig{hot\_\allowbreak{}rx\_\allowbreak{}*} is a frame stream out of the classifier for frames whose match entry selects sink 1.
+\sig{hot\_\allowbreak{}tx\_\allowbreak{}*} is a frame input into the transmit mux, with an early start strobe (\sig{hot\_\allowbreak{}tx\_\allowbreak{}tstart}) so that the start block can leave one cycle before the first data beat is ready.
+The NIC treats these as ordinary stream ports, so a design without a hot path ties them off.
+
+\subsection{Pipeline summary}
+
+\Cref{tab:nic-latency} lists the modules on a frame's way with the latency in clock cycles that each module header states.
+A cycle is 6.206~ns.
+\begin{table}[ht]
+\centering
+\caption{Latency of the NIC's modules, in \sig{clk} cycles unless noted. Sources are the module headers, which the tests check.}\label{tab:nic-latency}
+\begin{tabularx}{\textwidth}{@{}p{3.3cm}p{5.2cm}X@{}}
+\toprule
+Module & Latency & Notes \\
+\midrule
+\module{line\_\allowbreak{}ts} & 0 & stamp is combinational with the first beat \\
+\module{eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs} & beat $k$ out 1 cycle after beat $k+1$ arrives; last beat 3 cycles after the input's & holds the last beat for the FCS verdict \\
+\module{line\_\allowbreak{}hdr\_\allowbreak{}fields} & 1 after the beat with byte 37; 2 after the last beat of a shorter frame & \sig{done} pulses once per frame \\
+\module{line\_\allowbreak{}match\_\allowbreak{}entry} & 0 & combinational \\
+\module{line\_\allowbreak{}demux} & first beat out 6 cycles after the first beat in (2 after the beat with byte 37) & then one beat per cycle; not on the hot path \\
+\module{ring\_\allowbreak{}writer} & words reach the RAM in the cycle they arrive & \sig{head} moves with the last word \\
+\module{host\_\allowbreak{}pkt\_\allowbreak{}rx} & readable about 4 \sig{host\_\allowbreak{}clk} cycles after the last beat & host read returns 1 cycle after the enable \\
+\module{ring\_\allowbreak{}reader} & first beat 4 cycles after \sig{head} moves past the record & \\
+\module{host\_\allowbreak{}pkt\_\allowbreak{}tx} & first beat about 10 \sig{clk} cycles after \sig{host\_\allowbreak{}head} moves & includes the index crossing \\
+\module{line\_\allowbreak{}mux} & 1 (register stage) & a cut adds about 4 cycles before the hot frame \\
+\module{line\_\allowbreak{}mux\_\allowbreak{}arb} & 0 & the idle grant is combinational \\
+\module{line\_\allowbreak{}preempt} & done 1 cycle after the dummy beat; 2 after start if the sink never started & \\
+\module{port\_\allowbreak{}stats} & a beat is counted 1 cycle after it passes & taps only \\
+\module{cdc\_\allowbreak{}snapshot} & at most about $2\cdot\mathrm{STAGES}+2$ cycles of the slower clock & \\
+\module{csr\_\allowbreak{}axil} & read: \sig{rvalid} 2 cycles after the AR handshake & write: B 1 cycle after the register write \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Receive timestamps}\label{sec:nic-ts}
+
+\subsection{The time base}
+
+Every received frame carries the time its start block arrived.
+The time base is \module{ts\_\allowbreak{}counter}, a 64-bit counter that increments every \sig{clk} cycle.
+At 161.13~MHz a 64-bit count lasts about 3600 years before it wraps, so software never handles a wrap.
+Software converts a stamp to time by multiplying by 6.206~ns.
+Because the unit is a whole clock cycle, no fractional step is needed.
+One \module{ts\_\allowbreak{}counter} lives in \module{nic\_\allowbreak{}core}, and its \sig{now} output goes to both ports so that frames on the two cages share a time axis.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The time base counter]The time base counter (\file{rtl/\allowbreak{}l3\_\allowbreak{}infra/\allowbreak{}ts\_\allowbreak{}counter.sv})},label=lst:nic-tscounter]
+    always_ff @(posedge clk) begin
+        count <= load ? load_value : count + WIDTH'(1);
+        if (snap) snap_value <= count;
+        if (rst) begin
+            count      <= '0;
+            snap_value <= '0;
+        end
+    end
+\end{lstlisting}
+
+The counter has a \sig{load} input to set it and a \sig{snap} input to capture it.
+\module{nic\_\allowbreak{}core} ties both off, so the count starts at 0 on the line reset and runs.
+A stamp therefore counts cycles since the last line reset and is comparable only within one run of the line clock.
+
+\subsection{Stamping at the start block}
+
+A stamp taken when the first data beat leaves the MAC would be late and would depend on the frame's alignment inside the 64-bit word.
+The start block, the 66-bit block that carries the start control character and the first bytes of the preamble, arrives before the first data beat and has a fixed relation to the wire.
+The MAC exports a one-cycle pulse, \sig{sof}, in the cycle that it recognizes a start block.
+\module{line\_\allowbreak{}ts} remembers \sig{now} at the last \sig{sof} pulse, and presents it as the frame's stamp when the first data beat appears.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch06-ts}
+\caption{\module{line\_\allowbreak{}ts} with \sig{USE\_\allowbreak{}MARK} set. \sig{mark} (the MAC's \sig{sof}) falls in cycle 3; the first data beat comes in cycle 5. The frame's stamp is 103, the value of \sig{now} in the \sig{mark} cycle.}\label{fig:nic-ts}
+\end{figure}
+
+\Cref{fig:nic-ts} shows the behaviour, and \cref{lst:nic-linets} shows the logic.
+The stamp is \sig{now} when \sig{mark} and the first beat coincide, and the registered \sig{marked} otherwise.
+\sig{held} keeps the stamp for the remaining beats of the frame.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The stamping logic of line\_ts]The stamping logic of \module{line\_\allowbreak{}ts} (\file{rtl/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}ts.sv})},label=lst:nic-linets]
+    logic            in_frame;
+    logic [TS_W-1:0] marked, held;
+
+    wire beat = tvalid && tready;
+    wire [TS_W-1:0] stamp = USE_MARK && !mark ? marked : now;  // a mark with the first beat: now
+
+    assign first  = tvalid && !in_frame;
+    assign ts_sof = first ? stamp : held;
+
+    always_ff @(posedge clk) begin
+        if (mark) marked <= now;
+        if (beat) begin
+            in_frame <= !tlast;
+            if (!in_frame) held <= stamp;
+        end
+        if (rst) in_frame <= 1'b0;
+    end
+\end{lstlisting}
+
+The module needs one start event per frame, and the event must come after the previous frame's first beat and no later than the frame's own first beat.
+The receive MAC meets this.
+With \sig{USE\_\allowbreak{}MARK} cleared the stamp is simply \sig{now} at the first beat, which suits a stream that has no start event.
+
+\module{nic\_\allowbreak{}port} instantiates \module{line\_\allowbreak{}ts} on the MAC's receive stream with \sig{tready} tied high, because the MAC output has no back-pressure.
+The stamp must then reach the classifier's output together with its frame.
+Between the MAC and the classifier sits the FCS strip, which delays each frame, so the stamp is queued in a four-entry FIFO (\sig{stamps\_\allowbreak{}i}) when the MAC's first beat appears and popped when the strip's first output beat appears.
+The strip keeps frames in order and one to one, so a FIFO pairs them correctly.
+If the FIFO ever overflowed, \sig{stamps\_\allowbreak{}lost} would latch, and it reaches the host as \reg{demux\_\allowbreak{}overflow} in the status register.
+
+\section{Classifying received frames}\label{sec:nic-classify}
+
+\subsection{What the classifier decides}
+
+A frame that arrives on a cage has one of three fates.
+It goes to the host ring, to the hot output, or to both.
+The decision uses a handful of header fields and a small table of match entries, four per port.
+The default is the host: a frame that no entry matches goes to the host ring, and with every entry disabled, which is the reset state, the NIC delivers everything to the host.
+This default makes the card behave as an ordinary NIC until software installs entries.
+
+\begin{primer}[Header fields the classifier reads]
+An Ethernet II frame starts with the 6-byte destination MAC address, the 6-byte source MAC address, and a 2-byte \emph{ethertype}; 0x0800 means that an IPv4 packet follows.
+The IPv4 header begins at byte 14.
+Its first byte holds the version (4) and the header length in 32-bit words (5 when there are no options).
+Byte 20 and 21 hold the flags and the fragment offset; byte 23 is the protocol, 6 for TCP and 17 for UDP; bytes 30 to 33 are the destination address.
+With no IP options the UDP or TCP header starts at byte 34, and its destination port is at bytes 36 and 37.
+\Cref{ch:net} gives the full layouts.
+\end{primer}
+
+\subsection{Capturing the fields}
+
+The datapath is 64 bits wide, so a frame arrives eight bytes a cycle, byte 0 in bits 7:0 of beat 0.
+\module{line\_\allowbreak{}hdr\_\allowbreak{}fields} captures the fields as the first five beats pass.
+All the bytes it needs, up to the destination port, are in the first 38 bytes, which is five beats.
+
+\begin{figure}[ht]
+\centering
+\begin{bytefield}[bitwidth=2.6em,leftcurlyspace=2pt]{8}
+\bitheader[endianness=little]{0-7} \\
+\begin{leftwordgroup}{beat 0}
+\bitbox{6}[bgcolor=green!20]{dst MAC (0--5)} & \bitbox{2}{src MAC}
+\end{leftwordgroup}\\
+\begin{leftwordgroup}{beat 1}
+\bitbox{4}{src MAC (8--11)} & \bitbox{2}[bgcolor=green!20]{ethertype} & \bitbox{1}[bgcolor=green!20]{\scriptsize ver} & \bitbox{1}{TOS}
+\end{leftwordgroup}\\
+\begin{leftwordgroup}{beat 2}
+\bitbox{2}{total len} & \bitbox{2}{ident} & \bitbox{2}[bgcolor=green!20]{flags, frag} & \bitbox{1}{TTL} & \bitbox{1}[bgcolor=green!20]{\scriptsize proto}
+\end{leftwordgroup}\\
+\begin{leftwordgroup}{beat 3}
+\bitbox{2}{hdr csum} & \bitbox{4}{src IP (26--29)} & \bitbox{2}[bgcolor=green!20]{dst IP hi}
+\end{leftwordgroup}\\
+\begin{leftwordgroup}{beat 4}
+\bitbox{2}[bgcolor=green!20]{dst IP lo} & \bitbox{2}{src port} & \bitbox{2}[bgcolor=green!20]{dst port} & \bitbox{2}{UDP len}
+\end{leftwordgroup}
+\end{bytefield}
+\caption{The first five 64-bit beats of an untagged Ethernet II, IPv4, UDP frame. Columns are byte lanes numbered from the left; the row is one beat. The shaded bytes are captured by \module{line\_\allowbreak{}hdr\_\allowbreak{}fields}.}\label{fig:nic-hdrbeats}
+\end{figure}
+
+\Cref{fig:nic-hdrbeats} shows which bytes matter.
+The header of the module states the rules.
+The IPv4 fields exist only if the ethertype is 0x0800 and the version nibble is 4.
+The UDP or TCP destination port exists only if, in addition, the header length is 5 words, the fragment offset is 0, and the protocol is TCP or UDP.
+A frame that ends before byte 33 has no IPv4 fields, and one that ends before byte 37 has no port.
+\texttt{tkeep} on beat 4 decides this: byte 33 is lane 1 and byte 37 is lane 5.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The capture state machine of line\_hdr\_fields]The capture state machine of \module{line\_\allowbreak{}hdr\_\allowbreak{}fields} (\file{rtl/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}hdr\_\allowbreak{}fields.sv})},label=lst:nic-hdrfields]
+    always_ff @(posedge clk) begin
+        done      <= short_end;
+        short_end <= 1'b0;
+        if (short_end) begin
+            fields   <= '{dst_mac: dst_mac, ethertype: ethertype, default: '0};
+            is_ipv4  <= 1'b0;
+            has_port <= 1'b0;
+        end
+        if (tvalid) begin
+            if (beat != 3'd5) beat <= beat + 1'b1;
+            case (beat)
+                3'd0: begin
+                    dst_mac     <= {lane(tdata, 0), lane(tdata, 1), lane(tdata, 2),
+                                    lane(tdata, 3), lane(tdata, 4), lane(tdata, 5)};
+                    ethertype   <= '0;
+                    ver_ihl     <= '0;
+                end
+                3'd1: begin
+                    ethertype   <= {lane(tdata, 4), lane(tdata, 5)};
+                    ver_ihl     <= lane(tdata, 6);
+                end
+                3'd2: begin
+                    frag_offset <= {tdata[32 +: 5], lane(tdata, 5)};  // byte 20, low 5 bits
+                    ip_proto    <= lane(tdata, 7);
+                end
+                3'd3: dst_ip_high <= {lane(tdata, 6), lane(tdata, 7)};
+                3'd4: begin
+                    fields   <= '{dst_mac: dst_mac, ethertype: ethertype, ip_proto: ip_proto,
+                                 dst_ip: {dst_ip_high, lane(tdata, 0), lane(tdata, 1)},
+                                 dst_port: {lane(tdata, 4), lane(tdata, 5)}};
+                    is_ipv4  <= ipv4_frame && tkeep[1];
+                    has_port <= ipv4_frame && tkeep[5] && ver_ihl[3:0] == 4'd5 && frag_offset == '0
+                             && (ip_proto == PROTO_TCP || ip_proto == PROTO_UDP);
+                    done     <= 1'b1;
+                end
+                default: ;
+            endcase
+            if (tlast) begin
+                beat      <= '0;
+                short_end <= beat < 3'd4;
+            end
+        end
+        if (rst) begin
+            beat      <= '0;
+            done      <= 1'b0;
+            short_end <= 1'b0;
+        end
+    end
+\end{lstlisting}
+
+A counter \sig{beat} counts from 0 and saturates at 5.
+Beats 0 to 4 each latch the bytes that fall in them.
+On beat 4 the \sig{fields} register is loaded as a whole and \sig{done} is set for one cycle.
+That is one cycle after the beat that holds byte 37, which is the first moment all fields are known.
+A frame of fewer than five beats never reaches beat 4, so \sig{short\_\allowbreak{}end} fires instead: two cycles after its last beat the module loads the fields it has, clears \sig{is\_\allowbreak{}ipv4} and \sig{has\_\allowbreak{}port}, and pulses \sig{done}.
+Sending \sig{done} for every frame, long or short, keeps the downstream bookkeeping in step: every frame produces exactly one decision.
+The test \file{tb/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}test\_\allowbreak{}line\_\allowbreak{}hdr\_\allowbreak{}fields.py} sends 300 random frames with input gaps, checks that \sig{done} comes once per frame at exactly the stated latency, and compares every field and both flags with a Python parser; the mix covers non-IP frames, IPv4 frames without a port, and IPv4 frames with one.
+
+\subsection{One match entry}
+
+An entry has a value and a mask for each of five fields: destination MAC, ethertype, IP protocol, destination IP and destination port.
+Software sees them as registers (\cref{sec:nic-regs}); inside the NIC they are the packed struct in \module{line\_\allowbreak{}pkg}.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[Match table types]Match table types (\file{rtl/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}pkg.sv})},label=lst:nic-linepkg]
+    // Header fields, in network byte order (the first byte on the wire is the most significant).
+    typedef struct packed {
+        logic [47:0] dst_mac;
+        logic [15:0] ethertype;
+        logic [7:0]  ip_proto;   // IPv4 frames only
+        logic [31:0] dst_ip;     // IPv4 frames only
+        logic [15:0] dst_port;   // UDP and TCP over IPv4 with no options, first fragment only
+    } hdr_fields_t;
+
+    // What an entry matches: a field compares equal where its mask bit is set,
+    // (field ^ value) & mask == 0. A zero mask matches anything, including frames the field
+    // doesn't exist in.
+    typedef struct packed {
+        logic        enable;
+        hdr_fields_t value;
+        hdr_fields_t mask;
+    } match_key_t;
+
+    // One entry of the match table: its key and where a matching frame goes.
+    typedef struct packed {
+        match_key_t           key;
+        logic [MAX_SINKS-1:0] sinks;
+        logic                 mirror;  // also send a matching frame to the host sink
+    } match_entry_t;
+\end{lstlisting}
+
+A field matches when every bit that the mask selects is equal: $(\mathit{field}\oplus\mathit{value})\mathbin{\&}\mathit{mask}=0$.
+A mask of zero therefore matches anything.
+This is the usual ternary-match rule that a TCAM implements, here evaluated for each entry in parallel with XOR and AND gates.
+The one extra rule is about fields the frame does not have.
+An IPv4 field of a frame that is not IPv4 does not exist, so an entry that asks to compare it (a non-zero mask) does not match.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[line\_match\_entry, one key against the captured fields]\module{line\_\allowbreak{}match\_\allowbreak{}entry}, one key against the captured fields (\file{rtl/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}match\_\allowbreak{}entry.sv})},label=lst:nic-matchentry]
+    // A field differs from the entry's value where a mask bit is set.
+    wire mac_diff   = |((fields.dst_mac   ^ key.value.dst_mac)   & key.mask.dst_mac);
+    wire type_diff  = |((fields.ethertype ^ key.value.ethertype) & key.mask.ethertype);
+    wire proto_diff = |((fields.ip_proto  ^ key.value.ip_proto)  & key.mask.ip_proto);
+    wire ip_diff    = |((fields.dst_ip    ^ key.value.dst_ip)    & key.mask.dst_ip);
+    wire port_diff  = |((fields.dst_port  ^ key.value.dst_port)  & key.mask.dst_port);
+
+    // Fields the frame doesn't have match only a zero mask.
+    wire proto_ok = key.mask.ip_proto == '0 || (is_ipv4 && !proto_diff);
+    wire ip_ok    = key.mask.dst_ip   == '0 || (is_ipv4 && !ip_diff);
+    wire port_ok  = key.mask.dst_port == '0 || (has_port && !port_diff);
+
+    assign match = key.enable && !mac_diff && !type_diff && proto_ok && ip_ok && port_ok;
+\end{lstlisting}
+
+\module{line\_\allowbreak{}match\_\allowbreak{}entry} is purely combinational, so it adds no cycle of its own: the match is valid in the same cycle as \sig{done}.
+Its test compares the RTL with a Python model of the classifier (\file{sw/\allowbreak{}hal/\allowbreak{}match.py}) on keys that agree with a real frame on some fields and differ on others.
+
+\paragraph{A worked entry.}
+The feed handler wants the market data of the lab profile, which is UDP multicast to 239.1.1.1 port 31001 (\file{docs/\allowbreak{}ports.md}), to go to the hot output and also to the host.
+The function \texttt{feed\_\allowbreak{}entry} in \file{sw/\allowbreak{}pktio/\allowbreak{}feed.py} builds it.
+It compares the protocol (17), the destination IP (0xEF010101) and the destination port (0x7919), and ignores the MAC and the ethertype.
+Because the IP and port fields exist only for IPv4 over UDP or TCP without options, the entry cannot match another kind of frame by accident.
+\Cref{tab:nic-feedentry} lists the register values that \texttt{Nic.set\_\allowbreak{}match} writes for entry 0 of port 0; offsets are in \cref{app:regs}.
+\begin{table}[ht]
+\centering
+\caption{The feed entry as programmed into entry 0 of port 0.}\label{tab:nic-feedentry}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Register & Offset & Value & Meaning \\
+\midrule
+\reg{match\_\allowbreak{}ctrl} & \hex{100} & \hex{203} & enable, mirror, sinks = 2 (hot) \\
+\reg{match\_\allowbreak{}mac\_\allowbreak{}lo} & \hex{104} & \hex{00000000} & MAC value unused \\
+\reg{match\_\allowbreak{}mac\_\allowbreak{}hi} & \hex{108} & \hex{00000000} & MAC and ethertype value unused \\
+\reg{match\_\allowbreak{}ip} & \hex{10C} & \hex{EF010101} & 239.1.1.1 \\
+\reg{match\_\allowbreak{}l4} & \hex{110} & \hex{79190011} & port 31001, protocol 17 \\
+\reg{mask\_\allowbreak{}mac\_\allowbreak{}lo} & \hex{114} & \hex{00000000} & MAC not compared \\
+\reg{mask\_\allowbreak{}mac\_\allowbreak{}hi} & \hex{118} & \hex{00000000} & MAC, ethertype not compared \\
+\reg{mask\_\allowbreak{}ip} & \hex{11C} & \hex{FFFFFFFF} & all 32 bits \\
+\reg{mask\_\allowbreak{}l4} & \hex{120} & \hex{FFFF00FF} & port and protocol \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The demultiplexer}
+
+\module{line\_\allowbreak{}demux} puts the pieces together.
+It owns one \module{line\_\allowbreak{}hdr\_\allowbreak{}fields}, one \module{line\_\allowbreak{}match\_\allowbreak{}entry} per table entry, and two FIFOs.
+The decision for a frame is made after beat 4, but the frame's first beat has already passed.
+So the first stage holds the beats back until the decision is known.
+
+\Cref{lst:nic-demuxroute} shows the choice.
+The loop runs from the highest entry down to entry 0, so that the lowest numbered matching entry overwrites the others.
+The route is the entry's sink set, plus the host sink if the mirror bit is set.
+If no entry hits, the default is the host sink alone.
+An entry that matches with no sinks and no mirror drops the frame, which is how software blocks a kind of traffic.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The priority choice in line\_demux]The priority choice in \module{line\_\allowbreak{}demux} (\file{rtl/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}demux.sv})},label=lst:nic-demuxroute]
+    logic [SINKS-1:0] route;
+    logic [CW-1:0]    route_class;
+    always_comb begin
+        route       = SINKS'(1) << HOST_SINK;
+        route_class = CW'(ENTRIES);
+        for (int e = ENTRIES - 1; e >= 0; e--) begin
+            if (hit[e]) begin
+                route       = entries[e].sinks[SINKS-1:0] | (SINKS'(entries[e].mirror) << HOST_SINK);
+                route_class = CW'(e);
+            end
+        end
+    end
+\end{lstlisting}
+
+Three FIFOs keep order.
+\begin{itemize}[nosep]
+\item \sig{beats\_\allowbreak{}i} holds every beat of every frame (74 bits: data, \sig{tkeep}, \sig{tlast}, \sig{tuser}) with a depth of 16 beats.
+\item \sig{decisions\_\allowbreak{}i} holds one entry per frame: its route, its matching class and its metadata (the 64-bit receive stamp for \module{nic\_\allowbreak{}port}).
+\item \sig{metas\_\allowbreak{}i} queues each frame's metadata when its first beat arrives, so that a decision that arrives after the next frame has started still gets the right metadata.
+\end{itemize}
+The output pops a beat when it has one and either it is inside a frame or a decision is waiting for the next frame.
+The first beat of a frame waits for its decision; the rest follow at one beat per cycle.
+The \sig{m\_\allowbreak{}axis\_\allowbreak{}tvalid} output is a vector with one bit per sink, so a frame sent to two sinks presents the same data to both in the same cycles.
+There is no back-pressure: both sinks must always accept.
+The ring writer does, because it drops a frame it cannot store.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[Releasing a frame once its decision exists]Releasing a frame once its decision exists (\file{rtl/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}demux.sv})},label=lst:nic-demuxpop]
+    // A frame's first beat waits for its decision; the rest follow at one beat per cycle.
+    assign pop = !beat_empty && (out_frame || !dec_empty);
+
+    wire              head_last = beat_head[1];
+    wire [SINKS-1:0]  head_route = out_frame ? frame_route : dec_head[CW +: SINKS];
+
+    always_ff @(posedge clk) begin
+        m_axis_tvalid <= pop ? head_route : '0;
+        {m_axis_tdata, m_axis_tkeep, m_axis_tlast, m_axis_tuser} <= beat_head;
+        if (take_decision) begin
+            frame_route <= dec_head[CW +: SINKS];
+            m_class     <= dec_head[CW-1:0];
+            m_meta      <= dec_head[CW + SINKS +: META_W];
+        end
+        if (pop) out_frame <= !head_last;
+        if (beat_overflow || dec_overflow || meta_overflow) overflow <= 1'b1;
+        if (rst) begin
+            m_axis_tvalid <= '0;
+            out_frame     <= 1'b0;
+            overflow      <= 1'b0;
+        end
+    end
+\end{lstlisting}
+
+\paragraph{Latency.}
+The first beat leaves 2 cycles after the beat that holds byte 37, or 6 cycles after the first beat in if the input has no gaps.
+The test \texttt{latency\_\allowbreak{}from\_\allowbreak{}the\_\allowbreak{}first\_\allowbreak{}beat} asserts exactly 6.
+The hot output carries the same delay.
+The module header marks the classifier as not on the hot path, because the latency-critical trigger of \cref{ch:t2t} reads the frame from the MAC's early view (\file{docs/\allowbreak{}latency\_\allowbreak{}budget.md}) and does not wait for a classification.
+
+\paragraph{Buffer depth.}
+The input never back-presses, so the buffer could overflow if frames arrived faster than one beat a cycle.
+They cannot, since the stream carries at most one 64-bit beat a cycle, and the buffer drains at the same rate once a frame has its decision.
+\sig{overflow} is sticky in case an assumption fails, and reaches the host as \reg{demux\_\allowbreak{}overflow} in \reg{status}.
+The test \texttt{runts\_\allowbreak{}back\_\allowbreak{}to\_\allowbreak{}back\_\allowbreak{}keep\_\allowbreak{}their\_\allowbreak{}metadata} sends frames shorter than five beats, whose decisions come after the next frame has started, to check that the metadata queue pairs them correctly.
+
+\section{The receive ring}\label{sec:nic-ring-rx}
+
+\subsection{Memory layout and the frame header}
+
+Each port has a receive ring of 64 slots.
+A slot is 2~KB, which is 256 words of 64 bits, and holds one frame of at most 2048 bytes without its FCS.
+The ring has two RAMs.
+The \emph{data RAM} is 64 bits wide and 16\,384 words deep, 128~KB of block RAM, and slot $s$ starts at word $256s$.
+The \emph{header RAM} is 128 bits wide and 64 words deep, built from distributed RAM, and holds one header per slot.
+\Cref{fig:nic-ringmem} shows both.
+Both RAMs are dual-port with independent clocks (\module{ram\_\allowbreak{}dp}): the line side writes in \sig{clk}, the host side reads in \sig{host\_\allowbreak{}clk} through a registered read port, so a read returns one \sig{host\_\allowbreak{}clk} cycle after the enable.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch06-ring}
+\caption{One ring's memory. A frame occupies slot $s$ of the data RAM from its first byte; slot $s$ of the header RAM describes it. The byte offsets are those the host uses inside the ring windows.}\label{fig:nic-ringmem}
+\end{figure}
+
+Bytes of a frame fill each word from the low byte up: byte $i$ of the frame is in word $\lfloor i/8\rfloor$, bits $8(i\bmod 8)+7:8(i\bmod 8)$.
+This is the same lane order as the stream, so the RAM holds the frame exactly as it passed.
+The last word is partly filled when the length is not a multiple of 8, and the header's \texttt{length} says how many bytes count.
+
+The header is defined in \module{host\_\allowbreak{}pkt\_\allowbreak{}pkg} and shared by both directions.
+One side of it is meaningful on receive and the other on transmit.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The ring header, {pkt\_hdr\_t}]The ring header, \texttt{pkt\_\allowbreak{}hdr\_\allowbreak{}t} (\file{rtl/\allowbreak{}l1\_\allowbreak{}host/\allowbreak{}host\_\allowbreak{}pkt\_\allowbreak{}pkg.sv})},label=lst:nic-pkthdr]
+    typedef struct packed {
+        logic [63:0] ts_sof;     // received: time the frame started on the line
+        logic [37:0] reserved;
+        logic        stamp;      // to send: stamp it for its flow, if the card owns the flow
+        logic        ctr;        // to send: it carries the flow's counter (with stamp)
+        logic [3:0]  flow;       // to send: the flow it belongs to (with stamp)
+        logic [1:0]  port;       // received: the line port it came from
+        logic        poison;     // to send: send it with a bad FCS
+        logic        bad;        // received: bad FCS, or cut short
+        logic [15:0] length;     // bytes, FCS not included
+    } pkt_hdr_t;
+\end{lstlisting}
+
+\begin{figure}[ht]
+\centering
+\begin{bytefield}[bitwidth=0.82em]{32}
+\bitheader[endianness=big]{0,15,16,31} \\
+\bitbox{32}{\texttt{ts\_\allowbreak{}sof[63:32]}} \\
+\bitbox{32}{\texttt{ts\_\allowbreak{}sof[31:0]}} \\
+\bitbox{32}{\texttt{reserved[37:6]}} \\
+\bitbox{6}{\scriptsize rsvd} & \bitbox{1}{\tiny st} & \bitbox{1}{\tiny ct} & \bitbox{4}{flow} & \bitbox{2}{port} & \bitbox{1}{\tiny po} & \bitbox{1}{\tiny bd} & \bitbox{16}{length}
+\end{bytefield}
+\caption{The 128-bit frame header, as four 32-bit lanes with the top lane first. Bit 0 is on the right. In the last row, \texttt{st} is \texttt{stamp}, \texttt{ct} is \texttt{ctr}, \texttt{po} is \texttt{poison} and \texttt{bd} is \texttt{bad}.}\label{fig:nic-pkthdr}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\caption{Frame header fields (\file{docs/\allowbreak{}nic.md}).}\label{tab:nic-pkthdr}
+\begin{tabularx}{\textwidth}{@{}llllX@{}}
+\toprule
+Bits & Field & Receive & Transmit & Meaning \\
+\midrule
+15:0 & \texttt{length} & written & read & frame length in bytes, FCS not included \\
+16 & \texttt{bad} & written & ignored & bad FCS, or the frame was cut short \\
+17 & \texttt{poison} & 0 & read & send the frame with a bad FCS \\
+19:18 & \texttt{port} & written & ignored & the cage the frame came from \\
+23:20 & \texttt{flow} & 0 & read & TCP flow of the frame, with \texttt{stamp} \\
+24 & \texttt{ctr} & 0 & read & the frame carries the flow's counter \\
+25 & \texttt{stamp} & 0 & read & stamp it for its flow if the card owns the flow \\
+63:26 & \texttt{reserved} & 0 & ignored & \\
+127:64 & \texttt{ts\_\allowbreak{}sof} & written & ignored & receive time in \sig{clk} cycles, \cref{sec:nic-ts} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The length sits in bits 15:0 because \module{ring\_\allowbreak{}reader} reads it from the same place in any header.
+
+\subsection{Writing a frame}
+
+\module{host\_\allowbreak{}pkt\_\allowbreak{}rx} wraps a generic \module{ring\_\allowbreak{}writer} with the header logic.
+A frame's header is built while the frame streams in.
+A byte counter adds the number of valid lanes in each beat, and the header is complete on the last beat, when \sig{length} equals the running total and \sig{bad} equals \sig{tuser}.
+The stamp comes from the classifier's metadata, which is valid with the first beat and held to the end.
+
+\module{ring\_\allowbreak{}writer} writes each word into the RAM at address $\{\mathit{slot},\mathit{word}\}$ in the cycle it arrives and writes the header together with the last word.
+It advances \sig{head} only in the cycle of the last word, so a host that follows \sig{head} never sees half a frame.
+\sig{head} and \sig{tail} wrap at $2\times$\sig{SLOTS}.
+The ring is full when \sig{head} minus \sig{tail} equals \sig{SLOTS}.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The accept logic of ring\_writer]The accept logic of \module{ring\_\allowbreak{}writer} (\file{rtl/\allowbreak{}l3\_\allowbreak{}infra/\allowbreak{}ring\_\allowbreak{}writer.sv})},label=lst:nic-ringwriter]
+    wire [IW-1:0]  slot  = head[IW-1:0];
+    wire           full  = (head - tail) == (IW + 1)'(SLOTS);
+    wire           first = !in_rec;
+    // A record is kept from its first word if a slot is free, and while it fits.
+    wire           keep_now = (first ? !full : keep) && (first || word < (OW + 1)'(SLOT_WORDS));
+    wire [OW:0]    index    = first ? '0 : word;
+
+    assign ram_we   = in_valid && keep_now;
+    assign ram_addr = SLOT_WORDS > 1 ? AW'({slot, index[OW-1:0]}) : AW'(slot);
+    assign ram_data = in_data;
+    assign hdr_we   = HDR_W > 0 && in_valid && in_last && keep_now;
+    assign hdr_addr = slot;
+    assign hdr_data = in_hdr;
+
+    always_ff @(posedge clk) begin
+        if (in_valid && !frame_rst) begin
+            in_rec <= !in_last;
+            keep   <= keep_now;
+            word   <= index + 1'b1;
+            if (first && full) drops <= drops + 32'd1;
+            if (!first && keep && !keep_now) oversize <= oversize + 32'd1;
+            if (in_last && keep_now) head <= head + 1'b1;
+        end
+\end{lstlisting}
+
+The writer never back-presses, because the stream before it cannot wait.
+It decides whether to keep a frame when the first word arrives.
+If the ring is full then, the whole frame is dropped and \sig{drops} increments.
+If the frame grows past 256 words, the words beyond are not stored, \sig{oversize} increments once, and the frame is not committed: \sig{head} does not move, so the slot is reused.
+The two counters are 32 bits and wrap.
+The test \texttt{records\_\allowbreak{}reach\_\allowbreak{}the\_\allowbreak{}reader\_\allowbreak{}whole\_\allowbreak{}and\_\allowbreak{}in\_\allowbreak{}order} runs random records against a model reader and checks every drop.
+
+\subsection{Reading a frame}
+
+The host knows how many frames are waiting by reading \reg{rx\_\allowbreak{}head}.
+Between its \reg{rx\_\allowbreak{}tail} and that head are complete frames.
+The procedure from \file{docs/\allowbreak{}nic.md} is:
+\begin{enumerate}[nosep]
+\item read \reg{rx\_\allowbreak{}head}[$p$];
+\item for each slot from the tail up to the head, read the 128-bit header, then $\lceil \mathit{length}/8\rceil$ data words;
+\item write the new tail to \reg{rx\_\allowbreak{}tail}[$p$], which frees those slots.
+\end{enumerate}
+The host owns \reg{rx\_\allowbreak{}tail} and must only advance it.
+The software for this is \texttt{Nic.receive} in \file{sw/\allowbreak{}hal/\allowbreak{}nic.py}.
+
+\paragraph{A worked read.}
+A ping request is a 98-byte frame (14 Ethernet, 20 IP, 8 ICMP, 56 data).
+It needs $\lceil 98/8\rceil = 13$ words, and the last word holds $98-96=2$ bytes.
+Suppose it lands in slot 5 of port 0.
+Its header is at $\hex{40000}+16\cdot5=\hex{40050}$, read as four 32-bit lanes at \hex{40050}, \hex{40054}, \hex{40058} and \hex{4005C}.
+Its data starts at $\hex{20000}+8\cdot256\cdot5=\hex{22800}$.
+Word $k$ is at $\hex{22800}+8k$, read as two 32-bit lanes, low lane first.
+The last data word is word 12 at \hex{22860}.
+The host reads the 13 words, uses the length 98 to drop the 6 unused bytes of the last word, then writes tail $+1$.
+
+\subsection{The index crossing}
+
+The line side owns \sig{head}, the host owns \sig{tail}.
+Each must see the other's value in its own clock.
+\Cref{tab:nic-ringcdc} lists how, and \cref{sec:nic-cdc} gives the reasons.
+\begin{table}[ht]
+\centering
+\caption{Crossings of one receive ring (\module{host\_\allowbreak{}pkt\_\allowbreak{}rx}).}\label{tab:nic-ringcdc}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+Signal & From, to & How \\
+\midrule
+\sig{head} & \sig{clk} to \sig{host\_\allowbreak{}clk} & Gray code (\module{bsp\_\allowbreak{}cdc\_\allowbreak{}gray\_\allowbreak{}count}) \\
+\sig{drops}, \sig{oversize} & \sig{clk} to \sig{host\_\allowbreak{}clk} & Gray code; they step by one \\
+\sig{tail} & \sig{host\_\allowbreak{}clk} to \sig{clk} & \module{ring\_\allowbreak{}index\_\allowbreak{}cdc}: a follower that steps by one, then Gray code \\
+Data and headers & \sig{clk} to \sig{host\_\allowbreak{}clk} & dual-port RAM; read only below the crossed \sig{head} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The test \texttt{frames\_\allowbreak{}and\_\allowbreak{}headers\_\allowbreak{}reach\_\allowbreak{}the\_\allowbreak{}host} runs the module with a 6~ns line clock and a 10~ns host clock, drains the ring with a host model, and compares data, headers and counts.
+
+\section{The transmit ring}\label{sec:nic-ring-tx}
+
+The transmit ring is the mirror image.
+The host writes the frame's data words into the data RAM, writes the header into the header RAM, and advances \reg{tx\_\allowbreak{}head}.
+The line side notices the new head, reads the frame out and presents it to the transmit mux.
+\reg{tx\_\allowbreak{}tail} shows how many frames have left, so the host knows which slots are free again.
+A host window for the transmit ring is write-only; \file{docs/\allowbreak{}nic.md} puts the data window at \hex{60000} and the header window at \hex{80000}, plus \hex{80000} for port 1.
+
+To send:
+\begin{enumerate}[nosep]
+\item check \reg{tx\_\allowbreak{}tail}[$p$] for free slots (the ring has room if $\mathit{head}-\mathit{tail}<64$);
+\item write the frame's data words, then its header;
+\item write the new head to \reg{tx\_\allowbreak{}head}[$p$].
+\end{enumerate}
+Several frames can be handed over by writing one head that is several ahead.
+The order of the first two steps matters twice.
+Within a header or a data word, a write lands when its top 32-bit lane arrives, so the lanes go low to high.
+Across the frame, the header goes after the data and before the head: the head tells the line side to look, and the header's length tells it how much.
+A slot whose length is 0, or more than 2~KB, is skipped and counted in \reg{tx\_\allowbreak{}bad}.
+
+\subsection{Streaming a frame}
+
+\module{ring\_\allowbreak{}reader} turns a slot into a stream with no gap.
+That requirement comes from the MAC: a gap of \sig{tvalid} inside a frame makes it send an error block and abandon the frame (\cref{ch:mac}).
+The reader therefore must not start a frame it cannot finish.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[font=\footnotesize, node distance=3.4cm,
+    st/.style={draw, circle, minimum size=1.2cm, align=center},
+    arr/.style={-{Latex[length=2mm]}, thick}]
+  \node[st] (idle) {IDLE};
+  \node[st, right=of idle] (hdr) {HDR};
+  \node[st, right=of hdr] (data) {DATA};
+  \draw[arr] (idle) -- node[above] {\sig{head}$\neq$\sig{tail}} (hdr);
+  \draw[arr] (hdr) -- node[above] {length ok} (data);
+  \draw[arr] (hdr) to[bend left=50] node[below, align=center] {length 0 or too long:\\ skip, \sig{tail}$+1$, count} (idle);
+  \draw[arr] (data) to[bend right=55] node[below] {last beat taken: \sig{tail}$+1$} (idle);
+\end{tikzpicture}
+\caption{The state machine of \module{ring\_\allowbreak{}reader}.}\label{fig:nic-readerfsm}
+\end{figure}
+
+\Cref{fig:nic-readerfsm} shows the three states.
+In IDLE, whenever \sig{head} is ahead of \sig{tail}, the reader asks the header RAM for the slot at \sig{tail}.
+In HDR the header arrives.
+The reader works out the number of words, $\lceil\mathit{length}/8\rceil$, and the number of valid bytes in the last beat, and either skips the slot or goes to DATA.
+In DATA it reads one word from the data RAM every cycle into an 8-deep FIFO, and the FIFO's output is the stream.
+
+The trick that keeps \sig{tvalid} high is in the read-ahead.
+The RAM answers one cycle after the read, so the read issued in the last cycle has not reached the FIFO yet; \sig{inflight} counts those.
+\sig{room} lets the reader issue a read only if the FIFO count plus the reads in flight stays below 8, so a read that has been issued always has a place to land.
+Reads start the cycle after the header is known and continue every cycle; the first word reaches the FIFO's output 4 cycles after \sig{head} moved, and from then on the FIFO never runs dry unless the consumer stalls it.
+If the consumer deasserts \sig{tready}, the FIFO fills, \sig{room} falls, and reads pause; that is back-pressure and it is legal, because \sig{tvalid} stays high during it.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The core of ring\_reader]The core of \module{ring\_\allowbreak{}reader} (\file{rtl/\allowbreak{}l3\_\allowbreak{}infra/\allowbreak{}ring\_\allowbreak{}reader.sv})},label=lst:nic-ringreader]
+    assign ram_rd_en   = state == S_DATA && fetched < words && room;
+    // ...
+    always_ff @(posedge clk) begin
+        rd_q   <= ram_rd_en;
+        last_q <= ram_rd_en && fetched + 1'b1 == words;
+        inflight <= inflight + 2'(ram_rd_en) - 2'(rd_q);
+        unique case (state)
+            S_IDLE: if (hdr_rd_en) state <= S_HDR;
+            S_HDR: begin
+                // The header arrived: start fetching, or skip a record that can't be sent.
+                m_hdr      <= hdr_rd_data;
+                words      <= (OW + 1)'(len_words);
+                last_bytes <= len[$clog2(B)-1:0] == '0 ? ($clog2(B) + 1)'(B)
+                                                       : ($clog2(B) + 1)'(len[$clog2(B)-1:0]);
+                fetched    <= '0;
+                if (len == '0 || len_words > 17'(SLOT_WORDS)) begin
+                    bad_records <= bad_records + 32'd1;
+                    tail        <= tail + 1'b1;
+                    state       <= S_IDLE;
+                end else begin
+                    state <= S_DATA;
+                end
+            end
+            default: begin  // S_DATA
+                if (ram_rd_en) fetched <= fetched + 1'b1;
+                if (take && m_axis_tlast) begin
+                    tail  <= tail + 1'b1;
+                    state <= S_IDLE;
+                end
+            end
+        endcase
+\end{lstlisting}
+
+\module{host\_\allowbreak{}pkt\_\allowbreak{}tx} adds the host side.
+The host's \sig{host\_\allowbreak{}head} reaches the line clock through \module{ring\_\allowbreak{}index\_\allowbreak{}cdc}, and \sig{tail} goes the other way by Gray code.
+The stream's \sig{tuser} is set on the last beat when the header's \texttt{poison} bit is set, and the header's \texttt{stamp}, \texttt{ctr} and \texttt{flow} bits travel with every beat as a tag for the flow stamper.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[Tags and poison out of the header]Tags and poison out of the header (\file{rtl/\allowbreak{}l1\_\allowbreak{}host/\allowbreak{}host\_\allowbreak{}pkt\_\allowbreak{}tx.sv})},label=lst:nic-pkttx]
+    assign m_axis_tuser = m_axis_tlast && frame_hdr.poison;
+    assign m_stamp      = frame_hdr.stamp;
+    assign m_ctr        = frame_hdr.ctr;
+    assign m_flow       = frame_hdr.flow;
+\end{lstlisting}
+
+The first beat is out about 10 \sig{clk} cycles after the host's head write lands (\file{rtl/\allowbreak{}l1\_\allowbreak{}host/\allowbreak{}host\_\allowbreak{}pkt\_\allowbreak{}tx.sv}).
+Most of that is the index crossing.
+The test \texttt{host\_\allowbreak{}frames\_\allowbreak{}go\_\allowbreak{}out\_\allowbreak{}gapless} checks that frames written by a host model come out whole, in order, with no \sig{tvalid} gap, and that poison reaches the last beat.
+
+\subsection{Why the follower}
+
+A host may advance \sig{tx\_\allowbreak{}head} by several slots in a single write.
+A Gray-code crossing is only safe for a counter that changes by at most one per source cycle; two bits may flip at once for a bigger jump and the destination could sample a value that was never there.
+\module{ring\_\allowbreak{}index\_\allowbreak{}cdc} therefore does not send the host's value.
+It keeps a copy, \sig{follow}, in the host clock, which steps one count a cycle towards the host's value, and sends that.
+The destination lags by the distance plus the crossing time, which for a producer index only delays the frame by that much.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The follower in ring\_index\_cdc]The follower in \module{ring\_\allowbreak{}index\_\allowbreak{}cdc} (\file{rtl/\allowbreak{}l3\_\allowbreak{}infra/\allowbreak{}ring\_\allowbreak{}index\_\allowbreak{}cdc.sv})},label=lst:nic-indexcdc]
+    logic [W-1:0] follow;
+
+    always_ff @(posedge src_clk) begin
+        if (follow != src_index) follow <= follow + 1'b1;
+        if (src_rst) follow <= '0;
+    end
+\end{lstlisting}
+
+\section{Resets and the rings}\label{sec:nic-reset}
+
+Each ring's indices exist in two clock domains.
+The host owns \reg{tx\_\allowbreak{}head} and \reg{rx\_\allowbreak{}tail}.
+The line side owns the receive writer's head and the transmit reader's tail.
+If one side were reset and the other not, an index would appear to jump backwards.
+A reader would then take stale slots as new, or a writer would believe the ring was full.
+The design therefore treats two resets differently.
+
+\begin{description}[nosep]
+\item[A host reset] (power-on, or on PCIe a hot reset) resets the indices on both sides together, through \module{ring\_\allowbreak{}reset\_\allowbreak{}bridge}.
+Frames queued but not yet sent are dropped.
+\reg{status.ring\_\allowbreak{}reset} reads 1 until both sides are back at 0 and the crossings between them have settled; \texttt{Nic} waits for the bit to clear before it touches a ring.
+\item[A line reset alone] (the transceivers: \reg{ctrl.gt\_\allowbreak{}reset}, or the transmit PLL losing lock) keeps every index.
+A frame being received is dropped.
+A frame being sent starts again from its beginning when the line comes back, so nothing queued is lost or sent twice.
+Frames already on the wire are lost.
+\end{description}
+
+Inside the ring modules these are the two inputs \sig{rst} and \sig{frame\_\allowbreak{}rst}.
+\module{nic\_\allowbreak{}port} connects \sig{rst} of the rings to \sig{ring\_\allowbreak{}rst}, which comes from the bridge, and \sig{frame\_\allowbreak{}rst} to the line reset.
+\module{ring\_\allowbreak{}writer} on \sig{frame\_\allowbreak{}rst} clears \sig{in\_\allowbreak{}rec} and \sig{keep} but not \sig{head} or the counters, which abandons the frame in progress and keeps the ring.
+\module{ring\_\allowbreak{}reader} on \sig{frame\_\allowbreak{}rst} returns to IDLE and clears its read-ahead, but keeps \sig{tail}; since \sig{tail} advances only when the last beat is taken, the frame is read again from its start.
+
+\subsection{The reset bridge}
+
+\module{ring\_\allowbreak{}reset\_\allowbreak{}bridge} makes the host reset reach the line side before the host side leaves reset.
+It is a four-phase handshake through two synchronisers, drawn in \cref{fig:nic-rstbridge}.
+The power-up values hold both sides in reset until the first handshake finishes.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch06-rstbr}
+\caption{The four-phase reset handshake of \module{ring\_\allowbreak{}reset\_\allowbreak{}bridge}. Each arrow crosses a synchroniser.}\label{fig:nic-rstbridge}
+\end{figure}
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The two sides of ring\_reset\_bridge]The two sides of \module{ring\_\allowbreak{}reset\_\allowbreak{}bridge} (\file{rtl/\allowbreak{}l3\_\allowbreak{}infra/\allowbreak{}ring\_\allowbreak{}reset\_\allowbreak{}bridge.sv})},label=lst:nic-rstbridge]
+    wire winding_down = host_q && !req;
+    always_ff @(posedge host_clk) begin
+        if (host_rst && !winding_down) req <= 1'b1;
+        else if (ack_s)                req <= 1'b0;
+        if (host_rst)                  host_q <= 1'b1;
+        else if (!req && !ack_s)       host_q <= 1'b0;
+    end
+    assign host_ring_rst = host_q;
+
+    always_ff @(posedge line_clk) begin
+        ack    <= req_s;
+        line_q <= req_s || ack;
+    end
+    assign line_ring_rst = line_q;
+\end{lstlisting}
+
+\sig{host\_\allowbreak{}ring\_\allowbreak{}rst} stays high through the whole handshake, so the host side is held in reset longer than the line side.
+This is the property that matters: when the host side comes out of reset the line side's index is already 0, and the Gray-coded crossings between them have settled.
+A host reset that arrives while the handshake is winding down raises no new request.
+The host side's indices have been held at zero since before the line side's reset, so they still agree when it releases.
+If the line clock is stopped, \sig{host\_\allowbreak{}ring\_\allowbreak{}rst} waits for it.
+The header gives the duration as about 3 line plus 5 host cycles.
+The test \texttt{host\_\allowbreak{}resets\_\allowbreak{}reach\_\allowbreak{}the\_\allowbreak{}line\_\allowbreak{}side\_\allowbreak{}with\_\allowbreak{}a\_\allowbreak{}faster\_\allowbreak{}host\_\allowbreak{}clock} and its slower and stopped-clock variants check the interval ordering with measured clock periods.
+
+\section{The transmit mux and preemption}\label{sec:nic-mux}
+
+\subsection{Why the mux exists}
+
+Two sources want one MAC.
+The host sends ordinary frames, such as ARP, TCP segments of an order session and anything software builds.
+The hot path sends order frames that were decided by the trigger logic (\cref{ch:t2t}).
+A MAC sends one frame at a time and cannot interleave them.
+If the hot frame arrives while a host frame is on the wire, a plain arbiter lets the host frame finish.
+At 10~Gb/s a byte takes 0.8~ns.
+A frame of 1518 bytes (1500 bytes of payload) with its preamble and the minimum gap is 1538 byte times, which is 1.23~$\mu$s, or 198 cycles of \sig{clk}.
+A full 2~KB slot with the same overhead takes 1.66~$\mu$s.
+(Both figures are derived from the line rate.)
+That is long compared with the time the whole trigger path takes, so the mux lets the hot path overtake.
+
+\module{line\_\allowbreak{}mux} has $N$ inputs, input 0 the hot path, with these rules.
+\begin{itemize}[nosep]
+\item Frames go one at a time with no gap inside a frame; the lowest numbered input that has a frame waiting wins.
+\item One register stage sits between every input and the MAC, so the mux adds no logic to the MAC's own critical path.
+\item Input 0's early start (\sig{s0\_\allowbreak{}tstart}) goes straight to the MAC, so the start block leaves as the hot path fires and beat 0 follows one cycle later.
+\item Input 0 takes the port before another input's frame that the MAC has not yet started (\emph{parking}).
+\item With \sig{preempt\_\allowbreak{}en} set, input 0 also cuts a frame the MAC is already sending (\emph{preemption}).
+\end{itemize}
+\sig{preempt\_\allowbreak{}en} comes from \reg{ctrl.preempt\_\allowbreak{}en}, which resets to 1.
+
+\subsection{The arbiter}
+
+\module{line\_\allowbreak{}mux\_\allowbreak{}arb} grants one input per frame.
+While idle, the grant is the lowest-numbered request, combinationally, so a frame can start in the cycle it is requested.
+Once an input has the grant it keeps it until its last beat is taken, or until the grant is dropped for a cut.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The grant logic of line\_mux\_arb]The grant logic of \module{line\_\allowbreak{}mux\_\allowbreak{}arb} (\file{rtl/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}mux\_\allowbreak{}arb.sv})},label=lst:nic-muxarb]
+    wire [N-1:0] winner = req & (~req + 1'b1);  // lowest set bit
+
+    assign grant = busy ? held : winner;
+
+    always_ff @(posedge clk) begin
+        if (!busy) begin
+            if (winner != '0 && !last_taken) begin
+                busy <= 1'b1;
+                held <= winner;
+            end
+        end else if (last_taken || cut) begin
+            busy <= 1'b0;
+        end
+        if (rst) busy <= 1'b0;
+    end
+\end{lstlisting}
+
+The expression \texttt{req \& (\textasciitilde req + 1)} isolates the lowest set bit of the request vector, as a two's complement trick.
+A one-beat frame taken in the cycle it wins never sets \sig{busy}.
+The test \texttt{grants\_\allowbreak{}by\_\allowbreak{}priority\_\allowbreak{}and\_\allowbreak{}holds\_\allowbreak{}for\_\allowbreak{}the\_\allowbreak{}frame} checks the priority and the hold.
+
+\subsection{Parking and cutting}
+
+When input 0 wants the port while another input holds it, the mux decides by where that frame is.
+\begin{itemize}[nosep]
+\item If the MAC has not started the frame, its first beat is only in the mux's register.
+The mux copies that beat into \sig{park\_\allowbreak{}beat}, empties the register, and lets input 0 go.
+When input 0 is done the parked frame resumes first, ahead of other inputs, starting with the parked beat.
+No bytes were on the wire, so there is nothing to undo.
+\item If the MAC is sending the frame and beats remain, the mux cuts it.
+\end{itemize}
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The park and cut decisions in line\_mux]The park and cut decisions in \module{line\_\allowbreak{}mux} (\file{rtl/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}mux.sv})},label=lst:nic-muxcut]
+    // When input 0 wants the port while another input holds it: a frame whose first beat waits
+    // for the MAC to start it is parked; one the MAC is sending, with beats still to come, is cut.
+    // (A frame that hasn't loaded a beat yet loads it first, then is parked.)
+    wire   others    = busy && !grant[0] && req0[0] && !cutting;
+    wire   on_wire   = !sink_idle || m_started;
+    assign park      = others && begun && !last_load && !on_wire && reg_valid && !load;
+    assign cut_start = others && begun && !last_load && on_wire && preempt_en;
+
+    line_preempt preempt_i (
+        .clk(clk), .rst(rst), .start(cut_start), .sink_started(m_started),
+        .sink_aborted(m_aborted), .last_taken(m_axis_tvalid && m_axis_tready && m_axis_tlast),
+        .active(cutting), .send_last(send_last), .done(cut_done), .sink_idle(sink_idle)
+    );
+
+    for (genvar i = 0; i < N; i++) begin : g_ready
+        assign s_axis_tready[i] = (load && !unpark && g == SW'(i)) || drain[i];
+    end
+\end{lstlisting}
+
+\sig{on\_\allowbreak{}wire} is true when the MAC's frame has started, which \module{line\_\allowbreak{}preempt} tracks from the MAC's \sig{started} and \sig{aborted} pulses.
+A cut needs \sig{begun} (the granted frame has loaded a beat and has more to come), no last beat pending, and \sig{preempt\_\allowbreak{}en}.
+The frame's remaining beats are not sent.
+They are taken from the source anyway and dropped (\sig{drain}), so the host ring or whatever feeds input 1 never stalls on a half-sent frame.
+
+\subsection{What a cut looks like}
+
+The MAC treats a \sig{tvalid} gap inside a frame as an error.
+\module{eth\_\allowbreak{}tx\_\allowbreak{}frame} then sends an \emph{error block} and drops the rest of the frame up to \sig{tlast} (\file{rtl/\allowbreak{}l0\_\allowbreak{}eth/\allowbreak{}eth\_\allowbreak{}tx\_\allowbreak{}frame.sv}).
+On the wire, 10GBASE-R carries 64 bits of payload in each 66-bit block, with a 2-bit sync header that is 01 (in transmission order) for a data block and 10 for a control block (\cref{ch:phy}).
+An idle block is a control block of type \hex{1E} with eight 7-bit idle codes.
+An error block has the same type, \hex{1E}, with every one of the eight lanes carrying the 7-bit error code \hex{1E}, written as \texttt{/\allowbreak{}E/\allowbreak{}}.
+(The function \texttt{error\_\allowbreak{}block} in \file{rtl/\allowbreak{}l0\_\allowbreak{}eth/\allowbreak{}eth\_\allowbreak{}tx\_\allowbreak{}frame.sv} builds exactly this.)
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch06-cut}
+\caption{A host frame with and without a cut. In the lower line a hot frame is ready while the host frame is on the wire; the MAC stops the host frame with an error block, keeps the minimum gap, and sends the hot frame whole. Schematic: the number of data blocks is not to scale.}\label{fig:nic-cut}
+\end{figure}
+
+A receiver sees the error block in the middle of a frame.
+It ends the frame early and flags it bad, the same flag that a wrong FCS sets.
+The host that receives a cut frame, for example the partner NIC, therefore drops it as a damaged frame.
+The test \texttt{hot\_\allowbreak{}frames\_\allowbreak{}cut\_\allowbreak{}host\_\allowbreak{}frames\_\allowbreak{}on\_\allowbreak{}the\_\allowbreak{}wire} of \module{nic\_\allowbreak{}port} shows the effect inside the design: it loops the transmit side back into the receive side, and every cut frame reaches the host ring with \texttt{bad} set and as a prefix of the frame that was cut.
+The counters agree: \reg{tx\_\allowbreak{}fcs\_\allowbreak{}errors} equals \reg{rx\_\allowbreak{}fcs\_\allowbreak{}errors} equals the number of cuts, and the transmit byte count exceeds the receive count by 4 bytes per cut frame, because the receive strip removes the last four bytes of a cut frame as if they were an FCS.
+
+\subsection{The cut sequence}
+
+\module{line\_\allowbreak{}preempt} runs the cut in three steps.
+\begin{enumerate}[nosep]
+\item \emph{Active.} The output presents no data, so the MAC aborts at its next enabled cycle.
+If the MAC never started the frame, there is nothing to cut and the step ends at once.
+\item \emph{Send last.} Once the MAC has aborted, the output presents one dummy beat with \sig{tlast}, which ends the MAC's drop state.
+\item \emph{Done.} The MAC is out of the frame, so the next frame, the hot frame, may be presented, after the MAC's minimum gap.
+\end{enumerate}
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The cut sequence of line\_preempt]The cut sequence of \module{line\_\allowbreak{}preempt} (\file{rtl/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}preempt.sv})},label=lst:nic-preempt]
+    typedef enum logic [1:0] {SINK_IDLE, SINK_IN, SINK_DROP} sink_t;
+    sink_t sink;
+
+    // Where the sink is: inside a frame from its start to its last beat, or dropping after an abort.
+    always_ff @(posedge clk) begin
+        if (sink_started) sink <= SINK_IN;
+        if (sink_aborted) sink <= SINK_DROP;
+        if (last_taken)   sink <= SINK_IDLE;
+        if (rst)          sink <= SINK_IDLE;
+    end
+
+    logic cutting;
+    assign sink_idle = sink == SINK_IDLE;
+    assign active    = cutting;
+    assign send_last = cutting && sink == SINK_DROP;
+
+    always_ff @(posedge clk) begin
+        done <= 1'b0;
+        if (start) cutting <= 1'b1;
+        if (cutting && (sink == SINK_IDLE || (send_last && last_taken))) begin
+            cutting <= 1'b0;
+            done    <= 1'b1;
+        end
+        if (rst) begin
+            cutting <= 1'b0;
+            done    <= 1'b0;
+        end
+    end
+\end{lstlisting}
+
+\Cref{tab:nic-preempt} lists the outputs cycle by cycle for a cut, as the test \texttt{cut\_\allowbreak{}waits\_\allowbreak{}for\_\allowbreak{}the\_\allowbreak{}abort\_\allowbreak{}then\_\allowbreak{}sends\_\allowbreak{}one\_\allowbreak{}last\_\allowbreak{}beat} drives it.
+The MAC is paused for three cycles before it aborts, to show that the module waits for it.
+\begin{table}[ht]
+\centering
+\caption[One cut as seen at the outputs of \module{line\_\allowbreak{}preempt}]{One cut as seen at the outputs of \module{line\_\allowbreak{}preempt}, from \file{tb/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}test\_\allowbreak{}line\_\allowbreak{}preempt.py}. Pulses are the inputs of that cycle.}\label{tab:nic-preempt}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Cycle & Input pulse & \sig{active} & \sig{send\_\allowbreak{}last} & \sig{done} \\
+\midrule
+0 & \sig{sink\_\allowbreak{}started} & 0 & 0 & 0 \\
+1 & \sig{start} & 0 & 0 & 0 \\
+2--4 & none (MAC paused) & 1 & 0 & 0 \\
+5 & \sig{sink\_\allowbreak{}aborted} & 1 & 0 & 0 \\
+6--7 & none (dummy beat waits for \sig{tready}) & 1 & 1 & 0 \\
+8 & \sig{last\_\allowbreak{}taken} & 1 & 1 & 0 \\
+9 & none & 0 & 0 & 1 \\
+10 & none & 0 & 0 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+If the MAC never started the frame, the module needs only two cycles after \sig{start}: \sig{active} for one, then \sig{done}.
+A frame that ended normally leaves nothing to cut and behaves the same way; both cases have tests.
+The mux header gives the cost as about 4 cycles before the hot frame, which then follows after the MAC's minimum gap.
+
+\paragraph{Measured in simulation.}
+\file{tb/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}mux\_\allowbreak{}on\_\allowbreak{}mac.sv} puts \module{line\_\allowbreak{}mux} on the real MAC.
+With preemption enabled, the test \texttt{mixed\_\allowbreak{}traffic\_\allowbreak{}with\_\allowbreak{}preemption} asserts that every hot frame's start block leaves at most 6 cycles after the hot path fires, with 60 hot and 60 host frames of random lengths.
+Without preemption the test \texttt{without\_\allowbreak{}preemption\_\allowbreak{}hot\_\allowbreak{}frames\_\allowbreak{}wait} sees some hot frames wait more than 20 cycles behind a host frame.
+Each of these tests also checks that every frame, cut frames aside, arrives whole and in its source's order, with its tag.
+
+\subsection{Poisoning the FCS}
+
+A frame has a 4-byte trailer, the frame check sequence, a CRC-32 over the frame.
+The receiver recomputes it and drops a frame that does not match.
+\emph{Poisoning} sends a frame on purpose with the wrong FCS.
+In this design \sig{tuser} on the last beat of a transmit frame means poison, and the MAC sends the complement of the correct FCS.
+\module{eth\_\allowbreak{}tx\_\allowbreak{}frame} computes \texttt{\textasciitilde crc\_part[n] \textasciicircum\ \{32\{s\_axis\_tuser\}\}}: the usual FCS is the complement of the CRC, and \sig{tuser} complements it again.
+
+Why do this rather than not send the frame?
+A frame that has started on the wire cannot be recalled, and the start of an order has to leave before everything is known.
+The hot path fires an order when its trigger matches, before the ingress frame's FCS has been checked.
+The verdict arrives 2 cycles after the ingress frame's last beat, and the poison decision is made on the order's last beat (\file{docs/\allowbreak{}latency\_\allowbreak{}budget.md}).
+A bad FCS makes the exchange's MAC drop the order before TCP sees it, so the order never took effect.
+The \texttt{tuser} bit costs no cycle, because it rides on the last beat that was going out anyway.
+Poisoning has a second use in the flow stamper (\cref{ch:t2t}), which poisons a frame whose 4-tuple does not belong to its flow, so the exchange drops it and the flow does not advance.
+
+Poisoned frames still carry a valid TCP checksum.
+A partner NIC that is set to accept damaged frames, \texttt{ethtool -K <if> rx-all on}, would pass them to its TCP stack.
+\file{docs/\allowbreak{}ports.md} says to leave \texttt{rx-all} off on the partner.
+\module{port\_\allowbreak{}stats} counts a poisoned frame and a cut frame both in \reg{tx\_\allowbreak{}fcs\_\allowbreak{}errors}.
+
+\subsection{Tags and the stamper}
+
+Each beat that leaves the mux carries a 7-bit tag: hot, stamp, ctr, and a 4-bit flow number.
+A host frame takes the last three from its ring header; a hot frame sets the hot bit and gives its flow and counter flag on \sig{hot\_\allowbreak{}tx\_\allowbreak{}flow} and \sig{hot\_\allowbreak{}tx\_\allowbreak{}ctr}.
+The tag is held for the whole frame by its source, passes through the register stage with every beat, and for a cut frame it is still present on the dummy last beat.
+The mux itself does not use the tag.
+
+\subsection{Counters}
+
+\module{line\_\allowbreak{}mux} counts \sig{stall\_\allowbreak{}cycles}[i], cycles in which input $i$ had a frame waiting and was not taken, and \sig{preemptions}, the number of cuts.
+\sig{preemptions} reaches the host as \reg{preemptions}[$p$] at \hex{05C} and \hex{07C}.
+The stall counters are not connected to a register in this design.
+
+\section{Traffic counters}\label{sec:nic-stats}
+
+\subsection{What is counted}
+
+Each port keeps six counters, from register map version \hex{00010001}: frames, bytes and bad frames, each way.
+They are the numbers a network engineer reads with \texttt{ethtool -S}.
+\module{port\_\allowbreak{}stats} taps two streams without touching them.
+\begin{itemize}[nosep]
+\item Receive: the stream after the FCS strip, before the classifier.
+Every frame counts, including those the ring then drops, and bytes leave out the FCS.
+\reg{rx\_\allowbreak{}fcs\_\allowbreak{}errors} counts frames that end with \sig{tuser}: a bad FCS, or a frame cut short.
+\item Transmit: the stream that enters the MAC.
+\reg{tx\_\allowbreak{}fcs\_\allowbreak{}errors} counts frames sent with \sig{tuser} on the last beat: poisoned frames and cut frames.
+The byte count of a cut frame stops at the cut.
+\end{itemize}
+A bad frame is in its direction's frame count, so \reg{rx\_\allowbreak{}frames} minus \reg{rx\_\allowbreak{}fcs\_\allowbreak{}errors} is the number of good frames.
+The 32-bit counters wrap, and the byte counters are 64 bits wide.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The counting logic of port\_stats]The counting logic of \module{port\_\allowbreak{}stats} (\file{rtl/\allowbreak{}nic/\allowbreak{}port\_\allowbreak{}stats.sv})},label=lst:nic-portstats]
+    function automatic logic [3:0] lanes(input logic [7:0] keep);
+        logic [3:0] n = '0;
+        for (int i = 0; i < 8; i++) n += 4'(keep[i]);
+        return n;
+    endfunction
+
+    wire  tx_beat = tx_tvalid && tx_tready;
+    logic tx_dropping;  // the MAC has cut the frame and drops its beats up to the last
+
+    always_ff @(posedge clk) begin
+        if (rx_tvalid) begin
+            rx_bytes <= rx_bytes + 64'(lanes(rx_tkeep));
+            if (rx_tlast) rx_frames <= rx_frames + 1'b1;
+            if (rx_tlast && rx_tuser) rx_fcs_errors <= rx_fcs_errors + 1'b1;
+        end
+        if (tx_aborted) tx_dropping <= 1'b1;
+        if (tx_beat) begin
+            if (!tx_dropping && !tx_aborted) tx_bytes <= tx_bytes + 64'(lanes(tx_tkeep));
+            if (tx_tlast) tx_dropping <= 1'b0;
+            if (tx_tlast) tx_frames <= tx_frames + 1'b1;
+            if (tx_tlast && tx_tuser) tx_fcs_errors <= tx_fcs_errors + 1'b1;
+        end
+        if (rst || frame_rst) tx_dropping <= 1'b0;
+        if (rst) begin
+            rx_frames     <= '0;
+            rx_bytes      <= '0;
+            rx_fcs_errors <= '0;
+            tx_frames     <= '0;
+            tx_bytes      <= '0;
+            tx_fcs_errors <= '0;
+        end
+    end
+\end{lstlisting}
+
+The function \texttt{lanes} counts the set bits of \sig{tkeep}, so a partial last beat adds the right number of bytes.
+The byte counters add up to 8 each cycle, which matters for the crossing below.
+The transmit side needs the \sig{tx\_\allowbreak{}dropping} flag, set by the MAC's \sig{aborted} pulse, because after a cut the MAC drops the remaining beats of the frame even though they still pass the mux's \sig{tvalid} and \sig{tready}.
+Those beats must not add to \sig{tx\_\allowbreak{}bytes}.
+\sig{rst} clears the counters, and \module{nic\_\allowbreak{}port} connects it to the ring reset, so a line reset alone does not clear them: they keep counting through a transceiver reset, like the ring indices.
+\sig{frame\_\allowbreak{}rst} only abandons a cut frame in progress.
+A beat is counted one cycle after it passes.
+The test \texttt{a\_\allowbreak{}cut\_\allowbreak{}frame\_\allowbreak{}counts\_\allowbreak{}only\_\allowbreak{}the\_\allowbreak{}bytes\_\allowbreak{}before\_\allowbreak{}the\_\allowbreak{}cut} covers the cut rule, and the test \texttt{counts\_\allowbreak{}both\_\allowbreak{}ways\_\allowbreak{}in\_\allowbreak{}one\_\allowbreak{}cycle} drives both directions at once.
+
+\subsection{Reading a 64-bit counter}
+
+A 64-bit byte counter does not fit one 32-bit register.
+The bytes are exposed as \reg{rx\_\allowbreak{}bytes\_\allowbreak{}lo} and \reg{rx\_\allowbreak{}bytes\_\allowbreak{}hi}.
+Reading them one after the other could straddle a carry.
+The rule is to read the high half, the low half, and the high half again, and to repeat until the two high reads agree.
+\texttt{Nic.\_\allowbreak{}wide} in \file{sw/\allowbreak{}hal/\allowbreak{}nic.py} does this up to three times before it gives up.
+
+\subsection{The snapshot crossing}
+
+The counters live in \sig{clk} and the registers in \sig{host\_\allowbreak{}clk}.
+\Cref{sec:nic-cdc} compares the ways to cross; this one is for a value that changes every cycle and must arrive whole.
+A Gray code crossing carries a counter only if it steps by at most one: then every bit pattern a sampler can catch is the old value or the new one.
+A byte counter steps by up to 8 each cycle, so a Gray crossing could deliver a value that never existed, and a 64-bit value could also tear between its halves.
+
+\module{cdc\_\allowbreak{}snapshot} delivers whole values instead.
+It is a toggle handshake (\cref{fig:nic-snap}).
+\begin{enumerate}[nosep]
+\item The source copies its input \sig{d} into \sig{hold} and flips \sig{req}.
+\item The destination sees \sig{req} change through a synchroniser, copies \sig{hold} into \sig{snap}, and flips \sig{ack}.
+\item The source sees \sig{ack} through its own synchroniser, and takes the next snapshot.
+\end{enumerate}
+\sig{hold} does not change from step 1 until step 3 completes, because the source waits for \sig{ack}.
+So the destination always copies a value that is stable, however many bits wide it is.
+The output \sig{q} is \sig{snap}, which is always a value that \sig{d} had.
+
+\begin{figure}[ht]
+\centering
+\input{figures/ch06-snap}
+\caption{The snapshot handshake of \module{cdc\_\allowbreak{}snapshot}.}\label{fig:nic-snap}
+\end{figure}
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The handshake of cdc\_snapshot]The handshake of \module{cdc\_\allowbreak{}snapshot} (\file{rtl/\allowbreak{}l3\_\allowbreak{}infra/\allowbreak{}cdc\_\allowbreak{}snapshot.sv})},label=lst:nic-snapshot]
+    always_ff @(posedge src_clk) begin
+        ack_sync <= {ack_sync[STAGES-2:0], ack};
+        if (ack_sync[STAGES-1] == req) begin  // the last snapshot was taken: take the next
+            hold <= d;
+            req  <= !req;
+        end
+    end
+
+    // ------------------------------------------------------------------ destination
+    always_ff @(posedge dst_clk) begin
+        req_sync <= {req_sync[STAGES-2:0], req};
+        if (req_sync[STAGES-1] != ack) begin
+            snap <= hold;
+            ack  <= req_sync[STAGES-1];
+        end
+    end
+
+    assign q = snap;
+\end{lstlisting}
+
+\module{nic\_\allowbreak{}port} puts all six counters and \sig{preemptions} in one snapshot of $5\times32+2\times64=288$ bits, so the registers read from one instant.
+The crossing lags by at most about $2\cdot\mathrm{STAGES}+2$ cycles of the slower clock, and the next snapshot starts after each completes, so the host sees the counters a few cycles behind the line.
+Only the toggles cross through ASYNC\_REG synchronisers.
+The data path from \sig{hold} to \sig{snap} is not synchronised, so it carries a bus skew constraint instead, that all bits arrive within one period of the faster clock; \file{constraints/\allowbreak{}nic\_\allowbreak{}core.xdc} sets it to 4~ns.
+In the routed JTAG build (\file{build/\allowbreak{}hw/\allowbreak{}nic\_\allowbreak{}sync1\_\allowbreak{}byp\_\allowbreak{}flows16/\allowbreak{}bus\_\allowbreak{}skew.rpt}), the \sig{hold} to \sig{snap} paths of the two ports show actual skews of 1.014~ns and 1.159~ns against the 4~ns requirement, a slack of 2.986~ns and 2.841~ns.
+
+\paragraph{No reset.}
+\module{cdc\_\allowbreak{}snapshot} has no reset, on purpose.
+A reset of one side adds a toggle to the loop.
+After it \sig{hold} could change at the moment the destination samples it, which is exactly what the handshake prevents.
+The flip-flops start from their power-up values, which the FPGA configuration sets.
+To clear a value, clear \sig{d}; the next snapshot carries the zero.
+This is why \module{port\_\allowbreak{}stats} resets in \sig{clk} and the crossing needs nothing.
+
+Two tests, one with a fast source and a slow destination and one the other way round, run a counter that steps by 8 each cycle, verify that every \sig{q} is a value that \sig{d} had, in order, and check that \sig{hold} is still at the instant the destination copies it.
+
+\section{Clock domain crossings}\label{sec:nic-cdc}
+
+\Cref{tab:nic-cdc} lists every crossing in this chapter.
+It groups them by the kind of value that moves.
+\begin{table}[ht]
+\centering
+\caption{Clock domain crossings of the NIC.}\label{tab:nic-cdc}
+\begin{tabularx}{\textwidth}{@{}p{3.2cm}p{2.2cm}p{2.6cm}X@{}}
+\toprule
+Value & Direction & Module & Why it is safe \\
+\midrule
+Ring head and tail, drops, \sig{tx\_\allowbreak{}bad} & line to host & \module{bsp\_\allowbreak{}cdc\_\allowbreak{}gray\_\allowbreak{}count} & the counter steps by at most 1 per source cycle \\
+\sig{rx\_\allowbreak{}tail}, \sig{tx\_\allowbreak{}head} & host to line & \module{ring\_\allowbreak{}index\_\allowbreak{}cdc} & a follower steps the Gray source by 1 per cycle \\
+Ring data and headers & both & \module{ram\_\allowbreak{}dp} & dual-port RAM; each side reads only what a crossed index calls complete \\
+Counters, \sig{preemptions} & line to host & \module{cdc\_\allowbreak{}snapshot} & handshake; the data is still while sampled \\
+Match table, \sig{preempt\_\allowbreak{}en} & host to line & \module{cdc\_\allowbreak{}hold\_\allowbreak{}bus} & settings that hold still; per-bit two-flop synchroniser \\
+Reset of the rings & both & \module{ring\_\allowbreak{}reset\_\allowbreak{}bridge} & four-phase handshake of two single bits \\
+Link status, overflow flags & line to host & \module{bsp\_\allowbreak{}sync\_\allowbreak{}bit} & single-bit level; the flag is sticky and registered before the synchroniser \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Gray code.}
+A binary counter changes several bits at once, and a destination that samples during the change can read any mix.
+Gray code changes one bit per step, so a sample is either the old or the new value.
+The assumption is that the source steps by at most one per cycle of its own clock.
+For the head of a receive ring this holds, because the head moves once per frame and a frame takes many cycles.
+The constraint is that all bits of the crossing arrive within one clock period, which the build checks with \texttt{set\_\allowbreak{}bus\_\allowbreak{}skew}.
+In the same report the Gray paths of the rings show actual skews between 0.495~ns and 1.451~ns against 4~ns, the largest on port 0's transmit tail.
+\module{bsp\_\allowbreak{}cdc\_\allowbreak{}gray\_\allowbreak{}count} is part of the BSP and is not described further.
+
+\paragraph{Held settings.}
+The match table and \sig{preempt\_\allowbreak{}en} cross through \module{cdc\_\allowbreak{}hold\_\allowbreak{}bus}: two flip-flops per bit with no handshake.
+The bits are not sampled together.
+If software changes an entry while a frame is being classified, that frame may meet half of the old entry and half of the new.
+\texttt{Nic.set\_\allowbreak{}match} avoids this by disabling an entry before writing its fields and enabling it last, and the documentation says to change entries while the traffic they match is quiet.
+This crossing is the cheapest one, and it fits because the match table is configuration, not data.
+
+\paragraph{Status bits.}
+Block lock, the SFP pins and the overflow flags cross by \module{bsp\_\allowbreak{}sync\_\allowbreak{}bit} at the top.
+\module{nic\_\allowbreak{}port} registers the classifier's overflow flag, and makes it sticky, before it leaves, because a one-cycle pulse could slip between two samples of the slower clock and because a synchroniser input must have no logic in front of it.
+The flags are sticky and the host clears them by writing a 1 to \reg{status}.
+
+\paragraph{Sign-off.}
+The build checks every crossing.
+The routed JTAG build (\file{nic\_\allowbreak{}sync1\_\allowbreak{}byp\_\allowbreak{}flows16}) has 2366 synchronisers with an overall MTBF reported by Vivado of $1.37\times10^{57}$ years (\file{mtbf.rpt}).
+The PCIe build reports 2497 synchronisers and $1.12\times10^{32}$ years.
+The 161.13~MHz clock of the transceiver, \sig{GTYE4\_\allowbreak{}CHANNEL\_\allowbreak{}TXOUTCLK[0]}, meets timing in the JTAG build with a worst setup slack of 0.221~ns and a worst hold slack of 0.018~ns, over 36\,773 endpoints (\file{timing\_\allowbreak{}summary.rpt}).
+The JTAG build as a whole uses 23\,093 LUTs (14.2\,\%), 21\,944 registers and 116.5 block RAM tiles (32.4\,\%) with port 0 as an order port with 16 flows (\file{utilization.rpt}).
+
+\section{The host bus}\label{sec:nic-bus}
+
+\subsection{AXI4-Lite in one page}
+
+\begin{primer}[AXI4-Lite]
+AXI4-Lite is the simple memory-mapped member of the AXI family.
+A master reads and writes 32-bit words at byte addresses.
+It has five channels, each with a valid and ready handshake.
+A write uses AW (address), W (data and byte strobes) and B (response).
+A read uses AR (address) and R (data and response).
+The channels are independent, so a slave may see the address of a write before its data or the other way round.
+The response is OKAY (0), SLVERR (2) for an access the slave refuses, or DECERR (3) for an address that no slave owns.
+There are no bursts: every transfer is one word.
+\end{primer}
+
+The NIC's host port is one 32-bit AXI4-Lite slave.
+Behind the JTAG-to-AXI master every 32-bit word is its own transaction of about 5~ms on the board, under 1~KB/s, which is enough for bring-up, registers and a ping (\file{docs/\allowbreak{}host.md}).
+Behind the XDMA endpoint of the PCIe build, two masters share it: BAR 0, for registers, and the DMA engine, whose 256-bit bursts \module{axi\_\allowbreak{}to\_\allowbreak{}axil} splits into 32-bit lanes in ascending address order, taking turns through \module{axil\_\allowbreak{}arbiter} (\cref{ch:host}).
+Ascending order matters for the rings: a 64-bit data word or a 128-bit header is written 32 bits at a time and lands with its top lane.
+
+\subsection{Windows}
+
+\module{bsp\_\allowbreak{}axil\_\allowbreak{}demux} cuts the 32-bit address space into windows of $2^{17}=128$~KB.
+Slave $n$ owns $[n\cdot2^{17}, (n+1)\cdot2^{17})$ and receives the 17-bit offset.
+An address beyond the last window answers DECERR, and a read returns 0.
+There are nine windows (\cref{tab:regs-map} in \cref{app:regs}).
+Window 0 is further split by a second demux (\sig{reg\_\allowbreak{}demux\_\allowbreak{}i}) into two halves of $2^{16}=64$~KB.
+\begin{description}[nosep]
+\item[Low half] \module{nic\_\allowbreak{}csr}, which decodes 10 address bits, so its 1~KB block repeats 64 times through the half.
+\item[High half, at \hex{10000}] \module{bsp\_\allowbreak{}axil\_\allowbreak{}drp}, which decodes 10 address bits as well, so DRP register $n$ is at $\hex{10000}+4n$ and the window repeats every 1~KB.
+\end{description}
+Windows 1 to 4 are the first port's rings and windows 5 to 8 the second's, in the order receive data, receive headers, transmit data, transmit headers.
+A tick-to-trade design adds window 9 at \hex{120000}.
+
+The repeats are a consequence of decoding only the low address bits; software uses the documented offsets.
+
+\subsection{Register access}
+
+\module{csr\_\allowbreak{}axil} is the AXI4-Lite front end of every register block.
+It accepts AW and W in either order, pulses \sig{reg\_\allowbreak{}wr} for one cycle with the address, data and byte strobes, and answers B one cycle later; it answers SLVERR when the block flags the address.
+For a read it pulses \sig{reg\_\allowbreak{}rd}, and samples the block's \sig{reg\_\allowbreak{}rdata} in that cycle into R, so \sig{rvalid} comes 2 cycles after the AR handshake cycle.
+One write and one read can be in flight at once.
+
+\subsection{Ring windows}
+
+\module{axil\_\allowbreak{}ring\_\allowbreak{}port} adapts a RAM with words wider than 32 bits to AXI4-Lite.
+Byte address $a$ reaches 32-bit lane $(a/4)\bmod \mathrm{LANES}$ of word $a/(4\cdot\mathrm{LANES})$, and lane 0 is the word's low half.
+A read is issued to the RAM at the AR handshake, so the registered RAM data is ready when \module{csr\_\allowbreak{}axil} samples it.
+A write collects lanes 0 to LANES$-2$ in flip-flops, honouring byte strobes, and writes the whole word to the RAM when its top lane is written.
+That is why software writes lanes low to high.
+A direction with no RAM behind it, such as a write to a receive window, answers SLVERR.
+There are four instances per port: two with 64-bit words (the data rings), and two with 128-bit words (the headers).
+
+\subsection{The DRP and SYSMON}
+
+The Kintex UltraScale+ has a built-in monitor, the SYSMONE4, that measures die temperature and supply voltages.
+It is read through the dynamic reconfiguration port, DRP: a small bus with an enable, a write enable, an 8-bit register address, 16-bit data and a ready flag.
+\module{bsp\_\allowbreak{}axil\_\allowbreak{}drp} bridges AXI4-Lite to it: DRP register $n$ is at byte address $4n$, and data is the low 16 bits of the word.
+It does one access at a time, and if \sig{DRDY} does not come within a timeout it answers SLVERR and waits for the late \sig{DRDY} before the next access, as the monitor requires.
+The \sig{host\_\allowbreak{}clk} is the DRP clock.
+The board tops tie a SYSMONE4 to the window in its default continuous sequence.
+
+\Cref{tab:nic-sysmon} gives the four registers the driver reads and the conversions from \texttt{sysmon\_\allowbreak{}value} in \file{sw/\allowbreak{}hal/\allowbreak{}nic.py}.
+\begin{table}[ht]
+\centering
+\caption{SYSMON readings. $c$ is the 16-bit code in the low bits of the DRP register.}\label{tab:nic-sysmon}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Reading & DRP register & Host address & Formula & Unit \\
+\midrule
+Temperature & \hex{00} & \hex{10000} & $c\cdot509.3140064/65536-280.23087870$ & $^\circ$C \\
+VCCINT & \hex{01} & \hex{10004} & $c\cdot3/65536$ & V \\
+VCCAUX & \hex{02} & \hex{10008} & $c\cdot3/65536$ & V \\
+VCCBRAM & \hex{06} & \hex{10018} & $c\cdot3/65536$ & V \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The formulas are the transfer functions of the SYSMON in the vendor's user guide (UG580), which the driver cites.
+\paragraph{Worked conversions.}
+Three codes show the formulas at work.
+\begin{align*}
+41849 \cdot 509.3140064/65536 - 280.2309 &= 45.0\,^\circ\mathrm{C} && \text{(register \hex{00}, code \hex{A379})}\\
+18569 \cdot 3/65536 &= 0.850\,\mathrm{V} && \text{(register \hex{01}, code \hex{4889})}\\
+39322 \cdot 3/65536 &= 1.800\,\mathrm{V} && \text{(register \hex{02}, code \hex{999A})}
+\end{align*}
+These are arithmetic examples of the formulas, not readings of the card.
+A bitstream built before register map version \hex{00010001} has no DRP window and \texttt{Nic.sysmon} returns \texttt{None}.
+
+\section{The registers}\label{sec:nic-regs}
+
+\subsection{One description, four outputs}
+
+Every control and status register is described once, in a YAML file under \file{csr/\allowbreak{}}, and a generator (\file{tools/\allowbreak{}csrgen}, run by \cmd{make gen}) turns each description into four things:
+\begin{enumerate}[nosep]
+\item the AXI4-Lite register block in SystemVerilog, \file{rtl/\allowbreak{}csr/\allowbreak{}nic\_\allowbreak{}csr.sv}, with one port per field;
+\item the register map for host software, \file{sw/\allowbreak{}hal/\allowbreak{}regmaps/\allowbreak{}nic.py};
+\item a cocotb test that reads and writes every register through AXI4-Lite;
+\item the tables of \cref{app:regs}.
+\end{enumerate}
+The generated files are committed, so the synthesis tools and a reviewer see plain sources.
+\cmd{make gen-check} fails in CI if a generated file no longer matches its YAML.
+This removes the oldest source of bugs in an FPGA driver, the register offset that is wrong in one of two places.
+
+\begin{lstlisting}[language=yaml,caption={Part of the description of the control register (\file{csr/\allowbreak{}nic.yaml}).},label=lst:nic-yaml]
+  - name: ctrl
+    offset: 0x010
+    description: Transceiver and transmit controls.
+    fields:
+      - name: sfp0_loopback
+        bits: [6, 4]
+        access: rw
+        description: SFP0 transceiver loopback (0 normal, 2 near-end PMA, 4 far-end PMA).
+      - {name: sfp1_loopback, bits: [10, 8], access: rw, description: SFP1 transceiver loopback.}
+      - {name: tx_polarity, bits: [13, 12], access: rw, description: TX polarity invert per port.}
+      - {name: rx_polarity, bits: [15, 14], access: rw, description: RX polarity invert per port.}
+      - name: preempt_en
+        bits: 16
+        access: rw
+        reset: 1
+        description: The hot path may cut a host frame on the wire to send at once.
+      - {name: gt_reset, bits: 31, access: rw, description: "Transceiver reset (set, then clear)."}
+\end{lstlisting}
+
+A field has a name, its bits as \texttt{[msb, lsb]} or a single bit number, an access type and an optional reset value.
+A register may have a \texttt{count} and a \texttt{stride}, which makes one copy per port or per table entry.
+The generator turns the field \texttt{preempt\_\allowbreak{}en} of \texttt{ctrl} into the port \sig{ctrl\_\allowbreak{}preempt\_\allowbreak{}en}, which \module{nic\_\allowbreak{}core} connects to \module{nic\_\allowbreak{}port}'s \sig{preempt\_\allowbreak{}en} through the settings crossing.
+Register copies become packed array ports, such as \sig{rx\_\allowbreak{}head} of type \texttt{[1:0][6:0]}.
+
+\Cref{tab:nic-access} lists the access types and the ports they create.
+\begin{table}[ht]
+\centering
+\caption{Access types of the generator (\file{docs/\allowbreak{}registers.md}).}\label{tab:nic-access}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+Access & Software & Hardware ports \\
+\midrule
+\texttt{rw} & reads and writes, byte strobes honoured & output with the value \\
+\texttt{ro} & reads & input \\
+\texttt{w1c} & reads; writing 1 clears a bit & output with the sticky value, \texttt{<port>\_\allowbreak{}set} input \\
+\texttt{wo} & writes; reads 0 & output with the last written value, \texttt{<register>\_\allowbreak{}wr} one-cycle strobe \\
+\texttt{const} & reads & none; with \texttt{param: true} a module parameter \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+A read or write of an address with no register answers SLVERR; a write to a read-only register is ignored.
+The \texttt{\_\allowbreak{}wr} strobe pulses on every write to the register, whatever bytes it strobes, in the same cycle as the new field values.
+Logic that needs a command bit should therefore use the strobe together with the bit, so that a write which leaves the bit at 0 does nothing.
+The flow command register uses it this way.
+
+The generated code for a \texttt{w1c} field shows how little there is to it.
+The field is sticky: a hardware set always wins over a software clear in the same cycle.
+
+\begin{lstlisting}[language=SystemVerilog,caption={[The {w1c} fields of status in the generated block]The \texttt{w1c} fields of \reg{status} in the generated block (\file{rtl/\allowbreak{}csr/\allowbreak{}nic\_\allowbreak{}csr.sv})},label=lst:nic-w1c]
+    // status at 0x014
+    wire wr_status = reg_wr && reg_waddr == 10'h014;
+
+    always_ff @(posedge clk) begin
+        status_cdc_overflow <= (status_cdc_overflow & ~(wr_status ? wbits[19:18] : 2'h0))
+                             | status_cdc_overflow_set;
+        status_demux_overflow <= (status_demux_overflow & ~(wr_status ? wbits[21:20] : 2'h0))
+                               | status_demux_overflow_set;
+        if (rst) begin
+            status_cdc_overflow <= 2'h0;
+            status_demux_overflow <= 2'h0;
+        end
+    end
+\end{lstlisting}
+
+The generated header states the latency, which is that of \module{csr\_\allowbreak{}axil}: read data 2 cycles after the AR handshake, and a write takes effect at the end of the cycle after the later of the AW and W handshakes.
+The same file documents that one read and one write can be in flight.
+
+\subsection{Map of the NIC block}
+
+\Cref{app:regs} lists all the registers.
+\Cref{tab:nic-regsummary} groups them.
+\begin{table}[ht]
+\centering
+\caption{The NIC register block by function. Offsets are in hexadecimal; $p$ is the port.}\label{tab:nic-regsummary}
+\begin{tabularx}{\textwidth}{@{}p{3.1cm}p{3.3cm}X@{}}
+\toprule
+Group & Offsets & Contents \\
+\midrule
+Identity & \hex{000}--\hex{00C} & \reg{id} (\texttt{"AS02"}), \reg{version} (\hex{00010001}), \reg{design} (\texttt{"NIC1"}), \reg{scratch} \\
+Control, status & \hex{010}, \hex{014} & transceiver loopback, polarity, \reg{preempt\_\allowbreak{}en}, \reg{gt\_\allowbreak{}reset}; locks, SFP pins, sticky overflow flags, \reg{ring\_\allowbreak{}reset} \\
+Ring state & \hex{040}$+\hex{20}p$ .. \hex{05C}$+\hex{20}p$ & \reg{rx\_\allowbreak{}head}, \reg{rx\_\allowbreak{}tail}, \reg{rx\_\allowbreak{}drops}, \reg{rx\_\allowbreak{}oversize}, \reg{tx\_\allowbreak{}head}, \reg{tx\_\allowbreak{}tail}, \reg{tx\_\allowbreak{}bad}, \reg{preemptions} \\
+Match table & \hex{100}$+\hex{40}e$ .. \hex{120}$+\hex{40}e$ & eight entries, $e=4p+i$ for entry $i$ of port $p$: control, value and mask of MAC, ethertype, IP, protocol, port \\
+Flow command & \hex{300}--\hex{31C} & port 0's flow table, when built with flows \\
+Port counters & \hex{380}$+\hex{20}p$ .. \hex{39C}$+\hex{20}p$ & frames, bytes (low and high), bad frames, each way \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The ring indices are 7 bits wide: 64 slots, wrapping at 128.
+\reg{rx\_\allowbreak{}head} and \reg{tx\_\allowbreak{}tail} are read-only, as hardware owns them; \reg{rx\_\allowbreak{}tail} and \reg{tx\_\allowbreak{}head} are read-write, as the host owns them.
+The host may rewrite its own indices only forward.
+\texttt{Nic} reads both when it starts, so a restarted program continues where the last one stopped.
+
+\subsection{The version and the identity}
+
+\reg{id} reads \hex{41533032}, the ASCII text \texttt{AS02} for the board family, and \reg{design} reads \hex{4E494331}, \texttt{NIC1}.
+\texttt{Nic} checks both at start-up and raises \texttt{NicError} if either differs.
+Software never sees a refused BAR read as an error: the CPU's load returns \hex{FFFFFFFF} (\file{docs/\allowbreak{}host.md}), so this check is also what notices a card that is not there or is in the wrong state.
+\reg{version} is \texttt{0xMMMMmmmm}.
+The value \hex{00010001} has major 1 and minor 1.
+The driver refuses a different major.
+Minor 1 added the traffic counters and the SYSMON window; \texttt{Nic.has\_\allowbreak{}telemetry} is true from minor 1, and an older bitstream makes \texttt{Nic.traffic} and \texttt{Nic.sysmon} return \texttt{None}.
+
+\subsection{The match table registers}
+
+The table has eight entries, four per port: entry $e$ belongs to port $\lfloor e/4\rfloor$, and entry $e\bmod4$ of that port.
+Each entry has an enable bit, a mirror bit, a sink set in bits 9:8 and a value and mask for each field.
+The mapping to the fields of \module{line\_\allowbreak{}pkg} is:
+\begin{itemize}[nosep]
+\item \reg{match\_\allowbreak{}mac\_\allowbreak{}lo} holds the last four bytes of the destination MAC, byte 5 in bits 7:0, and \reg{match\_\allowbreak{}mac\_\allowbreak{}hi} holds the first two bytes in bits 15:0 and the ethertype in bits 31:16;
+\item \reg{match\_\allowbreak{}ip} is the destination IPv4 address, first byte in bits 31:24;
+\item \reg{match\_\allowbreak{}l4} holds the IP protocol in bits 7:0 and the destination port in bits 31:16;
+\item \reg{mask\_\allowbreak{}*} mirrors each of these.
+\end{itemize}
+\texttt{Nic.set\_\allowbreak{}match} writes the control register first with the enable bit clear, then the value and mask registers, then the control register with the final enable bit, so the entry is disabled while its fields change; \cref{sec:nic-cdc} explains why the order matters.
+
+\subsection{A bring-up sequence}
+
+The sequence below, from \file{docs/\allowbreak{}nic.md} and \texttt{sw/\allowbreak{}hal/\allowbreak{}nic.py}, takes a card with a loaded bitstream to traffic.
+\begin{enumerate}[nosep]
+\item Read \reg{id}, \reg{design} and \reg{version}; check them.
+\item Wait for \reg{status.ring\_\allowbreak{}reset} to read 0.
+\item Read \reg{status}: \reg{qpll0\_\allowbreak{}lock}, \reg{tx\_\allowbreak{}done}, \reg{rx\_\allowbreak{}done} and \reg{block\_\allowbreak{}lock} should be 1 for each cabled port; \reg{los} should be 0.
+\item Read \reg{rx\_\allowbreak{}tail}, \reg{tx\_\allowbreak{}head} to learn where the host's indices stand.
+\item Program the match table; leave entries disabled for plain NIC behaviour.
+\item Read \reg{rx\_\allowbreak{}head}[$p$] to see frames; read the headers and data from the windows; write \reg{rx\_\allowbreak{}tail}.
+\item To send, write data, header and \reg{tx\_\allowbreak{}head}.
+\end{enumerate}
+The PCIe path adds one caveat that the board has not yet confirmed, stated in \file{docs/\allowbreak{}host.md}: that the XDMA reports a host-to-card transfer complete only after its writes have landed, which \texttt{Nic.send} relies on before it writes the header and index over the BAR.
+
+\section{How the tests cover the chapter}
+
+Every module has its own cocotb test under \file{tb/\allowbreak{}}, in the same path as the module under \file{rtl/\allowbreak{}}, and \file{tools/\allowbreak{}check\_\allowbreak{}tb\_\allowbreak{}map} fails the build when a module has none.
+\Cref{tab:nic-tests} lists the tests this chapter relies on.
+\begin{table}[ht]
+\centering
+\caption{Unit tests of the modules in this chapter.}\label{tab:nic-tests}
+\begin{tabularx}{\textwidth}{@{}p{4.2cm}X@{}}
+\toprule
+Test file & What it checks \\
+\midrule
+\file{tb/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}test\_\allowbreak{}line\_\allowbreak{}ts.py} & stamps with and without \sig{USE\_\allowbreak{}MARK}, held to the end of the frame \\
+\file{tb/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}test\_\allowbreak{}line\_\allowbreak{}hdr\_\allowbreak{}fields.py} & fields of 300 random frames, \sig{done} once per frame at the stated latency \\
+\file{tb/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}test\_\allowbreak{}line\_\allowbreak{}match\_\allowbreak{}entry.py} & the RTL against the Python model \\
+\file{tb/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}test\_\allowbreak{}line\_\allowbreak{}demux.py} & routing of mixed traffic, back-to-back frames, runts, first-beat latency 6 \\
+\file{tb/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}test\_\allowbreak{}line\_\allowbreak{}mux\_\allowbreak{}arb.py} & priority and grant hold \\
+\file{tb/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}test\_\allowbreak{}line\_\allowbreak{}preempt.py} & the cut sequence cycle by cycle \\
+\file{tb/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}test\_\allowbreak{}line\_\allowbreak{}mux.py} & mixed traffic with preemption on the real MAC, parking, no preemption \\
+\file{tb/\allowbreak{}l1\_\allowbreak{}host/\allowbreak{}test\_\allowbreak{}host\_\allowbreak{}pkt\_\allowbreak{}rx.py} & frames and headers reach a host in another clock \\
+\file{tb/\allowbreak{}l1\_\allowbreak{}host/\allowbreak{}test\_\allowbreak{}host\_\allowbreak{}pkt\_\allowbreak{}tx.py} & gapless, in-order transmit with poison \\
+\file{tb/\allowbreak{}l3\_\allowbreak{}infra/\allowbreak{}test\_\allowbreak{}ring\_\allowbreak{}writer.py}, \file{test\_\allowbreak{}ring\_\allowbreak{}reader.py} & whole records, drops, frame reset \\
+\file{tb/\allowbreak{}l3\_\allowbreak{}infra/\allowbreak{}test\_\allowbreak{}ring\_\allowbreak{}reset\_\allowbreak{}bridge.py} & power-up, host resets at both clock ratios, a stopped line clock \\
+\file{tb/\allowbreak{}l3\_\allowbreak{}infra/\allowbreak{}test\_\allowbreak{}cdc\_\allowbreak{}snapshot.py} & whole values in order, fast and slow \\
+\file{tb/\allowbreak{}nic/\allowbreak{}test\_\allowbreak{}port\_\allowbreak{}stats.py} & the counters, a cut frame, line reset \\
+\file{tb/\allowbreak{}nic/\allowbreak{}test\_\allowbreak{}nic\_\allowbreak{}port.py} & host ring to MAC, looped back, to classifier and host ring; cuts \\
+\file{tb/\allowbreak{}nic/\allowbreak{}test\_\allowbreak{}nic\_\allowbreak{}core.py} & the host software against the RTL and the Python mock, register by register \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Two of these tests join the layers.
+\file{test\_\allowbreak{}nic\_\allowbreak{}port.py} loops a port's transmit side into its own receive side through the real MAC and checks that frames sent from the host ring come back through the classifier into the receive ring unchanged, with both counters consistent.
+\file{test\_\allowbreak{}nic\_\allowbreak{}core.py} runs \texttt{sw.hal.nic.Nic}, the real driver, over the AXI-Lite port of \module{nic\_\allowbreak{}core}, and compares every register and error probe with \texttt{MockNic}, a Python model of the card; it also runs a pcap round trip between the two cages.
+Those two tests are how the register map, the windows, the rings and the counters stay consistent between the RTL and the software.
+\Cref{ch:captures} decodes frames that were captured on the wire from a card running this design.
+

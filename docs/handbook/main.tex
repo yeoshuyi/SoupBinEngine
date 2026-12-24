@@ -1,0 +1,143 @@
+% SoupBinEngine technical handbook. Build: ./build.sh (whole book) or ./build.sh ch05 (one chapter).
+\documentclass[11pt,a4paper,oneside]{report}
+
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{multirow}
+\usepackage{siunitx}
+\usepackage[table]{xcolor}
+\usepackage{float}
+\usepackage{parskip}
+\usepackage{enumitem}
+\usepackage{bytefield}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc,decorations.pathreplacing,
+  matrix,backgrounds,chains}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepackage{listings}
+\usepackage[most]{tcolorbox}
+\usepackage[style=ieee,backend=biber]{biblatex}
+\addbibresource{chapters/ch01.bib}
+\addbibresource{chapters/ch02.bib}
+\addbibresource{chapters/ch03.bib}
+\addbibresource{chapters/ch04.bib}
+\addbibresource{chapters/ch05.bib}
+\addbibresource{chapters/ch06.bib}
+\addbibresource{chapters/ch07.bib}
+\addbibresource{chapters/ch08.bib}
+\addbibresource{chapters/ch09.bib}
+\addbibresource{chapters/ch10.bib}
+\addbibresource{chapters/ch11.bib}
+\addbibresource{chapters/appA.bib}
+\addbibresource{chapters/appB.bib}
+\usepackage[hidelinks]{hyperref}
+\usepackage[capitalise,noabbrev]{cleveref}
+\graphicspath{{figures/}}
+
+\sisetup{group-separator={\,},group-minimum-digits=4}
+% \file and \texttt paths cannot hyphenate: let TeX stretch lines rather than overrun them.
+\setlength{\emergencystretch}{5em}
+
+% Names in running text.
+\newcommand{\file}[1]{\texttt{#1}}       % a path in the repository
+\newcommand{\module}[1]{\texttt{#1}}     % an RTL module or Python class
+\newcommand{\sig}[1]{\texttt{#1}}        % a signal or port
+\newcommand{\reg}[1]{\texttt{#1}}        % a register or field
+\newcommand{\cmd}[1]{\texttt{#1}}        % a shell command
+\newcommand{\hex}[1]{\texttt{0x#1}}      % a hexadecimal value
+
+% A short aside for readers who know RTL but not networking.
+\newtcolorbox{primer}[1][]{colback=blue!3,colframe=blue!40!black,boxrule=0.5pt,arc=1pt,
+  fonttitle=\bfseries,title={#1}}
+
+\definecolor{codebg}{gray}{0.97}
+\lstdefinelanguage{SystemVerilog}{
+  morekeywords={module,endmodule,input,output,inout,logic,wire,reg,bit,byte,int,
+    always_ff,always_comb,always_latch,assign,begin,end,if,else,case,endcase,unique,priority,
+    default,for,generate,endgenerate,genvar,localparam,parameter,typedef,struct,packed,enum,
+    package,endpackage,import,function,endfunction,return,posedge,negedge,or,and,not,var,
+    initial,automatic,interface,endinterface,modport,casez,inside},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+}
+\lstdefinelanguage{yaml}{
+  morekeywords={true,false,null},
+  morecomment=[l]{\#},
+  morestring=[b]",
+  morestring=[b]',
+}
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{green!40!black}\itshape,
+  stringstyle=\color{red!50!black},
+  backgroundcolor=\color{codebg},
+  frame=single,framerule=0.3pt,rulecolor=\color{gray!50},
+  breaklines=true,columns=fullflexible,keepspaces=true,
+  numbers=none,captionpos=t,xleftmargin=0.5em,xrightmargin=0.5em,
+  showstringspaces=false,upquote=true,literate={-}{-}1,
+}
+
+% ./build.sh chNN defines \onlychapter so that a single chapter builds on its own.
+\ifdefined\onlychapter
+  \includeonly{chapters/\onlychapter}
+\fi
+
+\newcommand{\booktitle}{SoupBinEngine}
+\newcommand{\booksubtitle}{A low-latency 10GbE trading NIC on the AS02MC04 (Kintex UltraScale+):\\
+  design, protocols and measurements}
+\newcommand{\bookauthor}{Yeo Shu Yi}
+
+\begin{document}
+
+\hypersetup{pageanchor=false}
+\begin{titlepage}
+  \centering
+  \vspace*{4cm}
+  {\Huge\bfseries \booktitle\par}
+  \vspace{1cm}
+  {\Large \booksubtitle\par}
+  \vspace{2cm}
+  {\large \bookauthor\par}
+  \vfill
+  {\large \today\par}
+\end{titlepage}
+\hypersetup{pageanchor=true}
+
+\pagenumbering{roman}
+\tableofcontents
+\listoffigures
+\listoftables
+\lstlistoflistings
+\cleardoublepage
+\pagenumbering{arabic}
+
+\include{chapters/ch01}  % Introduction and system overview        \label{ch:overview}
+\include{chapters/ch02}  % 10GBASE-R physical layer                 \label{ch:phy}
+\include{chapters/ch03}  % Ethernet MAC                             \label{ch:mac}
+\include{chapters/ch04}  % ARP, IPv4, UDP, TCP on the card          \label{ch:net}
+\include{chapters/ch05}  % MoldUDP64, ITCH, SoupBinTCP, OUCH        \label{ch:market}
+\include{chapters/ch06}  % The NIC: line side, rings, registers     \label{ch:nic}
+\include{chapters/ch07}  % Flows, order port and tick-to-trade      \label{ch:t2t}
+\include{chapters/ch08}  % Host channels: PCIe/XDMA and JTAG        \label{ch:host}
+\include{chapters/ch09}  % Host software, exchange simulator, console \label{ch:software}
+\include{chapters/ch10}  % Verification, build and timing closure   \label{ch:verif}
+\include{chapters/ch11}  % On the wire: captures decoded            \label{ch:captures}
+
+\appendix
+\include{chapters/appA}  % Register maps                            \label{app:regs}
+\include{chapters/appB}  % Glossary                                 \label{app:glossary}
+
+\printbibliography[heading=bibintoc]
+
+\end{document}

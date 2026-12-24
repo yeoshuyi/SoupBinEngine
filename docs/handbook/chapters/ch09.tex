@@ -1,0 +1,1712 @@
+\chapter{Host software, the exchange simulator and the console}\label{ch:software}
+
+
+The card is meant to trade on its own, in about 20 clock cycles (some \qty{120}{ns}) from the start of a market-data frame on the wire to the start of its order (\cref{ch:t2t}).
+Everything around that decision is software: the order book the strategy reads, the rules that tell the card what to buy, the order sessions the card sends on, the exchange the card trades against, and a web console that shows the whole loop and drives it.
+This chapter describes that software.
+One fact shapes it: the flow table, the stamper and the register map of the trading block are RTL, but the trigger that fires on the feed is still a Python model (\file{sw/hal/mock\_t2t.py}) behind that register map.
+The software drives the model and the RTL through the same registers, so it does not change when the trigger moves into the bitstream.
+It is Python, it lives in \file{sw/} and \file{tools/}, and it runs unchanged against three different cards: the RTL in simulation, a Python model of the card, and the board.
+
+The chapter has five parts.
+\Cref{sec:sw-map} maps the packages.
+\Cref{sec:sw-book} builds the host order book from the ITCH feed and explains how it is checked against the exchange's own book.
+\Cref{sec:sw-exchange} describes the exchange simulator in detail: the matching engine, the market-data publisher, the order server, the bots, the kernel daemon and the network namespace.
+\Cref{sec:sw-session,sec:sw-strategy} cover the order session client and the strategy with its rules.
+\Cref{sec:sw-console} covers the console.
+The protocols themselves (MoldUDP64, ITCH, SoupBinTCP, OUCH) are defined in \cref{ch:market}; this chapter only names the messages it uses.
+
+\section{The package map}\label{sec:sw-map}
+
+\Cref{fig:sw-map} shows how the packages connect.
+The idea behind the layout is that every piece of host code talks to the card through one narrow interface, a 32-bit register bus, and every piece of exchange code is pure logic with no I/O.
+Both choices let the same code run in a unit test, in a one-process lab, against a TAP device, and on a wire.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners=1pt,align=center,font=\footnotesize,minimum height=7mm,inner sep=3pt},
+  hw/.style={box,fill=blue!6},
+  ex/.style={box,fill=orange!10},
+  ap/.style={box,fill=green!8},
+  arr/.style={-{Stealth[length=2mm]},thick},
+  node distance=6mm and 8mm]
+  \node[ap,minimum width=3.4cm] (con) {console\\\file{sw/apps/console}};
+  \node[ap,right=of con,minimum width=3.4cm] (strat) {strategy\\\file{sw/strategy}};
+  \node[ap,right=of strat,minimum width=3.4cm] (ctl) {rules\\\file{sw/apps/t2tctl}};
+  \node[ap,below=of con,minimum width=3.4cm] (book) {order book\\\file{sw/book}};
+  \node[ap,below=of strat,minimum width=3.4cm] (sess) {order session\\\file{sw/apps/t2tsession}};
+  \node[hw,below=of ctl,minimum width=3.4cm] (hal) {register model\\\file{sw/hal}};
+  \node[hw,below=of book,minimum width=3.4cm] (pkt) {frames and capture\\\file{sw/pktio}};
+  \node[hw,below=of sess,minimum width=3.4cm] (flow) {TCP client\\\file{sw/flow}};
+  \node[hw,below=of hal,minimum width=3.4cm] (proto) {codecs\\\file{sw/proto}};
+  \node[ex,below=12mm of pkt,minimum width=3.4cm] (lab) {exchange logic\\\file{tools/mock\_titan}};
+  \node[ex,right=of lab,minimum width=5.6cm] (dmn) {daemon on kernel sockets\\\file{kernel.py}, \file{control.py}};
+  \draw[arr] (con) -- (strat);
+  \draw[arr] (strat) -- (ctl);
+  \draw[arr] (con) -- (book);
+  \draw[arr] (strat) -- (book);
+  \draw[arr] (con) -- (sess);
+  \draw[arr] (ctl) -- (hal);
+  \draw[arr] (sess) -- (flow);
+  \draw[arr] (flow) -- (pkt);
+  \draw[arr] (book) -- (pkt);
+  \draw[arr] (pkt) -- (lab);
+  \draw[arr] (hal) -- (proto);
+  \draw[arr] (pkt) -- (proto);
+  \draw[arr,dashed] (lab) -- (dmn);
+\end{tikzpicture}
+\caption{The software packages. An arrow points from a user to what it uses. Green boxes are applications, blue boxes are the host's view of the card and the wire, orange boxes are the exchange. The dashed arrow marks that the daemon wraps the same exchange logic.}
+\label{fig:sw-map}
+\end{figure}
+
+\begin{table}[tbp]
+\centering
+\caption{What each package holds.}
+\label{tab:sw-packages}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Package & Contents \\
+\midrule
+\file{sw/proto} & Encoders and decoders for the protocol layouts in \file{proto/*.yaml}: \file{moldudp64.py}, \file{soupbintcp.py}, ITCH and OUCH field tables under \file{fields/}, and the generic codec in \file{codec.py} and \file{model.py}. \\
+\file{sw/hal} & The register-level view of the card. \module{CsrBus} is the 32-bit bus interface, with \module{JtagBus}, \module{XdmaBus}, \module{SimBus} and the Python card model \module{MockNic} behind it. \module{Nic} and \module{T2t} give names to registers. \\
+\file{sw/pktio} & Frame ports, the match-table entry for the feed, \file{feed.py} (the host's copy of the feed), the virtual \module{Cable}, the \module{TapBridge}, pcap files, and the lab \module{Profile} of addresses and ports. \\
+\file{sw/flow} & \module{TcpClient}: ARP, the handshake, retransmission, and the hand-off of a connection to a card flow. See \cref{ch:t2t}. \\
+\file{sw/book} & The host order book: \module{OrderBook}, \module{Sequencer}, \module{MarketBook}. \\
+\file{sw/apps/t2tsession} & \module{OrderSession}: one partition's SoupBinTCP/OUCH session. \\
+\file{sw/apps/t2tctl} & Rule sets, validation, compilation into table rows, the \module{Controller}, and the host executor. \\
+\file{sw/strategy} & The \module{Strategy} protocol, the \module{BboLifter} example and the \module{Runner}. \\
+\file{sw/apps/console} & The runtime, the web server, the capture decoder, the telemetry and the page. \\
+\file{tools/mock\_titan} & The exchange simulator: engine, publisher, order server, bots, network stack, kernel daemon, control channel and wire capture. \\
+\file{tools/synth\_titan\_feed} & A synthetic ITCH feed generator, used for tests and for pcap files that stand in for a real feed. \\
+\file{scripts/exch\_netns.sh} & Sets up the network namespace the daemon runs in. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{primer}[Why Python, and why a model of the card]
+Nothing in this chapter is on the hot path.
+The hot path belongs to the card (\cref{ch:t2t}), and a strategy only changes the limits the card compares against.
+Python is fast enough for that, and it makes the model easy to keep exact: \module{MockNic} implements the card's register map in Python, and a testbench in \file{tb/nic/} reads every register from both the RTL and the model and compares the answers.
+A bug in the model shows up as a failing RTL test, not as a surprise on the board.
+\end{primer}
+
+\section{The host order book}\label{sec:sw-book}
+
+\subsection{Why the host keeps the book}
+
+The FPGA holds no order book.
+It matches armed Order Book IDs and checks each message's own fields against limits the host sets.
+The reason is the shape of the feed.
+SGX Titan ITCH is market by order.
+An Add Order message carries the order's side, price and quantity.
+An Order Executed or Order Delete message carries only the order ID and side.
+Even the best bid and offer therefore need a table of every live order, and the board has no external memory to hold it.
+The table, gap recovery and verification all sit naturally in software.
+
+The book is built from the copy of the feed the card mirrors to the host, so it sees exactly the frames the FPGA triggers on.
+One match-table entry on the feed port, built by \texttt{feed\_entry} in \file{sw/pktio/feed.py}, sends the market-data multicast group to the hot path and, through its mirror bit, into the host receive ring as well.
+\module{FeedCopy} takes the UDP datagrams out of those frames and passes their payloads to \module{MarketBook}.
+It counts and leaves alone everything else on the port, frames that arrived with a bad FCS, and IPv4 fragments, which carry only part of a datagram and are not reassembled.
+
+\subsection{Data structures}
+
+\module{OrderBook} (\file{sw/book/order\_book.py}) holds one instrument.
+It keeps two structures.
+
+\begin{itemize}
+\item \texttt{orders}, a dictionary keyed by the pair (side, order ID).
+The key includes the side because order IDs are unique per side only.
+\item One \texttt{\_Side} per side, which aggregates the orders into price levels.
+Each side keeps a sorted list of prices and a dictionary from price to a two-element list, quantity and order count.
+\end{itemize}
+
+An order with no price (the \hex{80000000} pattern, which the decoder returns as \texttt{None}) is kept in \texttt{orders} but sits outside the levels.
+\Cref{lst:sw-side} shows the level bookkeeping.
+
+\begin{lstlisting}[language=Python,caption={Price levels of one side (\file{sw/book/order\_book.py}).},label=lst:sw-side]
+class _Side:
+    """One side's levels, with their prices kept sorted (ascending) for best and depth."""
+
+    def __init__(self, best_is_highest: bool) -> None:
+        self._best_is_highest = best_is_highest
+        self._prices: list[int] = []
+        self._levels: dict[int, list[int]] = {}  # price -> [quantity, orders]
+
+    def add(self, price: int, quantity: int) -> None:
+        level = self._levels.get(price)
+        if level is None:
+            bisect.insort(self._prices, price)
+            self._levels[price] = [quantity, 1]
+        else:
+            level[0] += quantity
+            level[1] += 1
+
+    def reduce(self, price: int, quantity: int, removed: bool) -> None:
+        level = self._levels[price]
+        level[0] -= quantity
+        level[1] -= int(removed)
+        if level[1] == 0:
+            del self._levels[price]
+            del self._prices[bisect.bisect_left(self._prices, price)]
+\end{lstlisting}
+
+The price list is sorted ascending.
+\texttt{depth} walks it from the end for the bid side and from the start for the offer side, so the best price comes first.
+Inserting a new price costs a binary search plus a list insert, which is acceptable at the depths the lab produces.
+A book that held thousands of levels would want a different structure, and the interface (\texttt{best}, \texttt{depth}, \texttt{level}) would not change.
+
+\subsection{Handling the messages}
+
+\module{MarketBook} (\file{sw/book/market.py}) applies one decoded ITCH message at a time and returns an \module{Update} for strategy logic.
+\Cref{tab:sw-itch-handling} lists what each message does.
+
+\begin{table}[tbp]
+\centering
+\caption{ITCH messages the host book acts on.}
+\label{tab:sw-itch-handling}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+Type & Update kind & Effect on the book \\
+\midrule
+\texttt{R} Order Book Directory & \texttt{directory} & Records symbol, price decimals and round lot size. Keeps an existing trading state. Creates the instrument's empty book. \\
+\texttt{O} Order Book State & \texttt{state} & Records the state name, for example \texttt{CONTINUOUS}. \\
+\texttt{A} Add Order & \texttt{add} & \texttt{OrderBook.add}: files the order and adds its quantity to its price level. \\
+\texttt{E} Order Executed & \texttt{execute} & \texttt{OrderBook.execute}: takes the executed quantity off the order and its level. The order leaves the book when nothing is left. The update carries the order's own price. \\
+\texttt{C} Executed With Price & \texttt{execute} & As \texttt{E}, but the update carries the trade price, which differs from the order's. \\
+\texttt{D} Order Delete & \texttt{delete} & \texttt{OrderBook.delete}: removes the order and its remaining quantity from its level. \\
+\texttt{P} Trade & \texttt{trade} & No book change. The update carries price and quantity for strategy logic. \\
+\texttt{T} Seconds & none & Sets the second the following nanosecond stamps are relative to. \\
+End of Snapshot & none & Tells the sequencer the sequence number the live feed continues from. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+There is no replace message in this subset of the feed.
+A replace at the exchange appears on the feed as a Delete of the old order followed by an Add of the new one, which the book handles like any other pair.
+A message the book cannot apply, such as an execution of an order it never saw, raises \texttt{BookError}.
+\module{MarketBook} records it in \texttt{problems} and sets \texttt{stale}.
+\Cref{lst:sw-apply} shows the dispatch and the \texttt{top\_changed} computation.
+
+\begin{lstlisting}[language=Python,caption={Applying one message (\file{market.py}).},label=lst:sw-apply]
+        time_ns = self.second * NS_PER_SECOND + msg.number("timestamp_ns")
+        obid = msg.number("order_book_id")
+        before = self.top(obid)
+        try:
+            update = handler(self, msg, obid, time_ns, sequence)
+        except BookError as e:
+            self.problems.append(f"sequence {sequence}: {e}")
+            self.stale = True
+            return []
+        if update.kind in ("add", "execute", "delete"):
+            update = replace(update, top_changed=before != self.top(obid))
+        return [update]
+\end{lstlisting}
+
+\texttt{top\_changed} compares the best bid and best offer levels before and after.
+\module{Level} is a frozen dataclass of price, quantity and order count, so the comparison also fires when only the quantity or the order count at the top changes.
+It is the cue strategy logic uses to recompute its rules.
+
+\subsection{Sequencing, gaps and trust}
+
+\module{Sequencer} (\file{sw/book/sequencer.py}) sits in front of the book.
+MoldUDP64 numbers every message, and UDP can drop, duplicate and reorder datagrams.
+The sequencer delivers each message exactly once and in order, using the packet's first sequence number and message count.
+
+\begin{itemize}
+\item A packet whose last message is below the expected number is a duplicate. Its messages are counted and dropped.
+\item A packet that starts below the expected number but ends above it is delivered from the expected number on, so only its new part is applied.
+\item A packet that starts above the expected number is held.
+Held packets are released as soon as the missing messages arrive, late or re-sent.
+\item If more than \texttt{hold} packets (64 by default) wait, or the caller calls \texttt{give\_up()}, the missing range is declared lost, recorded as a \texttt{Gap}, and delivery resumes from the first held packet.
+\end{itemize}
+
+\texttt{missing} reports the first missing sequence number and the count, which is what a retransmission request would carry.
+\Cref{lst:sw-seq} is the heart of it.
+
+\begin{lstlisting}[language=Python,caption={The sequencer's decision for each packet (\file{sw/book/sequencer.py}).},label=lst:sw-seq]
+        if not packet.messages:
+            return  # heartbeat or end of session: nothing to deliver
+        if packet.next_sequence <= self.expected:
+            self.duplicates += len(packet.messages)
+            return
+        if packet.sequence > self.expected:
+            if packet.sequence in self._held:
+                self.duplicates += len(packet.messages)
+            self._held.setdefault(packet.sequence, packet)
+            if len(self._held) > self.hold:
+                yield from self._give_up()
+            return
+        yield from self._deliver(packet)
+        yield from self._drain()
+\end{lstlisting}
+
+A gap marks the book \texttt{stale}, and a stale book must not drive rules.
+It is rebuilt with \texttt{load\_snapshot()}, which takes the directory, states and resting orders of a snapshot ending in an End of Snapshot message.
+That message names the sequence number the live feed continues from, and the sequencer's \texttt{expect()} is set to it.
+Live packets that overlap the snapshot are dropped as duplicates.
+The card's own hot path takes the other course: on a gap it disarms every entry (\cref{ch:t2t}) and waits for the host to re-arm.
+
+\subsection{How the host book is checked against the exchange}
+
+The exchange simulator holds the true book, so the host book can be compared to it level by level.
+The comparison appears in four places.
+
+\begin{enumerate}
+\item \textbf{Publisher test.} \file{tools/mock\_titan/test\_publisher.py} runs random operations (entries, immediate-or-cancel orders, cancels, replaces) through an \module{Engine} and a \module{Publisher}, feeds every packet to a \module{MarketBook}, and compares its depth with the engine's after every event.
+\item \textbf{Reference test.} The tests in \file{sw/book/} compare the book with a brute-force reference on the synthetic feed, played through real Ethernet and UDP frames: a clean feed, duplicates, reordering, heartbeats, gaps with the exact ranges lost, and a snapshot taken halfway followed by an overlapping live feed.
+\item \textbf{RTL test.} \file{tb/top/test\_top\_nic\_feed\_copy.py} sends a synthetic feed with a gap, a duplicate and a reordered pair, mixed with other traffic, through the cable into the card.
+The book built from the host ring must equal the book built straight from the pcap, both while it waits for the missing packet and after it gives up.
+\item \textbf{The console.} Every snapshot carries a \texttt{match} flag per instrument, computed in \texttt{Runtime.\_book\_view} by comparing the host book's levels with the exchange's, every level and not only the ones shown.
+The 60-second runtime test asserts the flag in every snapshot, not only the last.
+\end{enumerate}
+
+In netns mode the exchange's ladders arrive from the daemon's poll every 20 ms and are five levels deep, so the console compares five levels, and a busy book can show a mismatch for a moment.
+With the bots quiet, the books match.
+
+\section{The exchange simulator}\label{sec:sw-exchange}
+
+\file{tools/mock\_titan} stands where SGX Titan would.
+Plugged into the partner NIC that is cabled to the card, it publishes market data, takes order sessions, matches orders, and runs other participants the card can trade against.
+The decision that shapes everything below is that the logic does no I/O.
+The engine, the publisher, the order sessions and the bots take the time as an argument and return bytes or events.
+Two shells wrap it: a one-process lab on a userspace network stack (optionally behind a TAP device), and a daemon on kernel sockets.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners=1pt,align=center,font=\footnotesize,minimum height=8mm,inner sep=3pt},
+  logic/.style={box,fill=orange!10},
+  shell/.style={box,fill=gray!10},
+  arr/.style={-{Stealth[length=2mm]},thick},
+  lbl/.style={font=\scriptsize,midway,fill=white,inner sep=1pt}]
+  \node[logic,minimum width=2.8cm] (bots) {bots\\\file{bots.py}};
+  \node[logic,minimum width=2.8cm,right=22mm of bots] (eng) {matching engine\\\file{engine.py}};
+  \node[logic,minimum width=3.2cm,right=22mm of eng] (srv) {order server\\\file{exchange.py}};
+  \node[logic,minimum width=2.8cm,below=14mm of eng] (pub) {publisher\\\file{publisher.py}};
+  \draw[arr] (bots) -- node[lbl]{orders} (eng);
+  \draw[arr] ([yshift=2mm]srv.west) -- node[lbl,above=1pt]{orders} ([yshift=2mm]eng.east);
+  \draw[arr] (eng) -- node[lbl]{book events} (pub);
+  \draw[arr] ([yshift=-2mm]eng.east) -- node[lbl,below=1pt]{participant events} ([yshift=-2mm]srv.west);
+  \node[shell,minimum width=4.6cm,below=14mm of pub,xshift=-27mm] (lab) {lab shell\\\file{lab.py}, \file{netstack.py}};
+  \node[shell,minimum width=4.6cm,below=14mm of pub,xshift=27mm] (kern) {daemon shell\\\file{kernel.py}, \file{control.py}};
+  \draw[arr] (pub) -- (lab);
+  \draw[arr] (pub) -- (kern);
+  \node[font=\scriptsize,below=1mm of lab] {frames on a cable};
+  \node[font=\scriptsize,below=1mm of kern] {sockets, TAP, multicast};
+\end{tikzpicture}
+\caption{The exchange: pure logic in the top half, two shells around it. The publisher turns book events into MoldUDP64 packets, and the order server turns participant events into SoupBinTCP replies. Both shells also carry the order server's TCP sessions.}
+\label{fig:sw-exchange}
+\end{figure}
+
+\subsection{The matching engine}
+
+\module{Engine} (\file{tools/mock\_titan/engine.py}) keeps one price-time book per instrument.
+An \module{InstrumentSpec} gives the Order Book ID, symbol, price decimals, round lot and partition.
+Every call takes the current time in nanoseconds and returns the events it caused, in order.
+The matching rules are those of a continuous order book.
+
+\begin{itemize}
+\item An incoming order trades against the other side, best price first, oldest first at a price, at the resting order's price.
+\item What is left rests on the book for a day order (\texttt{time\_in\_force} 0).
+For an immediate-or-cancel order (3), the rest is canceled.
+\item A replace takes the order off the book and enters the new one under a new token, so it always loses time priority.
+\item A cancel of an unknown or finished token is ignored, as in OUCH.
+\texttt{cancel\_all} empties an owner's orders when its session ends.
+\item Positions are kept per owner and instrument: quantity bought minus sold, the cash that cost, and the quantity traded.
+\end{itemize}
+
+\Cref{tab:sw-rejects} lists the reject codes, in the order the engine checks them.
+The engine returns the first that applies.
+
+\begin{table}[tbp]
+\centering
+\caption{\texttt{RejectCode} values and what raises each. The code is carried in the OUCH Order Rejected message.}
+\label{tab:sw-rejects}
+\begin{tabularx}{\textwidth}{@{}rlX@{}}
+\toprule
+Code & Name & Raised when \\
+\midrule
+1 & \texttt{UNKNOWN\_BOOK} & the Order Book ID is not an instrument \\
+5 & \texttt{WRONG\_PARTITION} & the instrument belongs to another partition than the session's \\
+6 & \texttt{BAD\_SIDE} & the side is not \texttt{B} or \texttt{S} \\
+2 & \texttt{BAD\_QUANTITY} & the quantity is not a positive multiple of the round lot \\
+3 & \texttt{BAD\_PRICE} & the price is outside int32 or equals the ``no price'' pattern \\
+10 & \texttt{BAD\_TOKEN} & the token is empty \\
+4 & \texttt{DUPLICATE\_TOKEN} & the owner has used the token already that day, even on a finished order \\
+7 & \texttt{BAD\_TIME\_IN\_FORCE} & the value is not 0 or 3 \\
+8 & \texttt{UNKNOWN\_ORDER} & a replace names a token that is not live \\
+9 & \texttt{THROTTLED} & raised by the order server, not the engine (\cref{sec:sw-orderserver}) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The events come in two kinds, and the split is what lets one engine serve two outputs (\cref{tab:sw-events}).
+
+\begin{table}[tbp]
+\centering
+\caption{Engine events and where they go.}
+\label{tab:sw-events}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+Kind & Events & Becomes \\
+\midrule
+Book & \texttt{Added}, \texttt{Executed}, \texttt{Deleted} & ITCH messages \texttt{A}, \texttt{E}, \texttt{D}, published to everyone. \texttt{Executed} names the resting order's side. \\
+Participant & \texttt{Accepted}, \texttt{Rejected}, \texttt{Fill}, \texttt{Canceled} & OUCH messages sent to the order's owner. A \texttt{Fill} appears once for each side of a match. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\Cref{lst:sw-enter} shows how an order is entered.
+The first event is always \texttt{Accepted}, before any matching.
+Whether the order ended up on the book is told by an \texttt{Added} with the same order ID later in the list.
+The order server uses that to fill in the \texttt{order\_state} field of its Order Accepted reply.
+
+\begin{lstlisting}[language=Python,caption={Entering an order (\file{tools/mock\_titan/engine.py}).},label=lst:sw-enter]
+        self.tokens.setdefault(owner, set()).add(token)
+        order = Resting(
+            self._order_id(), owner, token, order_book_id, side, price, quantity, now_ns
+        )
+        events: list[Event] = [
+            Accepted(now_ns, owner, token, order_book_id, side, order.order_id, quantity, price,
+                     time_in_force)
+        ]
+        events += self._match(now_ns, order)
+        if order.quantity == 0:
+            return events
+        if time_in_force == IOC:
+            events.append(
+                Canceled(now_ns, owner, token, order_book_id, side, order.order_id,
+                         order.quantity, CancelReason.NOT_FILLED)
+            )
+            return events
+        level = self.books[order_book_id].levels[side].setdefault(price, deque())
+        level.append(order)
+        self.orders[(owner, token)] = order
+        events.append(
+            Added(now_ns, order.order_id, order_book_id, side, price, order.quantity, len(level))
+        )
+        return events
+\end{lstlisting}
+
+The matching loop itself is short (\cref{lst:sw-match}).
+Each iteration takes the best level of the other side, trades against its oldest order, and emits three events: an \texttt{Executed} for the book and a \texttt{Fill} for each owner.
+The \texttt{break} condition is the price-crossing test: a buy stops when the best offer is above its limit, a sell when the best bid is below.
+The trade price is always the resting order's price, \texttt{best}, which is why the simulator never needs the ITCH message that reports a trade at a price other than the order's.
+
+\begin{lstlisting}[language=Python,caption={The matching loop (\file{tools/mock\_titan/engine.py}).},label=lst:sw-match]
+    def _match(self, now_ns: int, order: Resting) -> list[Event]:
+        book = self.books[order.order_book_id]
+        other = "S" if order.side == "B" else "B"
+        events: list[Event] = []
+        while order.quantity:
+            best = book.best(other)
+            if best is None or (best > order.price if order.side == "B" else best < order.price):
+                break
+            level = book.levels[other][best]
+            resting = level[0]
+            quantity = min(order.quantity, resting.quantity)
+            match_id = self._next_match_id
+            self._next_match_id += 1
+            resting.quantity -= quantity
+            order.quantity -= quantity
+            events += [
+                Executed(now_ns, resting.order_id, order.order_book_id, other, quantity, match_id),
+                Fill(now_ns, resting.owner, resting.token, order.order_book_id, other, quantity,
+                     best, match_id, aggressor=False),
+                Fill(now_ns, order.owner, order.token, order.order_book_id, order.side, quantity,
+                     best, match_id, aggressor=True),
+            ]
+            self._book_trade(order.owner, order.order_book_id, order.side, quantity, best)
+            self._book_trade(resting.owner, order.order_book_id, other, quantity, best)
+            if resting.quantity == 0:
+                level.popleft()
+                del self.orders[(resting.owner, resting.token)]
+                if not level:
+                    del book.levels[other][best]
+\end{lstlisting}
+
+A worked example.
+The book holds an offer of 1 at 999 from \texttt{SELLER}, order ID 17.
+The card sends an IOC buy of 1 at 1000.
+\texttt{best} is 999, which is not above 1000, so the loop trades 1 at 999.
+The events are \texttt{Accepted} (card), \texttt{Executed} (order 17, side \texttt{S}, quantity 1, match ID $m$), \texttt{Fill} for \texttt{SELLER} (not aggressor) and \texttt{Fill} for the card (aggressor, price 999).
+The order's quantity is now 0, so \texttt{enter} returns without a \texttt{Canceled} or an \texttt{Added}.
+The card paid 999 although it bid 1000: the price improvement is the resting order's price.
+
+The engine's tests (\file{tools/mock\_titan/test\_matching.py}) cover price-time priority and the resting price, the rest of a day order resting and an IOC order canceled, every reject code, tokens never repeating, cancel, replace and \texttt{cancel\_all}, a partly filled order keeping its place, and a 4000-operation random run.
+In that run, after every operation the best bid is below the best ask and every match produces exactly two fills.
+At the end positions net to zero across owners, and the resting quantity equals the sum over live orders.
+
+\subsection{Market data}\label{sec:sw-publisher}
+
+\module{Publisher} (\file{tools/mock\_titan/publisher.py}) turns book events into ITCH messages in one MoldUDP64 session.
+Its operations are these.
+
+\begin{itemize}
+\item \texttt{start} sends the opening System Event, then each instrument's directory (\texttt{R}) and state (\texttt{O}, \texttt{CONTINUOUS}).
+\item \texttt{on\_events} maps an \texttt{Added} to an \texttt{A}, an \texttt{Executed} to an \texttt{E} (with the match ID) and a \texttt{Deleted} to a \texttt{D}.
+\item A Seconds message (\texttt{T}) goes out whenever the second changes, and every other message carries its nanoseconds within the second.
+\item \texttt{flush} packs the waiting messages into as few packets as fit the maximum UDP payload, \texttt{MAX\_PAYLOAD} = 1472 bytes (a 1500-byte IP packet less the 20-byte IPv4 and 8-byte UDP headers).
+Each message in a packet takes a length block (\texttt{BLOCK}) in front of it.
+\item \texttt{heartbeat} is the empty packet for quiet periods, carrying the next sequence number.
+\item \texttt{end} sends the closing System Event and the End of Session packet.
+\item \texttt{retransmit(sequence, count)} answers a request from the publisher's history: every message is kept, message $n$ at index $n-1$.
+\end{itemize}
+
+Every trade is at the resting order's own price against a visible order, so the engine never needs an Executed With Price (\texttt{C}) or a Trade (\texttt{P}) message, and the publisher does not send them.
+
+There is no UDP re-request socket in the lab.
+The re-request path is a method call (\texttt{retransmit}) in process.
+For a host that joins late, the daemon's control channel offers \texttt{feed}, which returns the messages sent from a sequence number on, a page at a time, as a retransmission server would.
+The console uses it to replay the feed so far before it logs in, so its books and directory are whole.
+
+\subsection{Order sessions and the order server}\label{sec:sw-orderserver}
+
+\module{Exchange} (\file{tools/mock\_titan/exchange.py}) puts the engine and the publisher together with SoupBinTCP/OUCH order sessions.
+Every order goes through \texttt{Exchange.apply}, whether it comes from a session or from a bot inside the exchange.
+The book events go to the publisher.
+Each participant event becomes an OUCH message appended to its owner's sequenced stream, and is pushed to the owner's open session.
+Because the stream is kept for the day, a re-login can replay it.
+\Cref{tab:sw-replies} shows the mapping.
+
+\begin{table}[tbp]
+\centering
+\caption{Participant events and the OUCH replies they become.}
+\label{tab:sw-replies}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Event & OUCH reply \\
+\midrule
+\texttt{Accepted} & Order Accepted: \texttt{order\_state} 1 if the order rested, 2 if it traded away or was IOC \\
+\texttt{Rejected} & Order Rejected with the \texttt{RejectCode} \\
+\texttt{Fill} & Order Executed: \texttt{match\_attributes} 1 for the aggressor, 0 for the resting side \\
+\texttt{Canceled} & Order Canceled with the \texttt{CancelReason}: user 1, replaced 2, not filled 3, session end 4 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The server's Order Replaced message shares Replace's type byte, so a replace is answered with a Canceled for the old token (reason replaced) and an Accepted for the new one.
+
+\module{ServerSession} is one TCP connection's server side, with no I/O of its own.
+\texttt{receive(now, bytes)} takes what the client sent in pieces of any size, \texttt{poll(now)} runs the timers, and \texttt{take()} returns what to send.
+The same session runs over the virtual cable, over kernel sockets and in tests.
+\texttt{receive} frames SoupBinTCP packets from their 2-byte length prefix and handles each packet before it decodes the next, so a bad packet ends the session without losing the good packets before it.
+
+The session behaves as follows.
+
+\begin{description}
+\item[Login.] An \module{Account} (username, password, partition) logs in on its own partition's port only, and once at a time.
+A wrong name, password or partition is rejected with reason \texttt{A} (not authorized).
+An unknown session name, or an account already logged in, is rejected with \texttt{S} (session not available).
+A requested sequence number from 1 to the stream's end replays the stream from there.
+0, or one past the end, starts with the next message.
+\item[Heartbeats.] The server sends one after a second without sending anything.
+A client silent for more than 15 seconds is disconnected.
+\item[Cancel on disconnect.] When a session ends by logout, timeout or a bad packet, the owner's orders are canceled.
+The cancels are in its stream for the next login.
+\item[End of day.] \texttt{end\_of\_day} cancels every order left, sends SoupBinTCP's End of Session, closes every session, and returns the market data's last packets: the deletes, the closing System Event and MoldUDP64's End of Session.
+\end{description}
+
+The server also makes the checks an exchange makes on a client, and counts them in \module{Stats}.
+These counts are what the tests of the card's order path look at.
+
+\begin{itemize}
+\item \textbf{Tokens.} An Order Token that repeats within the day is rejected with \texttt{DUPLICATE\_TOKEN} and counted.
+\item \textbf{Throttle.} More than \texttt{throttle} (100 by default) orders, cancels and replaces in any one second is a breach.
+An order or replace is rejected with \texttt{THROTTLED}.
+A cancel is dropped, since OUCH has no reply for a rejected cancel.
+Every attempt counts toward the window, rejected ones too, so a client that keeps sending faster than the limit is refused until it slows down.
+The window belongs to the connection.
+\item \textbf{Malformed traffic.} A SoupBinTCP packet that does not parse, or a type that does not belong, ends the session.
+An OUCH payload that does not parse, or a server message sent by the client, is counted and ignored without a reply.
+\end{itemize}
+
+\Cref{lst:sw-throttle} is the core of the order path.
+
+\begin{lstlisting}[language=Python,caption={The throttle window and order dispatch (\file{exchange.py}).},label=lst:sw-throttle]
+        while self._recent and now_ns - self._recent[0] >= NS_PER_SECOND:
+            self._recent.popleft()
+        throttled = len(self._recent) >= ex.throttle
+        self._recent.append(now_ns)
+        if throttled:
+            ex.stats.throttle_breaches += 1
+        ex.stats.orders += 1
+        who = self.username
+        if msg.name == "enter_order":
+            token = msg.text("order_token")
+            if throttled:
+                ex.apply([Rejected(now_ns, who, token, RejectCode.THROTTLED)])
+                return
+            ex.apply(
+                ex.engine.enter(
+                    now_ns, who, token, msg.number("order_book_id"), msg.text("side"),
+                    msg.number("quantity"), msg.number("price"), msg.number("time_in_force"),
+                    self.partition,
+                )
+            )
+\end{lstlisting}
+
+\subsection{The bots}\label{sec:sw-bots}
+
+A card with nothing to trade against proves nothing, so \module{Players} (\file{tools/mock\_titan/bots.py}) runs other participants inside the exchange.
+Each bot trades under its own owner name, at its own rate, from its own seed, and can be switched on and off at any time.
+\Cref{tab:sw-bots} lists the four standard bots.
+
+\begin{table}[tbp]
+\centering
+\caption{The standard bots (\texttt{standard\_bots}) with their default rates.}
+\label{tab:sw-bots}
+\begin{tabularx}{\textwidth}{@{}llrX@{}}
+\toprule
+Bot & Owner & Rate (Hz) & Behaviour \\
+\midrule
+\module{MarketMaker} & \texttt{MM} & 20 & Quotes a bid and an ask \texttt{spread} ticks (default 2) around a mid that drifts a tick at a time with probability \texttt{drift} (0.2) per action. Re-quotes a side as soon as it trades away, and moves both when the mid moves. \\
+\module{Taker} & \texttt{TAKER} & 2 & Sends IOC orders of 1 to \texttt{max\_lots} lots at the best opposite price, so it hits the best bid or lifts the best offer. \\
+\module{Noise} & \texttt{NOISE} & 10 & Adds day orders 1 to \texttt{reach} ticks (default 10) from the mid, or with probability \texttt{cancel\_share} (0.4) cancels one of its own at random. \\
+\module{Seller} & \texttt{SELLER} & 1 & Offers a tick over the best bid, inside the spread, and leaves the offer resting. These are the offers a strategy that lifts cheap offers trades on. It does nothing when the spread is under 2 ticks. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+A bot's actions are due at times drawn from its seed: exponential gaps at its rate, from the start time given to \module{Players}.
+\texttt{step(now)} runs every action due by \texttt{now}, in time order, at the time it was due (\cref{lst:sw-step}).
+A seeded run therefore gives the same orders, and the same market data byte for byte, however often \texttt{step} is called.
+Ties go to the bot with the smaller name.
+A disabled bot still draws its next time, so switching a bot on or off does not shift the other bots' random sequences.
+
+\begin{lstlisting}[language=Python,caption={Deterministic scheduling of the bots (\file{tools/mock\_titan/bots.py}).},label=lst:sw-step]
+    def schedule(self, now_ns: int) -> None:
+        self.next_ns = now_ns + max(1, int(self.rng.expovariate(self.rate_hz) * NS_PER_SECOND))
+
+...
+    def step(self, now_ns: int) -> None:
+        """Every bot action due by `now_ns`, in time order."""
+        while True:
+            due = [b for b in self.bots.values() if b.next_ns is not None and b.next_ns <= now_ns]
+            if not due:
+                return
+            bot = min(due, key=lambda b: (b.next_ns, b.name))
+            at = bot.next_ns
+            assert at is not None
+            bot.schedule(at)
+            if bot.enabled:
+                bot.stats.actions += 1
+                self._apply(bot.act(at, self.exchange))
+\end{lstlisting}
+
+The bots share one mid per instrument: the market maker drifts it, and \texttt{set\_mid} moves it.
+When the market maker moves, it cancels both stale quotes before entering either new one, so it never trades with itself however far the mid jumps (\cref{lst:sw-mm}).
+\texttt{enter} and \texttt{cancel} on \module{Players} are orders typed by a person, under the owner \texttt{MANUAL}.
+A bot cannot take that name, or the name of an account that logs in, since an owner name is one set of positions and replies.
+Each bot keeps \module{BotStats} (actions, orders, fills, quantity traded), which the console's telemetry shows beside our own accounts.
+
+\begin{lstlisting}[language=Python,caption={The market maker's re-quote (\file{tools/mock\_titan/bots.py}).},label=lst:sw-mm]
+        quotes = {
+            o.side: o
+            for o in ex.engine.live_orders(self.name)
+            if o.order_book_id == spec.order_book_id
+        }
+        wanted = {"B": mid - self.spread, "S": mid + self.spread}
+        stale = [q for side, q in quotes.items() if q.price != wanted[side]]
+        for quote in stale:  # both stale quotes go before either new one: never trade with itself
+            events += ex.engine.cancel(now_ns, self.name, quote.token)
+        for side, price in wanted.items():
+            if side not in quotes or quotes[side] in stale:
+                events += self.enter(now_ns, ex, spec, side, self.lots, price)
+\end{lstlisting}
+
+Outside input (\texttt{set\_mid}, manual orders, switching a bot) takes effect when it is called.
+To keep a run reproducible, call \texttt{step(now)} first, so that the bot actions due before then have already run.
+
+\subsection{Message sequence: a bot's order and the card's order}\label{sec:sw-seq}
+
+\Cref{fig:sw-seq-trade} follows one trade from the bot's order to the host's book.
+The card has been given a rule that buys any new offer at or under 1000, at 1000 immediate-or-cancel.
+The hardware path inside the card is in \cref{ch:t2t}.
+Orders sent through the card on real hardware, without a trade, are decoded in \cref{ch:captures}.
+
+\begin{figure}[tbp]
+\centering
+\newcommand{\seqmsg}[5][0.5]{\draw[-{Stealth[length=2mm]},thick] (#2,#4) -- node[pos=#1,above=1pt,font=\scriptsize,align=center,inner sep=1pt] {#5} (#3,#4);}
+\begin{tikzpicture}[x=1cm,y=1cm,
+  actor/.style={draw,rounded corners=1pt,font=\footnotesize,align=center,minimum width=2.4cm,minimum height=7mm,fill=gray!8},
+  life/.style={dashed,gray},
+  note/.style={draw,font=\scriptsize,align=left,fill=yellow!15,inner sep=2pt}]
+  \node[actor] (a0) at (0.8,0) {SELLER\\(bot)};
+  \node[actor] (a1) at (5.0,0) {exchange\\engine, publisher, server};
+  \node[actor] (a2) at (9.4,0) {card\\hot path};
+  \node[actor] (a3) at (13.4,0) {host\\book, session};
+  \foreach \i in {0,1,2,3} \draw[life] (a\i.south) -- ++(0,-11.6);
+  \seqmsg{0.8}{5.0}{-1.4}{enter S 1 @ 999, day}
+  \node[note,anchor=west] at (5.15,-2.0) {rests: \texttt{Added}, ITCH \texttt{A}};
+  \seqmsg{5.0}{9.4}{-3.2}{MoldUDP64 datagram:\\ITCH A, book 7, S 1 @ 999}
+  \seqmsg{9.4}{13.4}{-3.9}{same frame, mirrored}
+  \node[note,anchor=east] at (9.25,-4.8) {tap, risk gates,\\rule: A, S, price $\le$ 1000};
+  \seqmsg{9.4}{5.0}{-6.1}{OUCH Enter Order:\\B 1 @ 1000, IOC}
+  \node[note,anchor=north west] at (5.15,-6.4) {match at 999:\\\texttt{Accepted}, \texttt{Executed},\\two \texttt{Fill}};
+  \seqmsg[0.26]{5.0}{13.4}{-8.4}{OUCH Accepted,\\OUCH Executed @ 999}
+  \seqmsg[0.26]{5.0}{13.4}{-9.2}{ITCH E, order 17, match $m$}
+  \seqmsg{5.0}{0.8}{-9.9}{Fill, not aggressor}
+  \node[note,anchor=north east] at (13.25,-10.2) {book: execute, credit down,\\session files the order\\as \texttt{by\_trigger}};
+\end{tikzpicture}
+\caption{One trade, from the bot's resting offer to the host's book. The card fires on the ITCH Add, and its order matches the bot's resting offer at the offer's price. Replies to the card's session pass the card's receive ring on their way to the host.}
+\label{fig:sw-seq-trade}
+\end{figure}
+
+\Cref{fig:sw-seq-login} shows the login that precedes it.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,
+  actor/.style={draw,rounded corners=1pt,font=\footnotesize,align=center,minimum width=2.4cm,minimum height=7mm,fill=gray!8},
+  life/.style={dashed,gray}]
+  \node[actor] (b0) at (1.2,0) {host\\\module{OrderSession}};
+  \node[actor] (b1) at (6.0,0) {card flow\\(stamper)};
+  \node[actor] (b2) at (11.2,0) {exchange\\\module{ServerSession}};
+  \foreach \i in {0,1,2} \draw[life] (b\i.south) -- ++(0,-7.3);
+  \tikzset{m/.style={-{Stealth[length=2mm]},thick},l/.style={above=1pt,font=\scriptsize,align=center,inner sep=1pt}}
+  \draw[m] (1.2,-1.1) -- node[l,pos=0.76]{ARP, SYN (the host's TCP client)} (11.2,-1.1);
+  \draw[m] (11.2,-1.8) -- node[l,pos=0.24]{ARP reply, SYN-ACK} (1.2,-1.8);
+  \draw[m] (1.2,-2.5) -- node[l,pos=0.76]{SoupBinTCP Login Request} (11.2,-2.5);
+  \draw[m] (11.2,-3.2) -- node[l,pos=0.24]{Login Accepted, replay} (1.2,-3.2);
+  \draw[m] (1.2,-4.4) -- node[l]{\texttt{hand\_off}:\\SEQ, ACK, IP ID, token} (6.0,-4.4);
+  \draw[m] (6.0,-5.3) -- node[l]{stamped orders, heartbeats} (11.2,-5.3);
+  \draw[m] (11.2,-6.2) -- node[l,pos=0.24]{replies, still to the host} (1.2,-6.2);
+\end{tikzpicture}
+\caption{A session's life up to the hand-off. After the hand-off, the card owns SEQ and the token counter, and the host only reads replies.}
+\label{fig:sw-seq-login}
+\end{figure}
+
+\subsection{On frames: the network stack and the virtual cable}
+
+\module{NetStack} (\file{tools/mock\_titan/netstack.py}) lets the exchange run on Ethernet frames instead of sockets.
+It is one IPv4 host with no I/O: \texttt{receive(frame)}, \texttt{take\_frames()}, and \texttt{poll()} for retransmission.
+
+\begin{itemize}
+\item It answers ARP for its own address, and learns peer MACs from the frames that arrive.
+\item It sends UDP, such as the feed to its multicast group.
+\item It runs TCP servers on the ports given to \texttt{listen}.
+It takes segments in order only and answers one out of order with the current ACK.
+It retransmits go-back-N after \texttt{rto\_ns}.
+It acknowledges the peer's FIN and sends its own on \texttt{close()}.
+It answers a segment for no connection with a reset.
+A SYN with a new initial sequence number from a connected port means the peer restarted, so the old connection is dropped and the SYN starts a new one.
+\item It keeps no TIME\_WAIT and puts no limit on retransmissions, which is enough for the lab.
+\item A frame with a bad IPv4 or TCP checksum, or with options, is dropped and counted, as the kernel would drop it.
+\end{itemize}
+
+\module{Cable} (\file{sw/pktio/cable.py}) joins a stack, or any object with \texttt{receive} and \texttt{take\_frames}, to a port of the card model.
+\Cref{lst:sw-cable} is its \texttt{pump}.
+A frame the card poisoned went out with a bad FCS (\cref{ch:t2t}), so the far end's NIC drops it.
+The cable counts it as the partner's \texttt{rx\_crc\_errors} and does not deliver it, but still shows it to the capture sinks, flagged bad.
+Frames from the far end are padded to the 60-byte minimum, as its MAC would pad them.
+
+\begin{lstlisting}[language=Python,caption={Moving frames both ways (\file{sw/pktio/cable.py}).},label=lst:sw-cable]
+    def pump(self) -> int:
+        """Frames moved, both ways, until both sides are quiet."""
+        moved = 0
+        for _ in range(MAX_ROUNDS):
+            sent, self.card.wire[self.port] = self.card.wire[self.port], []
+            for s in sent:
+                self._capture(Direction.FROM_CARD, s.data, s.poison)
+                if s.poison:
+                    self.stats.rx_crc_errors += 1
+                else:
+                    self.stats.from_card += 1
+                    self.far.receive(s.data)
+            back = self.far.take_frames()
+            for frame in back:
+                frame = frame.ljust(MIN_FRAME, b"\x00")
+                self._capture(Direction.TO_CARD, frame)
+                self.stats.to_card += 1
+                self.card.arrive(self.port, frame)
+            if not sent and not back:
+                return moved
+            moved += len(sent) + len(back)
+        raise RuntimeError("the cable never went quiet")
+\end{lstlisting}
+
+\module{Lab} (\file{tools/mock\_titan/lab.py}) is the whole thing in one process.
+Its \texttt{step} advances model time by \texttt{step\_ns} (1 ms), runs the bot hooks, pumps the cable, accepts connections and feeds each server session the bytes its connection received, sends the feed's new packets to the multicast group, and pumps again.
+The host's \module{TcpClient} connects through the card's port 0 and logs in to the exchange's order server.
+Meanwhile the exchange's feed reaches the card's hot path and the host's feed copy, whose book equals the engine's (\file{sw/pktio/test\_cable.py}).
+
+\subsection{On kernel sockets: the exchange daemon}\label{sec:sw-daemon}
+
+The userspace stack is a convenient test double, but it is not a real TCP.
+\cmd{python -m tools.mock\_titan serve --control PATH} runs the same exchange as a daemon on the kernel's TCP and UDP stack, which is a more realistic counterparty.
+\module{KernelExchange} (\file{kernel.py}) moves bytes and nothing else, around one selector in one thread.
+
+\begin{itemize}
+\item \textbf{Order sessions.} A TCP listener per partition, on the profile's session ports (4000 and 4001 by default).
+Each accepted connection becomes a \module{ServerSession} on that partition.
+A connection that ends or resets ends its session as a lost connection, which cancels its orders, as on the cable.
+A client that stops reading is dropped once 4 MiB wait for it, and a closed session's last bytes wait 5 s for a reader.
+\item \textbf{Feed.} A UDP socket sends each MoldUDP64 packet to the profile's multicast group (239.1.1.1, UDP port 31001), out of the bound address, with TTL 1.
+A packet the kernel will not send, with the link down for example, is counted and lost, and the receiver sees the gap in the sequence numbers.
+\item \textbf{Players.} The standard bots, stepped on the wall clock.
+\end{itemize}
+
+The lab profile (\module{Profile} in \file{sw/pktio/profile.py}) fixes the addresses: the card is 10.10.0.2 with a locally administered MAC, the exchange 10.10.0.1, both in a /24, and the card's local TCP ports are 40000 and 40001.
+Host code reads these from the profile and never hard-codes them.
+
+\subsubsection{The control channel}
+
+\module{ControlServer} (\file{control.py}) serves control and telemetry as one JSON object per line on a Unix socket.
+\Cref{tab:sw-control} lists the commands.
+
+\begin{table}[tbp]
+\centering
+\caption{Commands of the daemon's control channel.}
+\label{tab:sw-control}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Command & Does \\
+\midrule
+\texttt{status} & The exchange's checks, the sessions, each participant (our accounts with their resting orders), the bots, the book tops and the feed. \\
+\texttt{bot}, \texttt{order}, \texttt{cancel}, \texttt{mid} & Drive the players. Rates, quantities and prices are held to the ranges the console takes and checked before the engine books an order, so the feed can always carry what is booked. \\
+\texttt{poll} & The exchange's ladders, the bots, every fill and the wire frames, each list from a cursor the caller keeps, with the cursors for the next call. A cursor that fell out of the ring says how many items it missed. \\
+\texttt{feed} & The feed's messages already sent, from a sequence number, a page at a time. \\
+\texttt{tap} & The TAP device's file descriptor, passed with the answer over \texttt{SCM\_RIGHTS}. \\
+\texttt{stop} & Ends the daemon. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+A Unix socket crosses network namespaces, so a console outside the daemon's namespace reaches it.
+The socket is mode 0600, and the daemon hands it to the user who ran \cmd{sudo}.
+
+\subsubsection{The namespace}
+
+\begin{primer}[Network namespaces]
+A Linux network namespace is a private copy of the network stack: its own interfaces, addresses, routes and sockets.
+An interface lives in exactly one namespace.
+A process started with \cmd{ip netns exec} sees only its namespace's interfaces.
+\end{primer}
+
+The lab wants the exchange on the partner NIC, an X520 port cabled to the card, with nothing else on the host touching that port.
+\cmd{scripts/exch\_netns.sh up IFACE} moves the exchange's interface (\texttt{ens16f0} or a veth end) into network namespace \texttt{exch}, or with \texttt{--tap} creates IFACE in there as a TAP device.
+In the namespace the kernel cannot short-circuit the lab's traffic, and nothing else on the host (NetworkManager, Docker, Tailscale) touches the interface.
+
+\begin{lstlisting}[language=bash,caption={Setting up the namespace (\file{scripts/exch\_netns.sh}).},label=lst:sw-netns]
+	ip netns add "$ns"
+	trap 'ip netns del "$ns"' ERR # leave nothing half set up; a TAP in there goes with it
+	if [[ -n $tap ]]; then
+		ip -n "$ns" tuntap add dev "$iface" mode tap
+	else
+		ip link set "$iface" netns "$ns"
+	fi
+	in_ns sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+	in_ns sysctl -qw "net.ipv6.conf.$iface.disable_ipv6=1"
+	ip -n "$ns" link set lo up
+	ip -n "$ns" addr add "$addr" dev "$iface"
+	ip -n "$ns" link set "$iface" up
+	ip -n "$ns" route add "$group/32" dev "$iface"
+	rx_all_off
+\end{lstlisting}
+
+The script sets the address to 10.10.0.1/24 with a route for the feed's group, switches IPv6 off so nothing but the lab's traffic goes out, and turns the NIC feature \texttt{rx-all} off.
+\texttt{rx-all} matters for safety.
+The card poisons a hot order whose rules fail by corrupting its FCS (\cref{ch:t2t}), so that the exchange's NIC drops it.
+A kernel that accepted bad-FCS frames would execute an order the card meant to cancel.
+A veth or a TAP has no such feature and takes no bad-FCS frames anyway, so the script skips the check for them.
+
+Two guards limit mistakes.
+\texttt{up} refuses the interface that carries the default route, so a typo cannot cut off the host.
+If a step fails, an \texttt{ERR} trap deletes the namespace again.
+\texttt{down} deletes the namespace, which hands a physical interface back to the root namespace and deletes a veth pair or a TAP, and it refuses while anything still runs in there: a namespace with processes in it outlives its name and keeps the interface.
+Stop the daemon first.
+
+\begin{lstlisting}[language=bash,caption={Running the daemon in the namespace, on the X520 port.},label=lst:sw-serve]
+sudo scripts/exch_netns.sh up ens16f0
+sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve --control /run/soupbin/exch.sock
+\end{lstlisting}
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners=1pt,align=center,font=\footnotesize,minimum height=8mm,inner sep=3pt},
+  arr/.style={-{Stealth[length=2mm]},thick},
+  lbl/.style={font=\scriptsize,midway,fill=white,inner sep=1pt}]
+  \node[box,minimum width=4.2cm,fill=green!8] (con) {console\\card model, \module{Cable}, \module{TapEnd}};
+  \node[box,minimum width=4cm,fill=orange!10,right=3.4cm of con] (dmn) {daemon\\\cmd{tools.mock\_titan serve}};
+  \node[box,minimum width=4cm,fill=blue!6,below=14mm of dmn] (tap) {TAP \texttt{sbe0}\\10.10.0.1/24};
+  \begin{scope}[on background layer]
+    \node[draw,dashed,gray,fit=(dmn)(tap),inner sep=4mm,label={[font=\scriptsize,gray]above:namespace \texttt{exch}}] {};
+  \end{scope}
+  \draw[arr,<->] (con) -- node[lbl,above]{control socket} (dmn);
+  \draw[arr] (dmn) -- node[lbl]{kernel TCP, UDP} (tap);
+  \draw[arr,<->] (con.south) -- ++(0,-1.5) -| node[lbl,pos=0.25]{frames through the passed descriptor} (tap.west);
+\end{tikzpicture}
+\caption{Netns mode with a TAP. The console cannot open a TAP inside the namespace, but a descriptor opened there works from anywhere, so the daemon passes it over the control socket.}
+\label{fig:sw-netns}
+\end{figure}
+
+\subsubsection{The TAP cable and the wire capture}
+
+With no card on the bench, the card model's port 0 is cabled to the daemon through a TAP device (\cref{fig:sw-netns}).
+\cmd{exch\_netns.sh up sbe0 --tap} makes the TAP inside the namespace, and \cmd{serve --tap sbe0} hands it to whoever asks on the control channel (\texttt{ControlClient.take\_tap}).
+The daemon closes its own copy, so the TAP is unplugged when the console exits and the next console can take it.
+It is busy while one holds it.
+
+The console side is the lab's \module{Cable} with \module{TapEnd} (\file{sw/pktio/tap.py}) as its far end.
+Frames the card model sends are written to the TAP, and the kernel behind it answers ARP, TCP and the feed.
+A frame the card poisoned is counted as the partner's \texttt{rx\_crc\_errors} and never written, because the partner NIC would drop it for its FCS.
+
+\cmd{serve --capture IFACE} records every frame on the interface, both ways, from an AF\_PACKET socket (\module{WireCapture}, \file{wire.py}).
+The kernel stamps each one with \texttt{SO\_TIMESTAMPNS}, so the times are the exchange's: a frame from the card as it arrived, one to the card as it left.
+The latest 8192 frames are kept in a numbered ring, and \texttt{poll} hands them out by cursor, at most 128 KiB of frames per answer (\cref{lst:sw-ring}).
+Each read takes at most 256 frames, so a busy wire cannot hold the exchange's loop.
+
+\begin{lstlisting}[language=Python,caption={The wire capture ring hands out frames by cursor (\file{tools/mock\_titan/wire.py}).},label=lst:sw-ring]
+    def since(self, seq: int, max_bytes: int) -> tuple[list[WireFrame], int, int]:
+        """The frames from number `seq` on, until `max_bytes` of frame data (at least one); then
+        the cursor for the next call, and how many frames after `seq` were already pushed out."""
+        first = self.frames[0].seq if self.frames else self.next_seq
+        out: list[WireFrame] = []
+        size = 0
+        for f in self.frames:
+            if f.seq < seq:
+                continue
+            if out and size + len(f.frame) > max_bytes:
+                break
+            out.append(f)
+            size += len(f.frame)
+        cursor = out[-1].seq + 1 if out else max(seq, first)
+        return out, cursor, max(0, first - seq)
+\end{lstlisting}
+
+\subsubsection{Tests of the daemon}
+
+\file{tools/mock\_titan/test\_kernel.py} tests the daemon on loopback without privileges: sessions, trading and token checks over kernel TCP, the feed in sequence, the bots on the wall clock, lost connections, slow readers and closed sessions nobody reads, and the control channel including the input it refuses.
+With the environment variable \texttt{SOUPBIN\_NETNS=1} it also checks the namespace through \cmd{sudo -n}.
+A veth pair has one end moved into a namespace by the script, the daemon serves in there, and a client in the root namespace logs in, trades and receives the multicast feed.
+It also checks that a failed \texttt{up} leaves no namespace and that \texttt{down} refuses while a process runs inside.
+
+Two more tests run only with that variable set.
+\file{sw/pktio/test\_tap\_cable.py} cables the card model to a bare kernel through a TAP.
+The host's TCP client resolves, connects and echoes 3000 bytes, the feed group reaches the card, and a poisoned datagram never reaches the kernel while the good one after it does.
+\file{tools/mock\_titan/test\_netns.py} runs the daemon with \texttt{--tap} and \texttt{--capture}, takes the TAP over the control channel, logs the card model in through it, and receives the feed.
+The daemon's capture holds the card's SYN as it arrived and the SYN-ACK as it left.
+
+\section{The order session client}\label{sec:sw-session}
+
+\module{OrderSession} (\file{sw/apps/t2tsession/session.py}) runs one partition's SoupBinTCP/OUCH session from the host and hands its TCP connection to the card so the card can trade on it.
+There is one per partition, each wrapping a \module{TcpClient} on the order port, SFP0.
+The reason for the hand-off is in \cref{ch:t2t}: the card must send orders on a connection whose state it owns, so the host does the slow work (ARP, handshake, login) and then gives SEQ, ACK, the IP ID and the token counter to a card flow.
+
+\subsection{Life of a session}
+
+\begin{enumerate}
+\item \textbf{Log in.} \texttt{login()} connects if needed and asks for the server's session from \texttt{next\_sequence}, so a session that logs in again gets back what it missed.
+After a logout or a lost connection, \texttt{login()} takes a new \module{TcpClient}: the order table and the counters carry over, so the replay updates the orders.
+A rejected login raises \texttt{SessionError}.
+\item \textbf{Hand off.} Once logged in, \texttt{hand\_off(flows, flow)} flushes what the host has in flight and gives the connection to a card flow.
+From then on the card owns SEQ.
+Orders go through the card's stamp (SEQ, ACK, IP ID, checksums) with the session's own token.
+Heartbeats and cancels go through the stamp too, without a token.
+Replies still arrive on the host, which reads them and keeps the card's ACK current.
+\item \textbf{Take back.} \texttt{take\_back()} returns the connection to the host, which carries on from the card's counter, past the tokens the trigger used.
+\item \textbf{Log out,} or keep the session for the next run. \texttt{logout()} needs the connection back on the host, and closes it.
+The server says nothing after a logout: the cancels of orders left resting come in the replay of the next login.
+\end{enumerate}
+
+The session sends a client heartbeat after a second without sending, on the host and on the card alike.
+\texttt{server\_silent} turns true after 15 s without hearing from the server.
+There is no I/O beyond the \module{TcpClient}: \texttt{poll()} reads replies, answers timers and sends heartbeats, and the caller drives it with its clock.
+
+\subsection{Tokens}
+
+An OUCH Order Token is 14 decimal digits right after the OUCH message type.
+The card writes the token with a counter in its stamper (\cref{ch:t2t}), and the host must never use a token the card may use.
+The session partitions the token space so that every token's owner is known when it is used.
+
+\begin{itemize}
+\item Each partition draws from its own range of $10^{12}$ (\texttt{token\_base}), so tokens never repeat across partitions within a day.
+\item Within a range, the lower half is counted by \texttt{next\_token}: the host's orders on the host, and the card's counter while it owns the connection, which only the card's trigger uses.
+\item The upper half (\texttt{host\_token}, from \texttt{token\_base} + \texttt{HOST\_TOKENS}, with \texttt{HOST\_TOKENS} = $5\times 10^{11}$) is for host orders sent while the card owns the connection.
+They carry their token and the card sends them without stamping one.
+\end{itemize}
+
+The trigger may fire at any moment, even between a host order and its frame going out, and it changes nothing for the host's tokens.
+On the card, an order takes its token only once it is sent: a send that fails never reached the card, so the token is used again.
+A host frame on the card can be cut short on the line when a hot frame takes the port.
+The order then never reaches the exchange.
+The exchange answers Enter Orders in the order of the stream, so a reply to a later host order marks the earlier unanswered ones \texttt{UNSENT}, across hand-offs too.
+
+\subsection{Order state}
+
+The session keeps a table of the orders it sent, updated from the replies (\cref{tab:sw-order-state}).
+
+\begin{table}[tbp]
+\centering
+\caption{How a reply changes an order.}
+\label{tab:sw-order-state}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Reply & Effect \\
+\midrule
+\texttt{order\_accepted} & \texttt{LIVE} if the order rests, \texttt{DONE} if it never rested (an IOC) \\
+\texttt{order\_rejected} & \texttt{REJECTED}, with the reject code \\
+\texttt{order\_executed} & a \module{Fill}; \texttt{DONE} once the whole quantity has traded \\
+\texttt{order\_canceled} & \texttt{DONE}, with the reason (user, replaced, not filled, session end) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The card's trigger sends orders the host never filed.
+The tokens the card's counter gave while it owned the connection form a range the session knows.
+The first reply for a token in that range files the trigger's order, marked \texttt{by\_trigger}.
+An Accepted gives its book, side, quantity, price and time in force.
+A Rejected carries only the token, so those fields stay empty.
+Its fills then follow as for any other order, including replies that arrive after the take-back.
+Fills are filed once per order and execution number, so a login that asks for messages already read does not count a fill twice.
+A self-trade fills both of its orders.
+
+\file{sw/apps/t2tsession/test\_session.py} covers two partitions trading through the card with unique tokens, heartbeats on the host and on the card, a cancel on the card, take-back and a new login from the same port replaying the stream, every order state, and a refused login.
+
+\section{Strategy and rules}\label{sec:sw-strategy}
+
+A strategy decides what the card trades on, and the card does the trading.
+The strategy's speed is not on the hot path: it moves limits between triggers, and the card fires on the feed by itself, within its cycle budget (\cref{ch:t2t}).
+\file{sw/strategy} gives the strategy the market as the host sees it and puts the rule sets it returns on the block through the \file{t2tctl} package.
+
+\subsection{The strategy interface}
+
+\begin{lstlisting}[language=Python,caption={The strategy protocol (\file{sw/strategy/api.py}).},label=lst:sw-strategy-proto]
+class Strategy(Protocol):
+    def on_update(self, update: Update, market: MarketBook) -> RuleSet | None:
+        """A book update; a new rule set to trade on, or None to keep the current one."""
+        ...
+
+    def on_fill(self, fill: Fill, order_book_id: int) -> RuleSet | None:
+        """A fill of one of the card's orders."""
+        ...
+\end{lstlisting}
+
+\texttt{on\_update} gets every update of the host's book, and \texttt{on\_fill} gets every fill of the card's orders from the order session.
+Either can return a new \module{RuleSet}, or \texttt{None} to keep the current one.
+\module{Runner} connects a strategy to a \module{Controller} (\cref{lst:sw-runner}).
+It validates each rule set against the card as it is at that moment, because the flows the card owns change with hand-offs.
+A refused set is kept in \texttt{refused} with its reasons, and the card carries on with the last set applied.
+The accepted set is applied with \texttt{keep\_spent}, so moving a limit never hands back credits the card has already spent.
+The runner also passes every update to the controller, so rules marked \texttt{rearm} get their credits back when a book returns to continuous trading.
+
+\begin{lstlisting}[language=Python,caption={Putting a strategy's rule set on the block (\file{sw/strategy/api.py}).},label=lst:sw-runner]
+    def _put(self, rules: RuleSet | None) -> None:
+        if rules is None:
+            return
+        problems = validate(rules, self.card())
+        if problems:
+            self.refused.append((rules, problems))
+            return
+        self.controller.apply(compile_image(rules, self.framers), keep_spent=True)
+        self.applied += 1
+\end{lstlisting}
+
+\subsection{The example: BboLifter}
+
+\module{BboLifter} arms one rule per book it trades.
+The rule buys any new offer (an ITCH Add Order on the sell side) at or under the best-bid-and-offer mid less an edge, with an IOC order at that limit.
+It re-centres when the top of the book moves (\cref{lst:sw-lifter}).
+
+\begin{lstlisting}[language=Python,caption={Re-centring on the best bid and offer (\file{sw/strategy/api.py}).},label=lst:sw-lifter]
+    def on_update(self, update: Update, market: MarketBook) -> RuleSet | None:
+        book = self._book(update.order_book_id)
+        if book is None or not update.top_changed:
+            return None
+        bid, offer = market.top(book.order_book_id)
+        if bid is None or offer is None:
+            return None
+        limit = (bid.price + offer.price) // 2 - book.edge
+        if self.limits.get(book.order_book_id) == limit:
+            return None
+        self.limits[book.order_book_id] = limit
+        return self.rules()
+\end{lstlisting}
+
+A \module{Book}'s \texttt{orders} budget is the rule's \texttt{credits}, so the card stops after sending that many orders, however often the limit moves.
+The rule re-arms when the book returns to continuous trading, which starts a new budget.
+A book's \texttt{mode} is the rule's: \texttt{speculative} by default, or \texttt{confirmed}, which suits a busy book.
+In speculative mode a fire that fails its rule is poisoned, and the poison limiter then holds the fires that would match.
+
+\subsection{Rule sets}
+
+A rule set is JSON: globals and an ordered list of rules (\file{sw/apps/t2tctl/ruleset.py}).
+Unknown keys and values of the wrong JSON type are refused by \texttt{RuleSet.from\_dict}.
+
+\begin{lstlisting}[language=yaml,caption={A rule set. The same format is read by \file{t2tctl} and the console's editor.},label=lst:sw-ruleset]
+{
+  "globals": {"arm_all": true, "max_quantity": 1000, "max_notional": 2000000},
+  "rules": [
+    {"name": "lift-sima", "order_book_id": 7, "flow": 0, "types": "A", "sides": "S",
+     "price_max": 1002, "order": {"side": "B", "quantity": 1, "price": 1002, "time_in_force": 3},
+     "credits": 2, "mode": "speculative", "rearm": true}
+  ]
+}
+\end{lstlisting}
+
+\Cref{tab:sw-rule-fields} says what each rule field means.
+A rule is a filter on a tapped ITCH message and a fixed order to send when the filter passes.
+The filter bounds are compared on the message's own fields, which is why the card can evaluate them with no book.
+Rules are tried in order, and the first one whose types take a message is the one that triggers.
+
+\begin{table}[tbp]
+\centering
+\caption{Rule fields (\module{Rule} and \module{Order} in \file{ruleset.py}). Defaults are those of the dataclasses.}
+\label{tab:sw-rule-fields}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Field & Meaning \\
+\midrule
+\texttt{name} & Identifies the rule. Names must be unique, and the editor's diff and \texttt{keep\_spent} both match rules by name. \\
+\texttt{order\_book\_id} & The book the rule arms. \\
+\texttt{flow} & The card flow (order session) its order goes out on. Default 0. \\
+\texttt{types} & The tapped ITCH types that trigger it, letters of \texttt{AECDP}. Default all five. \\
+\texttt{sides} & The message's side, \texttt{B}, \texttt{S} or \texttt{BS}. A bound on a field the message type lacks passes. \\
+\texttt{price\_min}, \texttt{price\_max} & Signed 32-bit bounds on the message's price. ITCH's ``no price'' (\hex{80000000}) compares as the lowest price. \\
+\texttt{quantity\_min}, \texttt{quantity\_max} & Bounds on the message's quantity, up to $2^{64}-1$. \\
+\texttt{order.side}, \texttt{order.quantity}, \texttt{order.price} & The OUCH Enter Order sent: side, quantity in whole lots, and a positive price. \\
+\texttt{order.time\_in\_force} & 0 day, 3 immediate or cancel (default), 4 fill or kill. The exchange simulator takes only 0 and 3 and rejects 4 with \texttt{BAD\_TIME\_IN\_FORCE}. \\
+\texttt{credits} & Orders the rule may commit before it disarms. 1 is one-shot. At most 255 (\texttt{CREDIT\_MAX}). \\
+\texttt{mode} & \texttt{speculative}: the card starts sending at once and poisons the frame if a rule fails. \texttt{confirmed}: no frame starts until the fields the rule checks have arrived. One mode per flow. \\
+\texttt{rearm} & Take the credits back when the book returns to continuous trading. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Globals and risk limits}
+
+The globals are the block's settings, plus two limits the host checks (\cref{tab:sw-globals}).
+The card's trigger enforces the first group on every fire (today the trigger model does, \cref{ch:t2t}).
+The gates and counters are described in \cref{ch:t2t}, and the values below are the defaults of \module{Globals}.
+The card's clock is 161.13~MHz, so a cycle is about 6.2~ns.
+
+\begin{table}[tbp]
+\centering
+\caption{Rule-set globals.}
+\label{tab:sw-globals}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+Global & Default & Meaning \\
+\midrule
+\texttt{arm\_all} & false & Master switch. While clear, no trigger fires (gate \texttt{DISARMED}). \\
+\texttt{deadline\_margin} & 2 cycles & A fire is refused if the ingress FCS verdict would arrive later than the order frame's last beat minus this margin. \\
+\texttt{hb\_timeout} & 0 (off) & The watchdog, in cycles. The runtime must kick at least this often, or every entry disarms. \\
+\texttt{bucket\_period} & 0 (off) & Cycles per token of a flow's token bucket. \\
+\texttt{bucket\_burst} & 8 & Capacity of the bucket. \\
+\texttt{poison\_period} & 161\,130\,000 & Cycles per token of the poison limiter: one poisoned frame a second. \\
+\texttt{poison\_burst} & 4 & Capacity of the poison limiter. \\
+\texttt{max\_outstanding} & 0 (no cap) & Committed orders per flow not yet reported done. At the cap the card stops firing. \\
+\texttt{disarm\_ports} & \texttt{0b01} & Ports whose loss of block lock disarms every entry. \\
+\texttt{max\_quantity} & 0 (none) & Host-side check on each rule's order quantity. \\
+\texttt{max\_notional} & 0 (none) & Host-side check on order quantity times price, in price units. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+How the risk limits work, in the order a fire meets them (the full list is in \cref{ch:t2t}):
+
+\begin{description}
+\item[KILL.] A sticky switch that stops every trigger.
+Clearing it needs a write with a key, so a stray write cannot clear it.
+\item[Watchdog.] With \texttt{hb\_timeout} set, the card expects a host heartbeat (\texttt{kick}) at least that often.
+If the host stalls, the watchdog expires and every entry is disarmed.
+\item[Credits.] Each rule has a credit count.
+A committed order takes one, and at zero the gate \texttt{NO\_CREDIT} stops the rule.
+This is the per-rule budget and the main loss limiter: the worst case of a bad rule is its credits times its order size.
+\item[Outstanding cap and token bucket.] The host reports each order done, and with \texttt{max\_outstanding} set the card stops firing at that count.
+The bucket rate-limits each flow.
+At register reset, before a rule set writes \texttt{bucket\_period}, a flow gets a token every 3\,836\,429 cycles (1/42 s) up to 8, so it sends at most 50 orders in any second, which is the exchange's per-OUCH-ID throttle.
+\item[Poison limiter.] A speculative fire whose rule fails is sent with a bad FCS, so the exchange drops it.
+The limiter caps how many such frames go out, so a rule that keeps failing cannot spray the wire.
+\item[Auto-disarm.] The card takes the credits of the entries a bad event covers.
+A MoldUDP64 gap or duplicate disarms all.
+An Order Book State message disarms that book.
+Loss of block lock on a port in \texttt{disarm\_ports} disarms all.
+A RST, FIN or End of Session on a card-owned flow disarms that flow's entries.
+Re-arming is always the host's job.
+\item[Host-side limits.] \texttt{max\_quantity} and \texttt{max\_notional} are not in the card.
+\texttt{validate} refuses a rule set that breaks them, so a typo in a price cannot reach the block.
+\end{description}
+
+\subsection{Validation and compiling}
+
+\texttt{validate(rules, card)} in \file{image.py} lists every problem, and nothing is applied while there are any.
+It checks field ranges, the globals against their register fields, unique names, one mode per flow, the rule count against the CAM and template slots, that each rule's flow is up on the card, the order limits, and, with the host book's directory, that the book exists and the quantity is in whole lots.
+\Cref{lst:sw-validate} shows the checks that guard one rule's order.
+
+\begin{lstlisting}[language=Python,caption={Order checks in \texttt{validate} (\file{sw/apps/t2tctl/image.py}).},label=lst:sw-validate]
+        if r.flow not in card.flows_up:
+            bad(f"flow {r.flow} is not up on the card")
+        o = r.order
+        if o.side not in SIDE_BITS or o.time_in_force not in TIME_IN_FORCE:
+            bad("the order needs side B or S and time_in_force 0, 3 or 4")
+        if not 0 < o.quantity <= (g.max_quantity or U64_MAX):
+            bad(f"order quantity {o.quantity} is outside 1 to {g.max_quantity or U64_MAX}")
+        if not 0 < o.price <= INT32_MAX:
+            bad("the order price must be positive")
+        elif g.max_notional and o.quantity * o.price > g.max_notional:
+            bad(f"order notional {o.quantity * o.price} is over {g.max_notional}")
+        if card.instruments is not None:
+            instrument = card.instruments.get(r.order_book_id)
+            if instrument is None:
+                bad(f"order book {r.order_book_id} is not in the directory")
+            elif instrument.round_lot_size and o.quantity % instrument.round_lot_size:
+                bad(f"quantity {o.quantity} is not in lots of {instrument.round_lot_size}")
+\end{lstlisting}
+
+\texttt{compile\_image(rules, framers)} builds every table row.
+Rule $i$ is CAM entry $i$ and template slot $i$.
+A flow's framer is its session's \texttt{TcpClient.stamped\_frame}: the frame the card sends, with SEQ, ACK, IP ID, checksums and the Order Token left for the stamper.
+The first 48 bytes are the flow's header row and the rest is the template.
+A frame that does not fit \texttt{HEADER\_BYTES + TEMPLATE\_BYTES}, or whose first 48 bytes differ from the flow's, is refused.
+
+\texttt{Controller.apply(image)} makes an image live in one bank swap.
+The tables are written to the shadow bank and swapped, so a trigger sees the old image or the new one, never a mix.
+Credits sit beside the banks, so an entry whose rows change is disarmed before the swap and gets its new credits after it.
+An entry whose rows, credits and mode all stay the same keeps the credits it has left, so re-applying a rule set after a trade does not hand the spent credits back.
+\texttt{keep\_spent=True} goes further for a moving limit: a changed rule with the name of one in the live image starts with its credits less what that rule has spent.
+The card's credit is read just before the entry is disarmed, so orders still in flight count.
+Credits are then a budget per rule name, not per version of the rule.
+\texttt{apply} writes only the global registers whose value changes, because a write of \texttt{hb\_timeout} restarts the watchdog's count, and re-applying the same watchdog with each new limit would hide a heartbeat that has stopped.
+
+The same image runs in two places.
+On the block it runs over a \module{CsrBus}.
+Today that bus leads to \texttt{MockNic(t2t=True)}, whose trigger model answers at the block's register addresses.
+The same code will drive the card over PCIe or JTAG once the trigger is in the bitstream.
+On the host executor (\file{host.py}) it runs for a card without the trigger RTL.
+The host executor runs the card model on the feed frames the host receives and sends its orders through the order sessions on the host rather than the card's stamper.
+It is slower, but it trades the same rules with the same gates, counters and log.
+
+\subsection{The loop in mock mode}
+
+\file{sw/strategy/test\_strategy.py} runs the whole loop in one process with the lab exchange and the card model with its tick-to-trade block.
+The steps are those of \cref{fig:sw-seq-trade}.
+A market maker quotes 998 and 1002, and the strategy arms a limit of 1000.
+A seller offers at 999, the card model fires on the Add Order and lifts it, and the exchange fills it.
+The order session files the card's order from the Accepted and sees the execution, and the credit drops.
+With a budget of two, a third seller rests on the book.
+The test also checks that the tokens the exchange saw are exactly the card's, that the host's books equal the exchange's level by level, that host orders on the card take their own tokens even when the trigger fires in between, that only the trigger's orders move the card's counter, and that a rejected trigger order is filed as the trigger's and both sides of a self-trade are filed.
+
+\section{The console}\label{sec:sw-console}
+
+The console shows the whole loop live and drives it: the exchange and its players, the order sessions, the books and the card's rules.
+\file{sw/apps/console/runtime.py} runs the loop and \file{server.py} serves it to a browser.
+The server uses only the Python standard library, and the page has no outside resources: its style and script are inline.
+
+\subsection{Running it}
+
+\begin{lstlisting}[language=bash,caption={Starting the console.},label=lst:sw-console-run]
+python -m sw.apps.console                         # mock mode, on this machine's Tailscale IPv4
+python -m sw.apps.console --host 127.0.0.1        # local only; reach it through an SSH tunnel
+python -m sw.apps.console --executor host --seed 7 --speed 2
+python -m sw.apps.console --mock --self-test      # check it all on localhost, then exit
+python -m sw.apps.console --exchange unix:/run/soupbin/exch.sock  # show a daemon's status
+python -m sw.apps.console --netns --exchange unix:/run/soupbin/exch.sock  # trade the daemon
+\end{lstlisting}
+
+It prints the address to open, with the access token appended as a \texttt{?token=} query.
+The default port is 8410.
+The token is random (\texttt{secrets.token\_urlsafe(16)}) unless the \texttt{CONSOLE\_TOKEN} environment variable sets it, which keeps an open page's link good across restarts.
+\texttt{--token} sets it too, but it then shows in \cmd{ps}.
+
+\subsection{Modes and executors}
+
+The console runs in one of three modes, and the rules run in one of two executors (\cref{tab:sw-modes}).
+
+\begin{table}[tbp]
+\centering
+\caption{Console modes.}
+\label{tab:sw-modes}
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+Mode & Exchange & Card \\
+\midrule
+\texttt{mock} & The lab exchange, in process, on model time. & The \module{MockNic} card model. The rules run on its trigger (executor \texttt{model}) or on the host executor (\texttt{host}). \\
+\texttt{netns} & The exchange daemon in its network namespace, through its TAP, on the wall clock. & As in mock. \\
+\texttt{hw} & The exchange on the X520. & The card over PCIe: its trigger (executor \texttt{card}) or the host executor. The mode is declared and the runtime refuses it for now, because driving the card over PCIe from the console is not connected yet. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+In mock and netns mode the card is the Python model.
+The telemetry says so (\texttt{"modelled": true}), and the cycle counts it shows come from the model, not from the board.
+Measured hardware figures (the transceiver loop latency, and a session through the card paced by JTAG) are in \cref{ch:verif,ch:captures}.
+
+The runtime is the host heartbeat: it kicks the watchdog every \texttt{heartbeat\_ms} (100 ms) and sets the watchdog to \texttt{watchdog\_ms} (500 ms).
+A runtime that stalls stops the triggers.
+The card model's clock follows the venue's time (\file{venue.py}), so its watchdog and token buckets run in model time in mock mode and on the wall clock in netns mode.
+
+\subsubsection{Netns mode}
+
+\texttt{--netns --exchange unix:PATH} runs the card model against the exchange daemon of \cref{sec:sw-daemon}, started with \texttt{--tap} (and \texttt{--capture} for the wire rows).
+
+\begin{lstlisting}[language=bash,caption={Netns mode.},label=lst:sw-netns-run]
+sudo scripts/exch_netns.sh up sbe0 --tap
+sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve \
+    --control /run/soupbin/exch.sock --tap sbe0 --capture sbe0
+python -m sw.apps.console --netns --exchange unix:/run/soupbin/exch.sock
+\end{lstlisting}
+
+The runtime takes the daemon's TAP over the control socket and cables the card model's port 0 to it, so the sessions and the feed run over the kernel's TCP and UDP stack in the namespace.
+The runtime steps on the wall clock (\texttt{--speed} is refused), waiting up to 1 ms on the TAP per step.
+Every 20 ms it polls the daemon for its ladders, bots, stats, every fill and the wire frames.
+The bot and order controls drive the daemon's players.
+
+The daemon's exchange outlives a console, and that shapes four things.
+
+\begin{itemize}
+\item \textbf{The feed so far.} A console that starts after the daemon replays the feed from its first message, so its books and the directory are whole before it logs in.
+\item \textbf{Tokens and ports.} The exchange refuses a token it has seen today, and the kernel keeps the last run's connections in TIME\_WAIT for a minute.
+So a run's token base moves on by 5000 per millisecond of the day, and its local ports by two every 100 ms.
+\item \textbf{Earlier runs' fills and frames.} The venue starts its cursors where the daemon is when it attaches, so an earlier console's fills are not taken for this run's.
+\item \textbf{Closing.} A console logs its sessions out when it closes or restarts and lets go of the TAP, so the next one can log in and take it.
+\end{itemize}
+
+The strategy trades in \texttt{confirmed} mode here, since in a busy book a speculative fire that fails its rule is poisoned and the poison limiter then holds the fires that would match.
+
+\subsection{One owner thread}
+
+The runtime has one rule: only one thread touches the loop.
+\module{Runtime} builds the loop and steps it a millisecond of model time at a time.
+\Cref{fig:sw-step} shows a step.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,rounded corners=1pt,align=center,font=\footnotesize,minimum height=12mm,minimum width=2.6cm,inner sep=3pt,fill=green!8},
+  arr/.style={-{Stealth[length=2mm]},thick},
+  node distance=6mm]
+  \node[box] (s1) {1. run\\commands};
+  \node[box,right=of s1] (s2) {2. step the lab:\\bots, exchange,\\cable, card};
+  \node[box,right=of s2] (s3) {3. read the\\port's ring,\\route frames};
+  \node[box,below=8mm of s3] (s4) {4. poll sessions,\\fills to strategy,\\report ended orders};
+  \node[box,left=of s4] (s5) {5. kick the\\watchdog when\\due};
+  \node[box,left=of s5] (s6) {6. drain the log:\\outcomes, latency};
+  \draw[arr] (s1) -- (s2);
+  \draw[arr] (s2) -- (s3);
+  \draw[arr] (s3) -- (s4);
+  \draw[arr] (s4) -- (s5);
+  \draw[arr] (s5) -- (s6);
+\end{tikzpicture}
+\caption{One step of the runtime, a millisecond of model time. Every tenth step also publishes a snapshot. HTTP threads submit commands and read snapshots, and run none of these steps.}
+\label{fig:sw-step}
+\end{figure}
+
+In step 3 the runtime reads the port's receive ring once and routes each frame.
+The feed goes to the host executor (if it runs the rules) and then to the host's books.
+Each order session's segments go to its own TCP client, and ARP goes to all of them.
+Two sessions share port 0, and a client that read the ring itself would take the other's frames, so each client gets a share of the port (\module{PortIo}) that the runtime fills.
+
+\texttt{run(seconds)} steps in the caller's thread, which then owns the runtime; the tests do this.
+\texttt{start(speed)} steps in a thread of its own, paced to \texttt{speed} times real time, and \texttt{stop()} ends it.
+If a step raises, the thread stops: the error is in the snapshot, waiting commands fail, new ones are refused, and \texttt{start} can run it again.
+
+Other threads \texttt{submit} a command and get a \module{Ticket}; \texttt{wait()} returns its result once the owner thread has run it, or raises what it raised.
+Each command is logged in the snapshot's \texttt{actions}, refused ones too.
+\Cref{tab:sw-commands} lists the commands.
+
+\begin{table}[tbp]
+\centering
+\caption{Runtime commands.}
+\label{tab:sw-commands}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Command & Does \\
+\midrule
+\texttt{Kill} & Sets the trigger's sticky KILL. No fire leaves after the step it runs in. \\
+\texttt{Unkill(confirm)} & Clears KILL. \texttt{confirm} must be the typed text \texttt{CLEAR KILL}. \\
+\texttt{DisarmAll} & Takes every rule's credits. \\
+\texttt{ApplyRules(rules)} & A fixed rule set in place of the strategy. A set that fails validation changes nothing. A set without a watchdog gets the runtime's. One with a watchdog no longer than the heartbeat period is refused. \\
+\texttt{ValidateRules(rules)} & The checks \texttt{ApplyRules} runs, without applying: problems and changes against the live set. \\
+\texttt{GetRules}, \texttt{GetTelemetry} & Reads, answered in the owner thread. \\
+\texttt{Rearm}, \texttt{TopUp}, \texttt{SetGlobals} & Credits and globals of a fixed set. Refused while the strategy owns the rules. \\
+\texttt{SetStrategy(on)} & The strategy on or off. Off disarms every rule. On puts its rules back at once, from the current books and with a new budget, in place of any fixed set. If the rules are refused, the strategy stays off. \\
+\texttt{SetBot}, \texttt{PlayerOrder} & Switch or re-rate a bot. A manual order from the other player. \\
+\texttt{SessionOrder}, \texttt{SessionCancel} & An order of our own through a partition's session, through the card when it owns the connection. \\
+\texttt{SetHeartbeat(on)} & Stops or restarts the heartbeat, to see the watchdog work. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\texttt{snapshot()} returns the latest immutable view, published every \texttt{snapshot\_every} (10) steps, and \texttt{wait\_snapshot(after)} waits for a newer one.
+A snapshot holds the mode, the executor, KILL, the watchdog and the heartbeat count.
+It holds each session's state, whether the card owns it, and its orders and fills.
+It holds each book from the host's copy and from the exchange, with the \texttt{match} flag, and each rule's credits and outcomes.
+It also holds the trigger's outcome counters, the bots, the exchange's checks (duplicate tokens, throttle breaches, malformed messages), and the console's actions and errors.
+
+\subsection{The web server}
+
+\module{Server} (\file{server.py}) is a \texttt{ThreadingHTTPServer} around a handler class built by \texttt{make\_server}.
+The page trades, so the server is careful about who reaches it.
+
+\begin{description}
+\item[Token.] API calls and every POST carry the token in an \texttt{X-Token} header.
+Only the page and the event stream take it in the query string, since a link and \texttt{EventSource} cannot set headers.
+The page moves the token out of the address bar as it loads (\texttt{history.replaceState}) and keeps it in \texttt{sessionStorage} for the tab, so a reload works.
+The comparison uses \texttt{hmac.compare\_digest}, which does not leak the match length through timing.
+The access log drops the query string, which can carry the token.
+\item[Host header.] A request whose Host is not the address the server listens on is refused, so a page on another site cannot reach it through DNS rebinding.
+\texttt{--allow-host} adds a name, such as the machine's MagicDNS name.
+\item[Address.] By default the server listens on the Tailscale IPv4 only, which it asks of \cmd{tailscale ip -4}.
+It will not listen on every address (0.0.0.0, \texttt{::} or any other spelling of them) without \texttt{--allow-any}, since the traffic is plain HTTP.
+With it, give \texttt{--allow-host} for the name the page is opened by, because no browser sends 0.0.0.0 as its Host.
+\item[Responses.] Every response forbids caching and the referrer header, turns off content sniffing, and sets a content security policy that forbids framing the page (\texttt{frame-ancestors 'none'}).
+Request bodies are capped at 64 KiB.
+\end{description}
+
+\begin{lstlisting}[language=Python,caption={The Host check and the token check (\file{sw/apps/console/server.py}).},label=lst:sw-auth]
+        def _host_ok(self) -> bool:
+            given = (self.headers.get("Host") or "").lower()
+            bare = given.rsplit(":", 1)[0] if given.count(":") == 1 else given
+            bound = server.server_address[1]  # the port given may be 0: the system picks one
+            listening = {host.lower(), f"{host.lower()}:{bound}"}
+            return given in listening or bare in {h.lower() for h in allow_hosts}
+
+        def _authorised(self, query: bool) -> bool:
+            given = self.headers.get("X-Token") or ""
+            if not given and query:
+                given = parse_qs(urlsplit(self.path).query).get("token", [""])[0]
+            return hmac.compare_digest(given.encode(), token.encode())
+\end{lstlisting}
+
+\subsubsection{Hosting on Tailscale}
+
+\begin{primer}[Tailscale]
+Tailscale builds a private network (a tailnet) of the user's own machines over WireGuard tunnels.
+Each machine gets a stable address in 100.64.0.0/10 and a name.
+Traffic between two machines on the tailnet is encrypted and authenticated by the tunnel, even when the application speaks plain HTTP.
+\end{primer}
+
+The console binds the machine's Tailscale address, so the page is reachable from the user's other devices on the tailnet and from nowhere else.
+Plain HTTP over a WireGuard tunnel is not exposed on the public network.
+The token adds a second check for a device that is on the tailnet but should not control orders, and the Host check blocks a hostile web page in a browser that is on the tailnet.
+Where Tailscale is not up, the server refuses to start with the message \texttt{Tailscale is not up; give --host (127.0.0.1 with an SSH tunnel)}, and \texttt{--host 127.0.0.1} with an SSH tunnel is the alternative.
+
+\subsubsection{API}
+
+GETs answer JSON.
+POSTs take a JSON object and answer \texttt{\{"ok": true, "result": ...\}}.
+\Cref{tab:sw-api} lists the routes.
+
+\begin{table}[tbp]
+\centering
+\caption{The HTTP API (\file{server.py}).}
+\label{tab:sw-api}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Request & Does \\
+\midrule
+\texttt{GET /} & The page. Token in the query string. \\
+\texttt{GET /api/snapshot} & The latest snapshot. \\
+\texttt{GET /api/stream} & Server-sent events: a \texttt{snapshot} event at most ten a second, with the snapshot's version as its id. A reconnect with \texttt{Last-Event-ID} gets only newer ones. A comment line (keep-alive) goes out when nothing is new. \\
+\texttt{GET /api/capture} & Capture rows as \texttt{\{total, rows\}}, with the cursor \texttt{after=N} and the filters. \\
+\texttt{GET /api/capture.pcap} & The ring's rows that pass the same filters, as a pcap file. \\
+\texttt{GET /api/telemetry} & The telemetry view. 409 while the runtime is stopped. \\
+\texttt{GET /api/rules} & The live rule set, where it came from (\texttt{strategy}, \texttt{fixed} or \texttt{none}), and each rule's counts. \\
+\texttt{PUT /api/rules} & Applies a fixed rule set. 409 with its \texttt{problems} if refused. \\
+\texttt{POST /api/rules/validate} & Checks a set without applying it. \\
+\texttt{PUT /api/rules/globals} & The live fixed set with the named globals changed. \\
+\texttt{POST /api/rules/rearm}, \texttt{/topup} & Credits. \\
+\texttt{POST /api/kill}, \texttt{/unkill}, \texttt{/disarm} & The safety controls. \\
+\texttt{POST /api/strategy}, \texttt{/heartbeat} & The switches. \\
+\texttt{POST /api/bot}, \texttt{/player\_order}, \texttt{/order}, \texttt{/cancel} & The exchange's players, and orders of our own. \\
+\texttt{POST /api/reset} & A new runtime with a seed and executor. The old one carries on if the new one cannot be built, and a restart is refused while KILL is set. Snapshot versions carry on from the old runtime's, so the stream follows across it. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+A missing or wrong token, or a foreign Host, gives 403.
+A bad value gives 400, an unknown path gives 404, and a PUT to a path other than the rules gives 405.
+A command the runtime refuses gives 409 with its \texttt{error}, and for a rule set that includes its \texttt{problems}, each a rule name and a message.
+Anything else gives 500, and the traceback goes to the server's log.
+
+\subsection{The page}
+
+\Cref{fig:sw-page} sketches the layout, top to bottom.
+One \texttt{EventSource} follows the snapshot stream and the page redraws from each snapshot.
+The telemetry and the capture are polled separately while they are shown, the telemetry once a second and the capture twice a second.
+
+\begin{figure}[tbp]
+\centering
+\begin{tikzpicture}[
+  p/.style={draw,align=center,font=\scriptsize,fill=white,inner sep=3pt},
+  bar/.style={p,fill=red!8}]
+  \node[bar,minimum width=13.4cm,minimum height=6mm] (bar) at (0,0) {KILL \quad Disarm all \quad mode, executor \quad model time \quad watchdog \quad strategy $\square$ \quad heartbeat $\square$};
+  \node[p,minimum width=13.4cm,minimum height=15mm,anchor=north] (books) at ([yshift=-2mm]bar.south) {Order books: for each instrument, host book beside exchange book,\\match flag, depth chart};
+  \node[p,minimum width=6.6cm,minimum height=12mm,anchor=north west] (tr) at ([yshift=-2mm]books.south west) {Trades: latest, owner on each side};
+  \node[p,minimum width=6.6cm,minimum height=12mm,anchor=north east] (se) at ([yshift=-2mm]books.south east) {Sessions; Rules with outcome counters,\\re-arm and top-up};
+  \node[p,minimum width=6.6cm,minimum height=8mm,anchor=north west] (of) at ([yshift=-2mm]tr.south west) {Send an order: as the other player or ours};
+  \node[p,minimum width=6.6cm,minimum height=8mm,anchor=north east] (bo) at ([yshift=-2mm]se.south east) {Bots: switch, rate; restart with a seed};
+  \node[p,minimum width=4.3cm,minimum height=14mm,anchor=north west] (t1) at ([yshift=-2mm]of.south west) {Telemetry\\Card, Ports, Flows};
+  \node[p,minimum width=4.3cm,minimum height=14mm,anchor=north] (t2) at ([yshift=-2mm]$(of.south)!0.5!(bo.south)$) {Telemetry\\Risk, Buckets, Credits,\\Disarm events};
+  \node[p,minimum width=4.3cm,minimum height=14mm,anchor=north east] (t3) at ([yshift=-2mm]bo.south east) {Telemetry\\Trigger outcomes, Latency,\\Participants};
+  \node[p,minimum width=13.4cm,minimum height=8mm,anchor=north] (ord) at ([yshift=-2mm]t2.south) {Our orders (scrolling)};
+  \node[p,minimum width=13.4cm,minimum height=12mm,anchor=north] (ed) at ([yshift=-2mm]ord.south) {Edit rules: JSON text area; Load live, Validate, Apply; the globals form};
+  \node[p,minimum width=6.6cm,minimum height=14mm,anchor=north west] (cl) at ([yshift=-2mm]ed.south west) {Capture: filters, Pause, Download pcap;\\the row list};
+  \node[p,minimum width=6.6cm,minimum height=14mm,anchor=north east] (cd) at ([yshift=-2mm]ed.south east) {Row detail: layers and hex dump};
+  \node[p,minimum width=6.6cm,minimum height=8mm,anchor=north west] (ch) at ([yshift=-2mm]cl.south west) {Exchange checks};
+  \node[p,minimum width=6.6cm,minimum height=8mm,anchor=north east] (lg) at ([yshift=-2mm]cd.south east) {Log of actions, errors};
+\end{tikzpicture}
+\caption{Page layout, top to bottom. The status bar stays on top while the page scrolls.}
+\label{fig:sw-page}
+\end{figure}
+
+The status bar stays on top and has what must always be reachable: KILL, its typed clearing, disarm all, the mode and executor, the model time, the watchdog, and the strategy and heartbeat switches.
+The books panel shows each instrument from the host's copy and from the exchange side by side, with a match flag and a depth chart.
+The sessions and rules tables show whether the card owns each connection, each rule's credits, and the trigger's outcome counters, with re-arm and top-up controls.
+The order form sends an order either as the other player at the exchange or from our own session.
+The bots table has a switch and a rate for each bot, and a restart with a new seed or executor.
+
+\subsection{Telemetry}
+
+\texttt{GET /api/telemetry} gathers one view in the runtime's thread (\texttt{telemetry.collect}), and the page polls it once a second while it is shown.
+
+\begin{description}
+\item[Card.] The NIC's and the trigger's register map versions and geometry, the transceivers' PLL lock, the FPGA's temperature and supplies, and for each port its link state (block lock, loss of signal, module absent, TX fault, power good), traffic and counters.
+Traffic is frames, bytes and FCS errors each way, from the NIC's counters.
+The 64-bit byte counters are read as two halves with a retry, so a carry between the reads cannot tear the value.
+The counters are receive drops, oversize frames, bad transmits and preemptions, with the free and waiting ring slots.
+A bitstream without the traffic counters and SYSMON shows them as absent.
+In hw mode PCIe identity and link come from sysfs.
+\item[Temperatures and supplies.] The FPGA's SYSMON block measures die temperature and the \texttt{VCCINT}, \texttt{VCCAUX} and \texttt{VCCBRAM} rails.
+\texttt{Nic.sysmon} reads four registers at \texttt{SYSMON\_BASE} (\hex{10000}), a 16-bit code each, and converts them with the transfer functions of the device's user guide (\cref{lst:sw-sysmon}).
+\item[Flows.] Each order session's flow and whether the card owns it.
+\item[Our orders.] Each session's latest 30 orders, their status and whether the trigger sent them.
+\item[Risk.] KILL, arm-all, the watchdog and the time since its last kick, the poison limiter, each flow's token bucket and outstanding orders, each rule's credits, and the latest disarm events from the trigger's log.
+\item[Trigger outcomes.] The block's counters by reason.
+\item[Latency.] From the trigger's log, the ingress frame's start to the fire and to the order frame's last beat.
+Also tick-to-trade on the wire, from the capture time of the feed packet that carried the triggering message (by its MoldUDP64 sequence number) to that of the order segment the card sent (by its TCP sequence number).
+Each shows count, minimum, median, p99 and maximum, over the latest 1000 samples.
+\item[Exchange.] Its checks, each participant's orders, fills and traded quantity with ours marked, and the partner's receive CRC errors.
+\end{description}
+
+\begin{lstlisting}[language=Python,caption={SYSMON codes as degrees and volts (\file{sw/hal/nic.py}).},label=lst:sw-sysmon]
+def sysmon_value(key: str, code: int) -> float:
+    """A SYSMONE4 register code as degrees or volts (UG580 transfer functions)."""
+    if key == "temperature_c":
+        return code * 509.3140064 / 65536 - 280.23087870
+    return code * 3.0 / 65536
+\end{lstlisting}
+
+With \texttt{--exchange unix:PATH} the exchange part also carries the status of an exchange daemon, read from its control socket outside the runtime's thread, or why it could not be read.
+In mock mode the card and the timing are models, and the view says so.
+The log's cycles come from the card model, and the lab steps a millisecond at a time, so the wire tick-to-trade there is a whole number of steps.
+The partner's CRC errors in mock mode are the cable model's count of the poisoned frames it dropped.
+In hw mode they come from the partner interface's statistics under \file{/sys/class/net}.
+
+The wire tick-to-trade pairing is worth a closer look.
+The trigger's log records, for each fire, the MoldUDP64 sequence number of the message that triggered it and the TCP sequence number of the order it sent.
+\module{Latency} remembers the capture time of each feed message and each order segment, and joins them (\cref{lst:sw-latency}).
+A poisoned fire keeps its flow's SEQ for the next, so only committed fires are joined.
+
+\begin{lstlisting}[language=Python,caption={Pairing a fire with its packets (\file{telemetry.py}).},label=lst:sw-latency]
+    def _match(self) -> None:
+        still: deque[LogRecord] = deque(maxlen=WAITING)
+        for r in self._waiting:
+            feed, order = self._feed.get(r.sequence), self._orders.get(r.tcp_seq)
+            if feed is not None and order is not None:
+                self.wire.append(order - feed)
+            elif r.sequence >= next(iter(self._feed), 0):  # its feed time may still come
+                still.append(r)
+        self._waiting = still
+\end{lstlisting}
+
+\subsection{The capture view}
+
+\file{capture.py} decodes every frame the runtime sees, from up to three sources.
+
+\begin{description}
+\item[\texttt{cable}] Both directions on the virtual cable between the card and the exchange.
+\item[\texttt{host}] What the card passed up to the host through its receive ring.
+\item[\texttt{wire}] In netns mode with the daemon's \texttt{--capture}: the exchange's own copy from its AF\_PACKET socket, stamped by its kernel as each frame arrived or left.
+\end{description}
+
+Each frame becomes a \module{Row}: a one-line summary, its layers, its bytes, a flow string, the Order Book IDs its messages name, the direction (\texttt{to\_card}, \texttt{from\_card} or \texttt{to\_host}), and a flag for a bad FCS.
+The layers go as deep as the frame does: Ethernet, ARP or IPv4, UDP or TCP, then MoldUDP64 and its ITCH messages, or SoupBinTCP and its OUCH messages.
+A frame that cannot be decoded still gets a row, with the error in its layers.
+Frames come off the wire and the decoder runs in the runtime's own thread, so one bad frame must never stop the loop (\cref{lst:sw-capture-add}).
+
+\begin{lstlisting}[language=Python,caption={Adding a frame to the capture ring (\file{sw/apps/console/capture.py}).},label=lst:sw-capture-add]
+    def add(
+        self, time_ns: int, source: str, direction: str, frame: bytes, bad: bool = False
+    ) -> Row:
+        decoder = self._decoders.setdefault(source, Decoder(self._feed_port))
+        with self._lock:
+            index = self.total + 1
+        try:
+            row, patches = decoder.decode(index, time_ns, source, direction, frame, bad)
+        except Exception as e:  # a frame off the wire must never stop the loop
+            error = Layer("Decoder", (("error", f"{type(e).__name__}: {e}"),))
+            row = Row(index, time_ns, source, direction, "other", "", "not decoded", (),
+                      (error,), b"", bad)
+            patches = []
+        with self._lock:
+            for at, offset, length in patches:
+                self._blank(at, offset, length)
+            self._rows.append(row)
+            self.total = index
+        return row
+\end{lstlisting}
+
+\subsubsection{TCP reassembly}
+
+An order session runs over TCP, so a SoupBinTCP packet can be split across segments, and one segment can carry several.
+The decoder reassembles each direction of each connection by sequence number into a \texttt{\_Stream}.
+
+\begin{itemize}
+\item A segment that repeats bytes already seen decodes only its new bytes.
+\item A gap, or a connection joined after its SYN, drops any partial packet held and starts again at the next segment.
+\item A frame with a bad FCS, such as a poisoned fire, is decoded on its own and never joins the stream, since the far end drops it and the next frame reuses its sequence numbers.
+\item SYN, RST and FIN start or end a stream, and at most 256 are followed at once.
+\item Sequence numbers wrap: \texttt{position} takes the nearer way round the 32-bit space.
+\end{itemize}
+
+\subsubsection{Passwords}
+
+A SoupBinTCP Login Request carries the password in clear text.
+The capture shows it as \texttt{*****} in the decoded fields.
+The decoder also blanks it in the bytes the row keeps, by its place in the stream, so it is not in the hex view or a pcap file either.
+Each stream remembers where its last few passwords were (eight ranges), so a login split over frames, or sent again, is blanked in every frame that carries any of it, bad-FCS frames too.
+Rows already stored are patched when a later segment completes the login, which is why the decoder returns a list of \texttt{patches}.
+
+\subsubsection{The ring, the filters and the pcap file}
+
+The rows go into a ring of the latest 5000 (\module{Capture}).
+Rows are numbered from 1 and the numbers are never reused, so a reader asks for the rows after the last number it saw.
+A restart numbers the new runtime's rows on from the old one's (\texttt{follow}), like the snapshot versions.
+The page polls the ring twice a second and keeps the latest 300 rows that pass its filters, which are protocol, direction, source, a substring of the flow (such as \texttt{:4000}) and a book.
+A row shows its layers and a hex dump when picked.
+The panel can pause, and can download the filtered rows as a pcap file, which Wireshark opens.
+
+The file is a classic libpcap file with nanosecond timestamps.
+\Cref{fig:sw-pcap-global,fig:sw-pcap-record} show its two headers, and \cref{lst:sw-pcap} is the writer.
+The magic number \hex{A1B23C4D} marks nanosecond resolution (\hex{A1B2C3D4} is microseconds).
+The fields are little-endian, and link type 1 is Ethernet.
+
+\begin{figure}[tbp]
+\centering
+\begin{bytefield}[bitwidth=0.95em]{32}
+  \bitheader{0,7,8,15,16,23,24,31}\\
+  \bitbox{32}{magic \hex{A1B23C4D} (nanoseconds)}\\
+  \bitbox{16}{major 2} & \bitbox{16}{minor 4}\\
+  \bitbox{32}{thiszone 0}\\
+  \bitbox{32}{sigfigs 0}\\
+  \bitbox{32}{snaplen 65535}\\
+  \bitbox{32}{link type 1 (Ethernet)}
+\end{bytefield}
+\caption{The 24-byte pcap global header written by \texttt{pcap.\_write}.}
+\label{fig:sw-pcap-global}
+\end{figure}
+
+\begin{figure}[tbp]
+\centering
+\begin{bytefield}[bitwidth=0.95em]{32}
+  \bitheader{0,7,8,15,16,23,24,31}\\
+  \bitbox{32}{seconds since the epoch}\\
+  \bitbox{32}{nanoseconds}\\
+  \bitbox{32}{captured length}\\
+  \bitbox{32}{original length}\\
+  \wordbox[tlr]{1}{frame bytes, from the destination MAC}\\
+  \wordbox[blr]{1}{$\cdots$}
+\end{bytefield}
+\caption{The 16-byte record header, followed by the captured bytes of the frame.}
+\label{fig:sw-pcap-record}
+\end{figure}
+
+\begin{lstlisting}[language=Python,caption={The pcap writer (\file{sw/pktio/pcap.py}).},label=lst:sw-pcap]
+def _write(f: BinaryIO, records: Iterable[Record], snaplen: int) -> int:
+    count = 0
+    f.write(_GLOBAL.pack(_MAGIC_NS, 2, 4, 0, 0, snaplen, LINKTYPE_ETHERNET))
+    for r in records:
+        seconds, ns = divmod(r.time_ns, 1_000_000_000)
+        kept = r.frame[:snaplen]
+        f.write(_RECORD.pack(seconds, ns, len(kept), len(r.frame)))
+        f.write(kept)
+        count += 1
+    return count
+\end{lstlisting}
+
+A frame with a bad FCS is flagged in its row and is written to the file like any other, so an inspector can see the poisoned frames the card sent.
+The wire source's times are the exchange kernel's stamps, which makes the wire and cable rows comparable: the gap between a feed packet and the order segment it caused is the wire tick-to-trade the telemetry reports.
+
+\subsection{The rules editor}
+
+The editor works on the rule set as JSON in the format of \cref{lst:sw-ruleset}.
+
+\begin{itemize}
+\item \textbf{Load live} fills it with the live set: the strategy's, or the last fixed set applied.
+\item \textbf{Validate} runs the same checks as applying, against the card as it is now (the flows whose session is open, the books, the block's limits), and changes nothing.
+It shows each problem with the rule it belongs to, and what the set would change against the live one: rules added or removed, and each field that differs (\texttt{order.price}, \texttt{credits}, a global).
+\item \textbf{Apply} makes the set live in one bank swap and turns the strategy off.
+A set with problems is refused, nothing changes, and the page shows the validator's reasons.
+\item \textbf{Globals} is a form of the live set's globals.
+Applying it applies the live rules with the new globals, checked like any set.
+\end{itemize}
+
+The diff (\file{rules.py}) matches rules by name and flattens nested fields with a dotted path, so a changed order price is reported as \texttt{order.price}.
+A rule moved to another place in the list shows no change, but it takes another of the card's entries, so it starts again with its configured credits.
+A set without a watchdog (\texttt{hb\_timeout} 0) gets the runtime's, since the runtime is the heartbeat.
+The rules table lets a rule be re-armed (its configured credits again) or topped up (credits added to what it has left, up to the card's 255).
+These two work on a fixed set only: while the strategy owns the rules, it sets their credits itself.
+
+\subsection{Self-test}
+
+\cmd{python -m sw.apps.console --mock --self-test} starts a console of its own on 127.0.0.1 for 10~s of model time (at ten times real time) with the bots and the strategy's rules, then checks, with one line per check:
+
+\begin{itemize}
+\item the page and the token;
+\item the snapshot: sessions open, books matching, trades, no errors, clean exchange checks;
+\item the stream's snapshot event;
+\item the capture's rows and its pcap (the nanosecond magic);
+\item the rules: live, committing, and validating clean;
+\item the telemetry: link up, commits, latency, our fills;
+\item KILL set and cleared;
+\item every control: heartbeat, bots, a player order, a host order and its cancel, disarm, the strategy, PUT rules and globals, re-arm and top-up;
+\item last, a reset to a new seed.
+\end{itemize}
+
+It exits 0 only if every check passes.
+The self-test goes through the real HTTP server with a real HTTP client, so a wiring error in the routes shows up here and not only in the unit tests of the runtime.
+
+\subsection{Tests}
+
+The console's tests are one file per module.
+\file{test\_capture.py} decodes the lab's traffic down to its ITCH and OUCH messages and checks the host's copies against the cable's.
+It covers TCP reassembly (split packets, several in one segment, resent and overlapping segments, gaps and connections joined midway), the password blanking in many forms, the ring, its numbering and filters, and the pcap file.
+\file{test\_telemetry.py} checks the view after a run with the bots and rules (every commit timed on the wire too), the watchdog's age, the partner's CRC errors, the latency pairing, the sysfs readers and the endpoint.
+\file{test\_rules\_api.py} drives the rules editor's API.
+\file{test\_server.py} runs the server on localhost and covers the token rules and the Host check, the commands, rule sets and restarts, the stream, the capture API, a log without the token, and where it listens.
+
+\file{test\_runtime.py} runs the loop headless.
+It runs 60~s of model time with the bots on and checks that tokens are unique, the throttle is never exceeded, every fill matches the exchange's and a committed fire, and the host's books equal the exchange's in every snapshot.
+It repeats this with the host executor.
+It checks KILL stopping every fire within one step with both executors, the watchdog without a heartbeat, the strategy switched off and on, and commands from another thread while the runtime runs.
+\file{test\_venue.py} runs the netns venue against the daemon on loopback, with a datagram socket pair standing in for the TAP.
+With \texttt{SOUPBIN\_NETNS=1}, \file{tools/mock\_titan/test\_netns.py} reruns the loop in netns mode with a real TAP.
+It runs 30~s with the bots on and then quiet, checks tokens, the throttle, fills against commits, matched books and wire rows both ways, and then KILL stopping the fires.
+After a close, a second console logs in at once and has the directory from the replay.
+
+\section{Three ways to run the loop}
+
+\Cref{tab:sw-ways} is the short version of the chapter for someone who must choose how to test a change.
+
+\begin{table}[tbp]
+\centering
+\caption{Where the same host code can run.}
+\label{tab:sw-ways}
+\begin{tabularx}{\textwidth}{@{}lXXX@{}}
+\toprule
+ & Mock mode & Netns mode & Hardware \\
+\midrule
+Card & \module{MockNic} & \module{MockNic} & the board (JTAG or PCIe) \\
+Exchange & lab, userspace stack & daemon on kernel sockets & the daemon on the X520 port \\
+Cable & \module{Cable}, in process & \module{Cable} with a TAP & SFP cable \\
+Clock & model time, 1 ms steps & wall clock & wall clock \\
+Needs root & no & yes, for the namespace & yes, for the namespace \\
+Timing numbers & modelled & the cable's, on the wall clock & the wire capture's (no trigger in the bitstream yet) \\
+\bottomrule
+\end{tabularx}
+\end{table}

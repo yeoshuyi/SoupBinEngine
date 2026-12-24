@@ -1,0 +1,20 @@
+\begin{bytefield}[bitwidth=1.45cm,bitheight=0.9cm,endianness=big]{9}
+\bitbox[]{1}{} \bitbox[]{1}{\tiny 0} \bitbox[]{1}{\tiny 1} \bitbox[]{1}{\tiny 2} \bitbox[]{1}{\tiny 3} \bitbox[]{1}{\tiny 4} \bitbox[]{1}{\tiny 5} \bitbox[]{1}{\tiny 6} \bitbox[]{1}{\tiny 7}\\
+\bitbox[]{1}{\tiny 0} \bitbox{1}{\scriptsize\shortstack{type}} \bitbox{4}{\footnotesize timestamp ns} \bitbox{3}{\footnotesize order book id}\\
+\bitbox[]{1}{\tiny 8} \bitbox{1}{\scriptsize\ldots} \bitbox{7}{\footnotesize symbol}\\
+\bitbox[]{1}{\tiny 16} \bitbox{8}{\scriptsize\textit{symbol}}\\
+\bitbox[]{1}{\tiny 24} \bitbox{8}{\scriptsize\textit{symbol}}\\
+\bitbox[]{1}{\tiny 32} \bitbox{8}{\scriptsize\textit{symbol}}\\
+\bitbox[]{1}{\tiny 40} \bitbox{1}{\scriptsize\ldots} \bitbox{7}{\footnotesize long name}\\
+\bitbox[]{1}{\tiny 48} \bitbox{8}{\scriptsize\textit{long name}}\\
+\bitbox[]{1}{\tiny 56} \bitbox{8}{\scriptsize\textit{long name}}\\
+\bitbox[]{1}{\tiny 64} \bitbox{8}{\scriptsize\textit{long name}}\\
+\bitbox[]{1}{\tiny 72} \bitbox{1}{\scriptsize\ldots} \bitbox{7}{\footnotesize isin}\\
+\bitbox[]{1}{\tiny 80} \bitbox{5}{\scriptsize\textit{isin}} \bitbox{1}{\scriptsize\shortstack{financial\\product}} \bitbox{2}{\scriptsize\shortstack{trading\\currency}}\\
+\bitbox[]{1}{\tiny 88} \bitbox{1}{\scriptsize\ldots} \bitbox{2}{\scriptsize\shortstack{decimals\\in\\price}} \bitbox{2}{\scriptsize\shortstack{decimals\\in\\nominal\\value}} \bitbox{3}{\footnotesize odd lot size}\\
+\bitbox[]{1}{\tiny 96} \bitbox{1}{\scriptsize\ldots} \bitbox{4}{\footnotesize round lot size} \bitbox{3}{\footnotesize block lot size}\\
+\bitbox[]{1}{\tiny 104} \bitbox{1}{\scriptsize\ldots} \bitbox{7}{\footnotesize nominal value}\\
+\bitbox[]{1}{\tiny 112} \bitbox{1}{\scriptsize\ldots} \bitbox{1}{\scriptsize\shortstack{number\\of\\legs}} \bitbox{4}{\footnotesize underlying order book id} \bitbox{2}{\scriptsize\shortstack{strike\\price}}\\
+\bitbox[]{1}{\tiny 120} \bitbox{2}{\scriptsize\ldots} \bitbox{4}{\footnotesize expiration date} \bitbox{2}{\scriptsize\shortstack{decimals\\in\\strike\\price}}\\
+\bitbox[]{1}{\tiny 128} \bitbox{1}{\scriptsize\shortstack{put\\or\\call}} \bitbox{1}{\scriptsize\shortstack{ranking\\type}} \bitbox[]{6}{}
+\end{bytefield}

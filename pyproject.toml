@@ -46,6 +46,8 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
 # Generated register maps and protocol tables keep each YAML description on one line.
 "sw/hal/regmaps/*.py" = ["E501"]
 "sw/proto/fields/*.py" = ["E501"]
+# Handbook generators write LaTeX table rows and figure text one per line.
+"docs/handbook/scripts/**/*.py" = ["E501"]
 
 [tool.mypy]
 python_version = "3.12"

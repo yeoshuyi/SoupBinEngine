@@ -1,0 +1,39 @@
+\begingroup\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}r l l p{5.4cm}@{}}
+\caption{The exchange's Order Canceled (frame 1202).}\label{tab:cap-cancd}\\
+\toprule Off & Bytes & Field & Value \\ \midrule \endfirsthead
+\toprule Off & Bytes & Field & Value \\ \midrule \endhead
+\bottomrule \endfoot
+0 & \texttt{02 53 42 45 00 02} & Destination MAC & 02:53:42:45:00:02 (card port 0) \\
+6 & \texttt{b4 96 91 16 fd a0} & Source MAC & b4:96:91:16:fd:a0 (exchange X520) \\
+12 & \texttt{08 00} & EtherType & 0x0800 (IPv4) \\
+14 & \texttt{45} & Version, IHL & 0x45 (IPv4, 5 words) \\
+15 & \texttt{00} & DSCP, ECN & 0x00 \\
+16 & \texttt{00 50} & Total length & 80 \\
+18 & \texttt{28 95} & Identification & 0x2895 (10389) \\
+20 & \texttt{40 00} & Flags, fragment & 0x4000 (DF) \\
+22 & \texttt{40} & TTL & 64 \\
+23 & \texttt{06} & Protocol & 6 (TCP) \\
+24 & \texttt{fd fc} & Header checksum & 0xfdfc (verifies) \\
+26 & \texttt{0a 0a 00 01} & Source IP & 10.10.0.1 \\
+30 & \texttt{0a 0a 00 02} & Destination IP & 10.10.0.2 \\
+34 & \texttt{0f a0} & Source port & 4000 \\
+36 & \texttt{b0 a5} & Destination port & 45221 \\
+38 & \texttt{93 b8 2a 1a} & Sequence number & 2478320154 (0x93b82a1a) \\
+42 & \texttt{a3 a3 1f ed} & Acknowledgement & 2745376749 (0xa3a31fed) \\
+46 & \texttt{50} & Data offset & 5 (20 bytes) \\
+47 & \texttt{18} & Flags & 0x18 (ACK+PSH) \\
+48 & \texttt{fa 47} & Window & 64071 \\
+50 & \texttt{14 59} & Checksum & 0x1459 (offloaded, see text) \\
+52 & \texttt{00 00} & Urgent pointer & 0 \\
+54 & \texttt{00 26} & Packet length & 38 (type byte plus payload) \\
+56 & \texttt{53} & Packet type & "S" (sequenced data) \\
+57 & \texttt{43} & Message type & "C" \\
+58 & \texttt{00 00 1f f4 b2 27 30 d1} & timestamp & 35135821394129 \\
+66 & \texttt{30 30 31 37 35 36 32 31} & order\_token & "00175621950000" \\
+ & \texttt{39 35 30 30 30 30} &  &  \\
+80 & \texttt{00 00 00 07} & order\_book\_id & 7 \\
+84 & \texttt{42} & side & "B" \\
+85 & \texttt{00 00 00 00 00 00 04 ad} & order\_id & 1197 \\
+93 & \texttt{01} & reason & 1 \\
+\end{longtable}\endgroup

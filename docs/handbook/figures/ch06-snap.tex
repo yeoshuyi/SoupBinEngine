@@ -1,0 +1,17 @@
+\begin{tikzpicture}[font=\footnotesize,
+    ev/.style={draw, rounded corners=1pt, align=left, fill=white, inner sep=3pt},
+    arr/.style={-{Latex[length=2mm]}, thick}]
+  \node[font=\bfseries] at (0,0.6) {\sig{src\_\allowbreak{}clk} (line)};
+  \node[font=\bfseries] at (9,0.6) {\sig{dst\_\allowbreak{}clk} (host)};
+  \draw[dotted] (0,0.3) -- (0,-6.4); \draw[dotted] (9,0.3) -- (9,-6.4);
+  \node[ev] (a) at (0,-0.4) {1. \sig{hold} $\leftarrow$ \sig{d}\\ \sig{req} toggles};
+  \node[ev] (b) at (9,-1.6) {2. \sig{req\_\allowbreak{}sync} shows the toggle\\ (\sig{STAGES} flops)};
+  \node[ev] (c) at (9,-2.9) {3. \sig{snap} $\leftarrow$ \sig{hold}\\ \sig{ack} $\leftarrow$ \sig{req\_\allowbreak{}sync}};
+  \node[ev] (d) at (0,-4.1) {4. \sig{ack\_\allowbreak{}sync} equals \sig{req}\\ the snapshot was taken};
+  \node[ev] (e) at (0,-5.4) {5. \sig{hold} $\leftarrow$ \sig{d} (new value)\\ \sig{req} toggles again};
+  \draw[arr] (a.east) -- node[above, sloped, font=\scriptsize] {\sig{req}} (b.west);
+  \draw[arr] (c.west) -- node[above, sloped, font=\scriptsize] {\sig{ack}} (d.east);
+  \draw[arr] (b) -- (c);
+  \draw[arr] (d) -- (e);
+  \node[font=\scriptsize, align=center] at (4.5,-6.4) {\sig{hold} is still from step 1 until step 5};
+\end{tikzpicture}

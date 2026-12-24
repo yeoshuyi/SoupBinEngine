@@ -1,0 +1,21 @@
+\begin{table}[H]
+\centering
+\caption{sgx\_titan\_itch, message \texttt{order\_executed\_with\_price} (type \texttt{'C'}, 58 bytes)}\label{tab:mkt-itch-order-executed-with-price}
+\begin{tabular}{>{\footnotesize}r>{\footnotesize}r>{\footnotesize}l>{\footnotesize}l>{\footnotesize}p{6.3cm}}
+\toprule Offset & Bytes & Kind & Field & Notes \\ \midrule
+0 & 1 & char & type & \texttt{'C'} \\
+1 & 4 & uint & \texttt{timestamp\_ns} &  \\
+5 & 8 & uint & \texttt{order\_id} &  \\
+13 & 4 & uint & \texttt{order\_book\_id} &  \\
+17 & 1 & alpha & \texttt{side} &  \\
+18 & 8 & uint & \texttt{executed\_quantity} &  \\
+26 & 8 & uint & \texttt{match\_id} &  \\
+34 & 4 & uint & \texttt{combo\_group\_id} &  \\
+38 & 7 & alpha & \texttt{reserved\_1} &  \\
+45 & 7 & alpha & \texttt{reserved\_2} &  \\
+52 & 4 & int & \texttt{trade\_price} &  \\
+56 & 1 & alpha & \texttt{occurred\_at\_cross} &  \\
+57 & 1 & alpha & \texttt{printable} &  \\
+\bottomrule
+\end{tabular}
+\end{table}

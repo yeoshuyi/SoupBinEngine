@@ -1,0 +1,30 @@
+\begin{longtable}{>{\footnotesize}r>{\footnotesize}r>{\footnotesize}l>{\footnotesize}l>{\footnotesize}p{6.3cm}}
+\caption{sgx\_titan\_itch, message \texttt{order\_book\_directory} (type \texttt{'R'}, 130 bytes)}\label{tab:mkt-itch-order-book-directory}\\
+\toprule Offset & Bytes & Kind & Field & Notes \\ \midrule
+\endfirsthead
+\toprule Offset & Bytes & Kind & Field & Notes \\ \midrule
+\endhead
+\bottomrule
+\endfoot
+0 & 1 & char & type & \texttt{'R'} \\
+1 & 4 & uint & \texttt{timestamp\_ns} &  \\
+5 & 4 & uint & \texttt{order\_book\_id} &  \\
+9 & 32 & alpha & \texttt{symbol} &  \\
+41 & 32 & alpha & \texttt{long\_name} &  \\
+73 & 12 & alpha & \texttt{isin} &  \\
+85 & 1 & uint & \texttt{financial\_product} &  \\
+86 & 3 & alpha & \texttt{trading\_currency} &  \\
+89 & 2 & uint & \texttt{decimals\_in\_price} &  \\
+91 & 2 & uint & \texttt{decimals\_in\_nominal\_value} &  \\
+93 & 4 & uint & \texttt{odd\_lot\_size} &  \\
+97 & 4 & uint & \texttt{round\_lot\_size} &  \\
+101 & 4 & uint & \texttt{block\_lot\_size} &  \\
+105 & 8 & uint & \texttt{nominal\_value} &  \\
+113 & 1 & uint & \texttt{number\_of\_legs} &  \\
+114 & 4 & uint & \texttt{underlying\_order\_book\_id} &  \\
+118 & 4 & int & \texttt{strike\_price} & No value: \texttt{0x80000000}. \\
+122 & 4 & uint & \texttt{expiration\_date} & YYYYMMDD. \\
+126 & 2 & uint & \texttt{decimals\_in\_strike\_price} &  \\
+128 & 1 & uint & \texttt{put\_or\_call} &  \\
+129 & 1 & uint & \texttt{ranking\_type} &  \\
+\end{longtable}

@@ -1,0 +1,19 @@
+\begingroup\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}r l l p{5.4cm}@{}}
+\caption{ARP request from the exchange (frame 1132).}\label{tab:cap-arp-xreq}\\
+\toprule Off & Bytes & Field & Value \\ \midrule \endfirsthead
+\toprule Off & Bytes & Field & Value \\ \midrule \endhead
+\bottomrule \endfoot
+0 & \texttt{ff ff ff ff ff ff} & Destination MAC & ff:ff:ff:ff:ff:ff (broadcast) \\
+6 & \texttt{b4 96 91 16 fd a0} & Source MAC & b4:96:91:16:fd:a0 (exchange X520) \\
+12 & \texttt{08 06} & EtherType & 0x0806 (ARP) \\
+14 & \texttt{00 01} & Hardware type & 1 (Ethernet) \\
+16 & \texttt{08 00} & Protocol type & 0x0800 (IPv4) \\
+18 & \texttt{06} & Hardware length & 6 \\
+19 & \texttt{04} & Protocol length & 4 \\
+20 & \texttt{00 01} & Operation & 1 (request) \\
+22 & \texttt{b4 96 91 16 fd a0} & Sender MAC & b4:96:91:16:fd:a0 (exchange X520) \\
+28 & \texttt{0a 0a 00 01} & Sender IP & 10.10.0.1 \\
+32 & \texttt{00 00 00 00 00 00} & Target MAC & 00:00:00:00:00:00 (unknown (zero)) \\
+38 & \texttt{0a 0a 00 02} & Target IP & 10.10.0.2 \\
+\end{longtable}\endgroup

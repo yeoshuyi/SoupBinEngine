@@ -202,6 +202,7 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 
 | Document | Contents |
 |----------|----------|
+| [handbook/](docs/handbook) | The technical handbook in LaTeX: every protocol and block from the wire up, with decoded board captures (`docs/handbook/build.sh` builds the PDF) |
 | [mac.md](docs/mac.md) | The BSP MAC/PCS baseline stage by stage, and the loop latency measured on the board |
 | [latency_budget.md](docs/latency_budget.md) | Tick-to-trade budget, where the cycles go, the speculation deadline, one-flop synchroniser MTBF |
 | [nic.md](docs/nic.md) | The two-port NIC: datapath, host channels (JTAG, PCIe), address map, frame rings, resets, match table |

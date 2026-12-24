@@ -1,0 +1,12 @@
+\begin{table}[H]
+\centering
+\caption{sgx\_titan\_itch, message \texttt{order\_book\_state} (type \texttt{'O'}, 29 bytes)}\label{tab:mkt-itch-order-book-state}
+\begin{tabular}{>{\footnotesize}r>{\footnotesize}r>{\footnotesize}l>{\footnotesize}l>{\footnotesize}p{6.3cm}}
+\toprule Offset & Bytes & Kind & Field & Notes \\ \midrule
+0 & 1 & char & type & \texttt{'O'} \\
+1 & 4 & uint & \texttt{timestamp\_ns} &  \\
+5 & 4 & uint & \texttt{order\_book\_id} &  \\
+9 & 20 & alpha & \texttt{state\_name} &  \\
+\bottomrule
+\end{tabular}
+\end{table}

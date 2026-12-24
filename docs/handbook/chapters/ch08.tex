@@ -1,0 +1,990 @@
+\chapter{Host channels: PCIe with XDMA, and JTAG}\label{ch:host}
+
+The card has two jobs that need a host.
+It has to be configured, and it has to exchange frames with software: frames the card received that software must read, frames software wants to send.
+The NIC core (\cref{ch:nic}) hides the transport behind one 32-bit AXI4-Lite port, so the same RTL can be driven by very different channels.
+This design builds two: JTAG for bring-up and PCIe for real use.
+This chapter teaches PCIe from first principles, shows how the XDMA endpoint is wired into the NIC, explains why DMA is used for only part of the address map, and then covers the JTAG path and the host software layers that sit on top of both.
+
+\section{PCI Express for an RTL engineer}\label{sec:host-pcie}
+
+\subsection{Lanes, speeds and encoding}
+
+PCI Express is a point-to-point serial interconnect.
+A \emph{lane} is two differential pairs, one each way, and a \emph{link} bundles 1, 2, 4, 8 or 16 lanes.
+The card's connector offers 8 lanes (x8).
+The host and the card negotiate the width and speed when the link comes up (\cref{sec:host-ltssm}).
+Each lane carries its own clock inside the data stream: there is no clock wire, so a receiver recovers the clock from transitions in the bits, as the 10GbE transceivers do (\cref{ch:phy}).
+
+Each generation doubles the signalling rate and, from Gen3, changes the line code (\cref{tab:host-gens}).
+Gen1 and Gen2 use 8b/10b, which spends 2 bits in 10 on keeping the line balanced.
+Gen3 uses 128b/130b: a block of 128 bits gets a 2-bit sync header, and a scrambler keeps the line balanced instead.
+The overhead falls from \qty{20}{\percent} to about \qty{1.5}{\percent}.
+
+\begin{table}[tb]
+\centering
+\caption{PCIe generations. The per-lane payload rate is the signalling rate times the code's efficiency, per direction. It is computed here and counts neither packet headers nor flow-control traffic.}
+\label{tab:host-gens}
+\begin{tabular}{@{}lrllrr@{}}
+\toprule
+Generation & Rate & Code & Efficiency & Per lane & x8 link \\
+\midrule
+Gen1 & \qty{2.5}{GT/s} & 8b/10b & 80\,\% & \qty{250}{MB/s} & \qty{2.0}{GB/s} \\
+Gen2 & \qty{5}{GT/s} & 8b/10b & 80\,\% & \qty{500}{MB/s} & \qty{4.0}{GB/s} \\
+Gen3 & \qty{8}{GT/s} & 128b/130b & 98.5\,\% & \qty{985}{MB/s} & \qty{7.88}{GB/s} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+This design asks for Gen3 on 8 lanes (\cref{lst:host-xdma-ip}), which is \qty{7.88}{GB/s} each way at best.
+The XDMA's user interface is 256 bits at \qty{250}{MHz}, which is \qty{8}{GB/s}: the fabric side is sized to the link's raw rate.
+The BSP's bring-up note records that, in the one host tried, the link trained at 8 GT/s but at x4, which carries about \qty{3.9}{GB/s} (\file{bsp/docs/pcie\_bringup.md}).
+The cause is not established; the BSP note lists it as the open experiment.
+
+\subsection{Link training}\label{sec:host-ltssm}
+
+Before any packet moves, the two ends run the Link Training and Status State Machine (LTSSM), implemented in the physical layer of each end.
+\cref{fig:host-ltssm} shows its main states.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[node distance=2.3cm,>={Stealth[length=2mm]},
+  s/.style={draw,rounded corners,minimum width=2.2cm,minimum height=0.9cm,align=center,font=\small,fill=blue!5}]
+\node[s] (det) {Detect};
+\node[s,right=of det] (pol) {Polling};
+\node[s,right=of pol] (cfg) {Configuration};
+\node[s,right=of cfg,fill=green!10] (l0) {L0};
+\node[s,below=1.6cm of cfg] (rec) {Recovery};
+\node[s,below=1.6cm of l0] (l1) {L0s, L1, L2\\ (low power)};
+\draw[->] (det) -- (pol);
+\draw[->] (pol) -- (cfg);
+\draw[->] (cfg) -- (l0);
+\draw[->,bend left=15] (l0) to (rec);
+\draw[->,bend left=15] (rec) to (l0);
+\draw[->] (l0) -- (l1);
+\draw[->] (l1) -- node[below,font=\scriptsize]{L1 exit} (rec);
+\draw[->] (rec) -| ([xshift=-0.8cm]det.south) |- ([yshift=0.0cm]det.south);
+\node[font=\scriptsize,align=center] at (3.8,-3.4) {a failed training or a lost link\\ falls back to Detect};
+\end{tikzpicture}
+\caption{The main LTSSM states. L0s returns straight to L0, L1 returns through Recovery, and L2 through Detect once power is back. Hot reset, disabled and loopback states exist and are left out.}
+\label{fig:host-ltssm}
+\end{figure}
+
+\begin{description}[leftmargin=2em,style=nextline]
+\item[Detect] The transmitter checks, by the time its line takes to charge, whether a receiver's termination is present on the far end.
+\item[Polling] Both sides send training sequences at \qty{2.5}{GT/s} to find bit and symbol alignment and to learn which speeds the other supports.
+\item[Configuration] The ends agree the link width and lane numbering.
+\item[L0] The normal state: packets flow.
+\item[Recovery] Re-training in place.
+A speed change from Gen1 to Gen3 goes through Recovery, and Gen3 uses it for \emph{equalisation}, tuning the transmitter's pre-emphasis and the receiver's filter for the channel.
+\item[L0s, L1, L2] Low-power states.
+\end{description}
+
+In the BSP's logic-analyser capture of this card the hard block's \sig{cfg\_ltssm\_state} read \hex{10} (L0), with the negotiated width and speed readable beside it (\file{bsp/docs/pcie\_bringup.md}).
+A link in L0 does not imply that software can reach the card.
+The same note records a case in which the link was up and every BAR read returned all ones; \cref{sec:host-enum} explains why.
+
+\subsection{The three layers}
+
+A PCIe port is a stack of three layers (\cref{fig:host-layers}).
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,>={Stealth[length=2mm]},
+  l/.style={draw,minimum width=3.6cm,minimum height=0.9cm,align=center,font=\small}]
+\node[l,fill=orange!15] (tl1) at (0,2.0) {Transaction layer};
+\node[l,fill=yellow!20] (dl1) at (0,0.8) {Data link layer};
+\node[l,fill=blue!8] (pl1) at (0,-0.4) {Physical layer};
+\node[l,fill=orange!15] (tl2) at (8.4,2.0) {Transaction layer};
+\node[l,fill=yellow!20] (dl2) at (8.4,0.8) {Data link layer};
+\node[l,fill=blue!8] (pl2) at (8.4,-0.4) {Physical layer};
+\draw[<->,thick] (pl1) -- node[above,font=\scriptsize]{lanes (serial)} (pl2);
+\draw[<->,dashed] (dl1) -- node[above,font=\scriptsize]{DLLPs: ACK, NAK, credits} (dl2);
+\draw[<->,dashed] (tl1) -- node[above,font=\scriptsize]{TLPs: read, write, completion} (tl2);
+\node[font=\scriptsize,align=center] at (0,3.0) {root complex (host)};
+\node[font=\scriptsize,align=center] at (8.4,3.0) {endpoint (the card)};
+\end{tikzpicture}
+\caption{The three PCIe layers. Each layer talks to its peer through the layer below.}
+\label{fig:host-layers}
+\end{figure}
+
+The \emph{transaction layer} makes and consumes \emph{transaction layer packets} (TLPs): memory reads and writes, completions, configuration accesses and messages.
+It enforces flow control per traffic class using credits.
+A sender may send only when the receiver has advertised buffer space for it, so a TLP is never dropped for lack of a buffer.
+
+The \emph{data link layer} makes the link reliable.
+It adds a 12-bit sequence number and a 32-bit LCRC to each TLP, holds a copy until the peer acknowledges it, and resends on a NAK.
+Its own packets (DLLPs) carry ACK, NAK and the flow-control credits.
+This is why a PCIe user never sees a transmission error and never has to retransmit.
+
+The \emph{physical layer} frames, scrambles, encodes and serialises, and runs the LTSSM.
+
+For an FPGA designer most of this is inside the hard block.
+The block hands the user logic TLP-level or AXI-level traffic.
+This design uses the XDMA IP, which sits one level higher and turns TLPs into AXI transactions.
+
+\subsection{Transaction layer packets}\label{sec:host-tlp}
+
+A TLP is a header of 3 or 4 doublewords (DW, 32 bits), an optional payload, and an optional digest.
+The header's first doubleword says what kind of packet it is.
+\cref{fig:host-tlp3} shows a memory request with a 32-bit address; \cref{fig:host-tlp4} shows what changes for a 64-bit address.
+
+\begin{figure}[tb]
+\centering
+\begin{bytefield}[bitwidth=1.2em]{32}
+\bitheader[endianness=big]{0,9,10,12,14,15,16,20,23,24,28,29,31} \\
+\bitbox{3}{\small Fmt} & \bitbox{5}{\small Type} & \bitbox{1}{\tiny R} & \bitbox{3}{\small TC} & \bitbox{4}{\tiny R, A, TH} & \bitbox{1}{\tiny TD} & \bitbox{1}{\tiny EP} & \bitbox{2}{\small Attr} & \bitbox{2}{\small AT} & \bitbox{10}{Length (DW)} \\
+\bitbox{16}{Requester ID} & \bitbox{8}{Tag} & \bitbox{4}{\small Last BE} & \bitbox{4}{\small First BE} \\
+\bitbox{30}{Address [31:2]} & \bitbox{2}{\tiny PH} \\
+\bitbox[tbl]{32}{Data DW 0, \ldots{} (writes only)}
+\end{bytefield}
+\caption{A memory request TLP with a 32-bit address: three header doublewords, then the payload of a write. Bit 31 is on the left. Format and type give: memory read \texttt{000}/\texttt{00000}, memory write \texttt{010}/\texttt{00000}.}
+\label{fig:host-tlp3}
+\end{figure}
+
+\begin{figure}[tb]
+\centering
+\begin{bytefield}[bitwidth=1.2em]{32}
+\bitheader[endianness=big]{0,9,10,12,14,15,16,20,23,24,28,29,31} \\
+\bitbox{3}{\small Fmt} & \bitbox{5}{\small Type} & \bitbox{1}{\tiny R} & \bitbox{3}{\small TC} & \bitbox{4}{\tiny R, A, TH} & \bitbox{1}{\tiny TD} & \bitbox{1}{\tiny EP} & \bitbox{2}{\small Attr} & \bitbox{2}{\small AT} & \bitbox{10}{Length (DW)} \\
+\bitbox{16}{Requester ID} & \bitbox{8}{Tag} & \bitbox{4}{\small Last BE} & \bitbox{4}{\small First BE} \\
+\bitbox{32}{Address [63:32]} \\
+\bitbox{30}{Address [31:2]} & \bitbox{2}{\tiny PH}
+\end{bytefield}
+\caption{The 4DW form of a memory request, for addresses above 4~GiB. Format \texttt{001} (read) or \texttt{011} (write) selects it.}
+\label{fig:host-tlp4}
+\end{figure}
+
+\cref{tab:host-tlpfields} explains the fields.
+The ones that matter for the rest of the chapter are the length, the byte enables and the tag.
+
+\begin{table}[tb]
+\centering
+\caption{Fields of a memory request header.}
+\label{tab:host-tlpfields}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Field & Meaning \\
+\midrule
+Fmt, Type & Format selects 3DW or 4DW and with or without data. Type selects memory, I/O, configuration, message or completion. \\
+TC & Traffic class, for separate flow-control pools. Software almost always uses 0. \\
+TD, EP & TLP digest present; payload is poisoned. \\
+Attr, AT & Ordering and snoop attributes; address translation. \\
+Length & Payload length in doublewords; 0 means 1024. \\
+Requester ID & The sender's bus, device and function, so the completion can find its way back. \\
+Tag & Distinguishes the sender's outstanding reads. A completion carries the tag of its read. \\
+First, Last DW BE & Byte enables for the first and last doubleword. A one-doubleword request sets Last DW BE to zero. \\
+Address & Doubleword aligned: bits 1:0 are not sent. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+A memory write is a \emph{posted} request: the sender does not wait for any reply.
+A memory read is \emph{non-posted}: it carries a tag and waits for one or more \emph{completions}.
+A completion with data (CplD) has its own header (\cref{fig:host-cpl}).
+The completer splits a large read into several completions of at most its maximum payload size, each with a lower address and a count of bytes still to come.
+
+\begin{figure}[tb]
+\centering
+\begin{bytefield}[bitwidth=1.2em]{32}
+\bitheader[endianness=big]{0,9,10,12,14,15,16,20,23,24,28,29,31} \\
+\bitbox{3}{\small Fmt} & \bitbox{5}{\small Type} & \bitbox{1}{\tiny R} & \bitbox{3}{\small TC} & \bitbox{4}{\tiny R, A, TH} & \bitbox{1}{\tiny TD} & \bitbox{1}{\tiny EP} & \bitbox{2}{\small Attr} & \bitbox{2}{\small AT} & \bitbox{10}{Length (DW)} \\
+\bitbox{16}{Completer ID} & \bitbox{3}{\tiny Status} & \bitbox{1}{\tiny B} & \bitbox{12}{Byte count} \\
+\bitbox{16}{Requester ID} & \bitbox{8}{Tag} & \bitbox{1}{\tiny R} & \bitbox{7}{Lower address} \\
+\bitbox[tbl]{32}{Data DW 0, \ldots{} (completion with data)}
+\end{bytefield}
+\caption{A completion header. Format and type are \texttt{010}/\texttt{01010} for a completion with data and \texttt{000}/\texttt{01010} without. Status 000 is success, 001 is unsupported request. B is the byte count modified bit.}
+\label{fig:host-cpl}
+\end{figure}
+
+\paragraph{A worked example.}
+The following TLPs show what the host does to poll one register of this design.
+They are built by hand from the formats above, not captured.
+The register is \reg{flow\_status} at BAR~0 offset \hex{310} (\cref{tab:t2t-flowregs}), and the BAR base is taken as \hex{C8800000}, the value the BSP's bring-up note records for its host.
+The root complex is requester \hex{0000} and the card is completer \hex{0100} (bus 1, device 0, function 0).
+
+\begin{table}[tb]
+\centering
+\caption{A 4-byte read of \reg{flow\_status} and its completion, as three-doubleword headers. A constructed example.}
+\label{tab:host-tlp-example}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Packet & DW0 & DW1 & DW2 \\
+\midrule
+MRd, 1 DW, tag 5 & \hex{00000001} & \hex{0000050F} & \hex{C8800310} \\
+CplD, 1 DW, tag 5, 4 bytes & \hex{4A000001} & \hex{01000004} & \hex{00000510} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The completion's data doubleword follows its header.
+DW0 of the request: format 000, type 00000, length 1.
+DW1: requester \hex{0000}, tag \hex{05}, last byte enable 0, first byte enable \hex{F}.
+DW2: the address, which already has its bottom two bits zero.
+The completion's DW1 holds the completer ID \hex{0100}, status 0, and a byte count of 4.
+Its DW2 repeats the requester and tag, and gives the low 7 bits of the address (\hex{10}).
+The host CPU's \texttt{mov} from the mapped BAR stalls until this completion arrives, which is why a register read costs about a microsecond (\cref{sec:host-xdmabus}).
+A write of \hex{1} to \reg{flow\_go} (\hex{30C}) is the same without the wait: DW0 \hex{40000001}, DW1 \hex{0000000F}, DW2 \hex{C880030C}, then the data doubleword \hex{00000001}.
+
+\subsection{Enumeration, BARs and configuration space}\label{sec:host-enum}
+
+Every function has a 4~KiB configuration space with a standard header: vendor ID, device ID, class code, command register, and up to six \emph{base address registers} (BARs).
+The host finds devices by sending configuration read TLPs to every bus, device and function number and seeing which ones answer.
+It then assigns each BAR an address.
+
+To size a BAR, software writes all ones to it and reads back.
+The device holds the low bits at zero, so the lowest bit that stays set gives the size, which is always a power of two.
+Software then picks an aligned address, writes it, and sets the memory-space enable bit in the command register.
+From then on a CPU load or store to that range becomes a memory TLP to the device.
+
+This design's identity, from \file{ip/xdma\_nic.tcl}, is vendor \hex{10EE} (AMD), device \hex{9038}, class code \hex{05}/\hex{80}/\hex{00}, other memory controller.
+The class code is chosen on purpose.
+The XDMA's default, \hex{07}/\hex{00}/\hex{01}, is a 16450 serial port, which a Linux host's \texttt{8250\_pci} driver would try to claim.
+The BSP notes the same fix in its own design (\file{bsp/docs/pcie\_bringup.md}).
+
+A request reaches the card only if every bridge on the path forwards it.
+The root port is a PCI-to-PCI bridge with a non-prefetchable memory window, base and limit registers.
+A request outside that window is not forwarded, and the root complex completes the CPU's read as an unsupported request, which the CPU sees as all ones.
+Configuration requests route by bus number, not by this window, so a closed window leaves enumeration, device IDs and BAR values all looking correct.
+The BSP records exactly this fault (a window base above its limit) and the fix, rewriting the window with \cmd{setpci} (\file{bsp/docs/pcie\_bringup.md}).
+For this reason the NIC driver reads and checks the card's identity register when it starts: a read of \hex{FFFFFFFF} is not a valid identity.
+
+\subsection{Interrupts}
+
+A PCIe device raises an interrupt by writing to an address the host has chosen: a memory write TLP.
+This is MSI, and MSI-X is the same with a table of per-vector addresses.
+Legacy INTx is emulated with message TLPs.
+This design uses none of them.
+The XDMA's user interrupt request is tied to 0 in \file{rtl/board/top\_nic\_pcie.sv} (\sig{usr\_irq\_req(1'b0)}), and the BSP driver polls the DMA engine's status register (\file{bsp/sw/as02dma/README.md}).
+A polling host spends a CPU core and gives the lowest and most predictable wake-up time, which suits a trading host.
+
+\subsection{DMA, descriptors and the two directions}
+
+A CPU load or store moves one doubleword at a time, so moving a frame that way costs many round trips.
+\emph{Direct memory access} lets the card's own engine read and write host memory in large TLPs.
+The XDMA calls the directions H2C (host to card) and C2H (card to host).
+Each is a channel with its own engine; this design uses one of each.
+
+A transfer is described by a list of \emph{descriptors} in host memory.
+The host writes the list, then writes the address of its first descriptor into the channel's registers and sets the run bit.
+The engine fetches descriptors by memory read TLPs and executes them one after another.
+For H2C it issues memory reads to host memory and presents the data as AXI4 write transactions into the card.
+For C2H it does the reverse.
+A descriptor is 32 bytes (\cref{fig:host-desc}).
+
+\begin{figure}[tb]
+\centering
+\begin{bytefield}[bitwidth=1.15em]{32}
+\bitheader[endianness=big]{0,15,16,31} \\
+\bitbox{16}{magic \hex{AD4B}} & \bitbox{16}{next-adjacent count and control flags} \\
+\bitbox{32}{length (bytes)} \\
+\bitbox{32}{source address, low} \\
+\bitbox{32}{source address, high} \\
+\bitbox{32}{destination address, low} \\
+\bitbox{32}{destination address, high} \\
+\bitbox{32}{next descriptor address, low} \\
+\bitbox{32}{next descriptor address, high}
+\end{bytefield}
+\caption{An XDMA descriptor: eight little-endian doublewords (\file{internal.h} of the BSP driver). The magic occupies bits 31:16 of the control word. Control bit 0 is stop and bit 1 is completed. The driver caps a length at \hex{0FFFFFFF}, 28 bits. The remaining control bits are defined by AMD's XDMA product guide, which this chapter does not reproduce.}
+\label{fig:host-desc}
+\end{figure}
+
+For an H2C transfer the source is a host (bus) address and the destination is a card address, which becomes the AXI address on the XDMA's master port.
+For C2H it is the other way round.
+The BSP driver fills these in as follows.
+
+\begin{lstlisting}[language=C,caption={Building a descriptor list in the BSP driver (\file{bsp/sw/as02dma/src/core.c}).},label=lst:host-builddesc]
+struct xdma_desc *d = &desc[n];
+memset(d, 0, sizeof(*d));
+d->control = XDMA_DESC_MAGIC;
+d->length = (uint32_t)chunk;
+if (dir == DMA_TO_CARD) {
+    set_addr(&d->src_lo, &d->src_hi, host);
+    set_addr(&d->dst_lo, &d->dst_hi, card_addr + done);
+} else {
+    set_addr(&d->src_lo, &d->src_hi, card_addr + done);
+    set_addr(&d->dst_lo, &d->dst_hi, host);
+}
+if (n > 0) {
+    set_addr(&desc[n - 1].next_lo, &desc[n - 1].next_hi, as02_iova(dev, d));
+}
+...
+desc[n - 1].control |= XDMA_DESC_STOP | XDMA_DESC_COMPLETED;
+\end{lstlisting}
+
+The last descriptor of a list sets the stop bit.
+The driver sets \texttt{RUN} with the descriptor-stopped, descriptor-completed and error interrupt enables, then polls the channel status until the stop is reported or an error appears (\file{bsp/sw/as02dma/src/core.c}).
+
+\subsection{One DMA transfer on the wire}
+
+\cref{fig:host-h2c} follows a host-to-card transfer from the software's first write to its last poll.
+It is the sequence the BSP driver executes (\file{bsp/sw/as02dma/src/core.c}), drawn at the level of TLPs.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,>={Stealth[length=2mm]},
+  lane/.style={draw=none,font=\small\bfseries},
+  msg/.style={->,font=\scriptsize},
+  note/.style={font=\scriptsize,align=left,fill=yellow!15,draw=gray,inner sep=2pt}]
+\node[lane] at (0,0) {Host CPU / memory};
+\node[lane] at (7,0) {XDMA engine};
+\node[lane] at (12,0) {Card (AXI4)};
+\foreach \x in {0,7,12} \draw[gray,dashed] (\x,-0.4) -- (\x,-9.4);
+\node[note] at (2.5,-0.9) {fill descriptor list\\ and bounce buffer};
+\draw[msg] (0,-1.7) -- node[above,sloped]{MWr: first descriptor address} (7,-2.0);
+\draw[msg] (0,-2.4) -- node[above,sloped]{MWr: control, run bit set} (7,-2.7);
+\draw[msg] (7,-3.4) -- node[above,sloped]{MRd: descriptor (32 bytes)} (0,-3.7);
+\draw[msg] (0,-4.0) -- node[above,sloped]{CplD: descriptor} (7,-4.3);
+\draw[msg] (7,-4.8) -- node[above,sloped]{MRd: source data} (0,-5.1);
+\draw[msg] (0,-5.4) -- node[above,sloped]{CplD: data, in pieces} (7,-5.7);
+\draw[msg] (7,-5.9) -- node[above,sloped]{AXI4 write bursts, 256-bit beats} (12,-6.3);
+\draw[msg] (12,-6.6) -- node[above,sloped]{write responses} (7,-6.9);
+\draw[msg] (0,-7.6) -- node[above,sloped]{MRd: channel status (poll)} (7,-7.9);
+\draw[msg] (7,-8.2) -- node[above,sloped]{CplD: stopped, no error} (0,-8.5);
+\end{tikzpicture}
+\caption{A host-to-card transfer of one descriptor. The two memory writes at the top are posted. The status poll is the only step the CPU waits for. The device reads the descriptor and data from host memory with its own memory reads.}
+\label{fig:host-h2c}
+\end{figure}
+
+A card-to-host transfer reverses the data movement: the engine issues AXI4 reads on the card side and sends the result to host memory as memory write TLPs, which are posted.
+So C2H needs no round trip on the data, while H2C waits for completions from host memory.
+
+Two limits shape the transfer size.
+The \emph{maximum payload size} is the largest TLP payload the link negotiated, typically 128 or 256 bytes, so a \qty{512}{KiB} transfer is thousands of TLPs.
+The \emph{maximum read request size} bounds each memory read, and the completer returns its data in several completions of at most the maximum payload.
+The engine keeps many reads in flight, which is why the tag field exists.
+
+\begin{primer}[The IOMMU and the bus address]
+The address a device uses in a TLP is a \emph{bus address}.
+With an IOMMU it is translated to a physical address by tables the host sets per device, so the card can reach only the memory the host has mapped for it.
+Without one the bus address is the physical address and the card can read all of host memory.
+The BSP's driver supports both: with an IOMMU the card can reach only the library's own buffer, and an unsafe no-IOMMU mode exists for virtual machines without a virtual IOMMU (\file{bsp/sw/as02dma/README.md}).
+\end{primer}
+
+\section{The XDMA endpoint in this design}\label{sec:host-xdma}
+
+The endpoint is AMD's XDMA IP in the card's PCIe hard block.
+The design's configuration is in \file{ip/xdma\_nic.tcl}, derived from the BSP's own example.
+
+\begin{lstlisting}[language=tcl,caption={The XDMA configuration (\file{ip/xdma\_nic.tcl}).},label=lst:host-xdma-ip]
+create_ip -name xdma -vendor xilinx.com -library ip -module_name xdma_0 -dir $::bsp_ip_dir -force
+set ip [get_ips xdma_0]
+set_property -dict {CONFIG.mode_selection Advanced CONFIG.en_gt_selection true} $ip
+set_property -dict [list \
+    CONFIG.pl_link_cap_max_link_width {X8} \
+    CONFIG.pl_link_cap_max_link_speed {8.0_GT/s} \
+    CONFIG.ref_clk_freq {100_MHz} \
+    CONFIG.select_quad {GTY_Quad_225} \
+    CONFIG.lane_order {Top} \
+    CONFIG.xdma_rnum_chnl {1} CONFIG.xdma_wnum_chnl {1} \
+    CONFIG.axilite_master_en {true} CONFIG.axilite_master_size {2} CONFIG.axilite_master_scale {Megabytes} \
+    CONFIG.pf0_device_id {9038} \
+    CONFIG.pf0_base_class_menu {Memory_controller} CONFIG.pf0_sub_class_interface_menu {Other_memory_controller} \
+    CONFIG.pf0_class_code_base {05} CONFIG.pf0_class_code_sub {80} CONFIG.pf0_class_code_interface {00} \
+    CONFIG.cfg_mgmt_if {false} \
+] $ip
+\end{lstlisting}
+
+\cref{tab:host-xdma-cfg} reads that script in plain terms.
+
+\begin{table}[tb]
+\centering
+\caption{What the XDMA configuration means (\file{ip/xdma\_nic.tcl}).}
+\label{tab:host-xdma-cfg}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Setting & Effect \\
+\midrule
+\texttt{pl\_link\_cap\_max\_link\_width} X8, speed 8.0 GT/s & Gen3 by 8 capability. The link can train lower. \\
+\texttt{ref\_clk\_freq} 100 MHz, \texttt{select\_quad} GTY\_Quad\_225 & The slot's reference clock, and the transceiver quad that carries the 8 lanes. \\
+\texttt{lane\_order} Top & Lane 0 on the top transceiver of the quads in use. \\
+\texttt{xdma\_rnum\_chnl}, \texttt{xdma\_wnum\_chnl} 1 & One C2H and one H2C channel. \\
+\texttt{axilite\_master\_en}, size 2 MB & A 2~MiB BAR whose accesses appear as AXI4-Lite transactions. \\
+\texttt{pf0\_device\_id} 9038 & PCI device ID. \\
+class code 05/80/00 & Other memory controller. \\
+\texttt{cfg\_mgmt\_if} false & No configuration-management port exposed. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The IP also presents a 256-bit AXI4 memory-mapped master, the DMA engine's side, at the AXI clock \sig{axi\_aclk}.
+In this build the clock is \qty{250}{MHz}, a 4~ns period (the clock table of \file{build/hw/nic\_pcie\_sync1\_byp\_flows16/timing\_summary.rpt}).
+The same clock is called \sig{host\_clk} in the top level.
+
+The 2~MiB size of the AXI4-Lite BAR is chosen to cover the NIC's address map.
+The map is nine \qty{128}{KB} windows: window 0, shared by the register block and the SYSMON window, and eight ring windows (\file{docs/nic.md}), with the tick-to-trade block's window above them at \hex{120000} (\cref{ch:t2t}).
+\cref{tab:host-map} lists them.
+The BSP's own example sized it differently, which is why the file notes that it widens the BAR from the BSP's.
+
+\begin{table}[tb]
+\centering
+\caption{The host address map as the BAR exposes it (\file{docs/nic.md}, \file{sw/hal/nic.py}). Ring windows follow \texttt{window(port, ring)} = (ring + 4 $\cdot$ port) $\cdot$ \hex{20000}, with ring 1 to 4 for receive data, receive headers, transmit data and transmit headers.}
+\label{tab:host-map}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+Address & Contents & Reached by DMA \\
+\midrule
+\hex{00000} & Registers (1 KB block repeating to \hex{10000}) & no, holes \\
+\hex{10000} & SYSMONE4 DRP window & no \\
+\hex{20000} & Port 0 receive ring data (64 slots of 2 KB) & yes, from \hex{20000} \\
+\hex{40000} & Port 0 receive ring headers (64 of 16 B) & yes \\
+\hex{60000} & Port 0 transmit ring data & yes \\
+\hex{80000} & Port 0 transmit ring headers & no: it starts at 512 KiB \\
+\hex{A0000} to \hex{100000} & Port 1 rings & no: above 512 KiB \\
+\hex{120000} & Tick-to-trade block & no \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{The PCIe top level}\label{sec:host-top}
+
+\file{rtl/board/top\_nic\_pcie.sv} is the board top that puts the NIC behind the XDMA.
+\cref{fig:host-top} shows how a host access flows.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,>={Stealth[length=2mm]},
+  b/.style={draw,rounded corners,minimum height=0.9cm,align=center,font=\scriptsize,fill=blue!5},
+  clk/.style={draw=gray,dashed,rounded corners,inner sep=6pt}]
+\node[b,minimum width=1.8cm,fill=gray!15] (host) at (-1.6,1.0) {host CPU\\ and memory};
+\node[b,minimum width=2.4cm] (x) at (1.8,1.0) {XDMA\\ (PCIe Gen3 x8)};
+\node[b,minimum width=2.4cm] (bar) at (5.2,2.0) {BAR 0\\ AXI4-Lite};
+\node[b,minimum width=2.4cm] (dma) at (5.2,0.0) {DMA master\\ AXI4, 256 bit};
+\node[b,minimum width=2.6cm,fill=yellow!20] (cv) at (8.6,0.0) {\module{axi\_to\_axil}\\ 32-bit lanes};
+\node[b,minimum width=2.6cm,fill=yellow!20] (arb) at (8.6,1.0) {\module{axil\_arbiter}};
+\node[b,minimum width=2.4cm,fill=orange!15] (nic) at (11.6,1.0) {\module{nic\_core}\\ host port, 32-bit};
+\draw[<->] (host) -- node[above,font=\scriptsize]{8 lanes} (x);
+\draw[->] (x) -- (bar);
+\draw[->] (x) -- (dma);
+\draw[->] (bar) -| ([xshift=-0.3cm]arb.north west) -- (arb.west |- bar.east);
+\draw[->] (dma) -- (cv);
+\draw[->] (cv) -- (arb);
+\draw[->] (arb) -- (nic);
+\node[clk,fit=(bar)(dma)(cv)(arb)] (g) {};
+\node[font=\scriptsize,gray] at (7.0,-1.0) {\sig{host\_clk}, \qty{250}{MHz}};
+\end{tikzpicture}
+\caption{A host access in \module{top\_nic\_pcie}. Everything between the XDMA and \module{nic\_core}'s host port runs in the XDMA's \qty{250}{MHz} clock.}
+\label{fig:host-top}
+\end{figure}
+
+The instantiations are short.
+Two AXI4-Lite masters feed an arbiter, which drives the NIC's one slave port.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The DMA path and the arbiter (\file{rtl/board/top\_nic\_pcie.sv}).},label=lst:host-top-inst]
+axi_to_axil #(.DATA_W(256), .ADDR_W(64), .ID_W(4), .AXIL_ADDR_W(32)) dma_i (
+    .clk(host_clk), .rst(host_rst),
+    .s_axi_awid(dma_awid), .s_axi_awaddr(dma_awaddr), ...
+    .m_axil_awaddr(h_awaddr[63:32]), .m_axil_awvalid(h_awvalid[1]), ...
+);
+...
+axil_arbiter #(.MASTERS(2), .ADDR_W(32)) host_arb_i (
+    .clk(host_clk), .rst(host_rst),
+    .s_axil_awaddr(h_awaddr), .s_axil_awvalid(h_awvalid), .s_axil_awready(h_awready),
+    ...
+    .m_axil_awaddr(axil_awaddr), .m_axil_awvalid(axil_awvalid), .m_axil_awready(axil_awready),
+    ...
+);
+\end{lstlisting}
+
+\subsection{\module{axi\_to\_axil}}
+
+AXI4 allows bursts of up to 256 beats, each as wide as the bus, and the XDMA issues them at 256 bits.
+The NIC's rings and registers speak AXI4-Lite: single 32-bit transfers.
+\module{axi\_to\_axil} (\file{rtl/l3\_infra/axi\_to\_axil.sv}) turns each beat into eight lanes of 32 bits.
+Its header states the rules:
+
+\begin{itemize}
+\item one burst at a time, with a waiting read and write taking turns;
+\item each beat is split into its 32-bit lanes, issued in \emph{ascending address order}, so a ring word wider than 32 bits lands when its top lane is written (\file{rtl/l3\_infra/axil\_ring\_port.sv});
+\item a write lane whose strobes are all zero is skipped;
+\item INCR bursts of full-width beats only, which is what the XDMA issues;
+\item a write burst answers the worst response of its lanes, and each read beat the worst of its own.
+\end{itemize}
+
+Ascending order matters because the ring protocol says that a 64-bit data word or a 128-bit header lands when its top 32-bit lane is written (\cref{ch:nic}).
+The lane order is therefore a correctness property of the host channel, not an optimisation.
+
+Reads have a cost the header spells out: AXI4 has no read strobes, so a read beat fetches all its lanes.
+A beat that holds an unmapped address answers an error.
+The register block has unmapped holes, which is why registers are never read by DMA.
+
+The module's latency is one AXI4-Lite transaction per lane, plus a cycle per beat and per burst.
+That makes the DMA path much slower than the XDMA's \qty{8}{GB/s} interface.
+The NIC documentation puts the ceiling at ``a few hundred MB/s'' (\file{docs/nic.md}); no figure for this build has been measured.
+That is ample for the feed copy.
+A native wide port to the rings is the named upgrade if it is not.
+The test \file{tb/l3\_infra/test\_axi\_to\_axil.py} drives it against a lite slave with random handshake delays and an error lane in the middle of a burst, and records the order in which lanes are written.
+
+\subsection{\module{axil\_arbiter}}
+
+\module{axil\_arbiter} (\file{rtl/l3\_infra/axil\_arbiter.sv}) takes turns between the masters, one transaction at a time.
+A master asks with a write or read address.
+Grants go round, starting after the master served last; a master asking for both goes write first.
+The granted transaction's channels pass straight through, and the next grant follows the response.
+Each master has at most one transaction in flight and sees its responses in order.
+It adds no latency inside a transaction and one cycle to grant.
+
+The arbiter exists because two independent initiators must not interleave inside a transaction.
+A BAR access from the host and a DMA lane could otherwise collide on the same slave port.
+
+\subsection{Clocks and timing}
+
+The top has several unrelated clock domains.
+The XDMA's clocks are derived from the PCIe reference clock and include its AXI clock, \sig{host\_clk}.
+They are asynchronous to the \qty{100}{MHz} system clock and to the transceivers' clocks.
+\file{constraints/nic\_pcie.xdc} declares them as asynchronous clock groups.
+What crosses is synchronised with \sig{bsp\_sync\_bit}, \module{cdc\_hold\_bus} or Gray-coded pointers, and bounded in \file{constraints/nic\_core.xdc} (\cref{ch:verif}).
+
+The routed build \texttt{nic\_pcie\_sync1\_byp\_flows16} (the PCIe NIC with 16 flows) closed timing (\file{build/hw/nic\_pcie\_sync1\_byp\_flows16/timing\_summary.rpt}).
+Worst negative slack over all constraints was \qty{0.128}{ns}, worst hold slack \qty{0.010}{ns}, with no failing endpoints.
+In the \qty{250}{MHz} \sig{host\_clk} group the worst setup slack was \qty{0.268}{ns} and the worst hold slack \qty{0.011}{ns}.
+
+The PCIe build is much bigger than the JTAG build of the same NIC (\file{utilization.rpt} of the two builds):
+
+\begin{table}[tb]
+\centering
+\caption{Resource use of the same NIC with 16 flows behind each host channel (routed builds, Vivado 2025.1, XCKU3P).}
+\label{tab:host-util}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Resource & JTAG (\texttt{top\_nic}) & PCIe (\texttt{top\_nic\_pcie}) \\
+\midrule
+CLB LUTs & 23,093 (14.19\,\%) & 43,594 (26.79\,\%) \\
+CLB registers & 21,944 (6.74\,\%) & 44,002 (13.52\,\%) \\
+Block RAM tiles & 116.5 (32.36\,\%) & 171 (47.50\,\%) \\
+GTY channels & 2 & 10 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The difference is mostly the XDMA with its 8 GTY lanes and its buffers, plus the two glue modules.
+The GTY difference is the 8 PCIe lanes.
+
+\section{The 250 MHz host clock and the rest of the NIC}\label{sec:host-clk}
+
+\module{nic\_core} receives its host port in \sig{host\_clk} and runs the rest in the transmit clock (\qty{161.13}{MHz}) and per-port receive clocks.
+Everything that crosses from the host's domain is a clock-domain crossing that has been designed once, in the infrastructure modules:
+
+\begin{itemize}
+\item \module{ring\_index\_cdc} moves ring indices;
+\item \module{cdc\_hold\_bus} and \module{cdc\_snapshot} carry multi-bit status;
+\item \module{cdc\_cmd} carries a command and its answer (used by \module{flow\_host}, \cref{sec:t2t-host});
+\item \module{ring\_reset\_bridge} crosses a reset.
+\end{itemize}
+
+\begin{sloppypar}
+The CDC report of the PCIe build lists 2068 one-bit synchronisers with \texttt{ASYNC\_REG}, 17 asynchronous reset synchronisers, and 464 waived endpoints (\file{build/hw/nic\_pcie\_sync1\_byp\_flows16/cdc.rpt}).
+It also carries 1017 ``clock-enable controlled CDC'' warnings: a bus sampled by a register whose enable comes from a synchronised signal, so that it is sampled only while it holds still.
+By destination, 382 are in the MAC's receive crossing, 202 in the ring header RAMs, 161 on the command and result buses of \module{cdc\_cmd} (\cref{sec:t2t-host}), 128 in the receive stamp registers and 144 inside the XDMA IP.
+\end{sloppypar}
+
+\section{Software on PCIe: \texttt{XdmaBus} and the BSP library}\label{sec:host-xdmabus}
+
+\subsection{Binding the card}
+
+On the host the card is bound to the kernel's generic \texttt{vfio-pci} driver, so no kernel module has to be built (\file{docs/host.md}).
+VFIO maps the card's BARs into a process and lets the process program DMA, with the IOMMU limiting what the card can reach.
+\texttt{make as02dma} builds the BSP's library into \file{build/as02dma}.
+The Python \texttt{XdmaBus} (\file{sw/hal/xdma.py}) loads it through the BSP's ctypes binding.
+
+\begin{lstlisting}[language=bash,caption={Using the card over PCIe (\file{docs/host.md}).},label=lst:host-pcie-use]
+make as02dma                          # the driver library, into build/as02dma
+python -m sw.pktio.tap --pcie         # the TAP bridge over PCIe
+\end{lstlisting}
+
+\begin{lstlisting}[language=Python,caption={Opening the NIC over PCIe (\file{docs/host.md}).},label=lst:host-pcie-open]
+from sw.hal.nic import DMA_REGIONS, Nic
+from sw.hal.xdma import XdmaBus
+
+with XdmaBus.open(dma_regions=DMA_REGIONS) as bus:  # or XdmaBus.open("0000:01:00.0", ...)
+    nic = Nic(bus)
+\end{lstlisting}
+
+\subsection{What the BSP library does}
+
+The library \texttt{as02dma} is a userspace driver from the author's own board support package (\file{bsp/sw/as02dma}, MIT licence).
+Its README states the design:
+
+\begin{itemize}
+\item It finds the card's IOMMU group, attaches it to a VFIO container, and maps both memory BARs.
+It recognises the XDMA's register BAR by its identifier (\hex{1FC0xxxx}), so the order of the BARs does not matter.
+\item It pins a 1~MiB DMA buffer and a descriptor area.
+Each transfer is copied through that buffer.
+\item For each transfer it writes the descriptor list (one descriptor, or one per 4~KiB page in no-IOMMU mode), points the channel's scatter-gather registers at it, sets the run bit, and polls the status register.
+\item There are no interrupts.
+\item If a transfer does not finish, the library clears the run bit and waits for the engine to go idle before returning an error, so nothing can land in the buffer afterwards.
+\end{itemize}
+
+It also builds an in-memory model of the card, \cmd{--mock}, with registers, SYSMON, both DMA engines and \qty{512}{KiB} of card memory.
+\file{sw/hal/test\_xdma.py} runs the \texttt{XdmaBus} backend against that mock card.
+
+\subsection{Why DMA is used only below 512 KiB}
+
+\texttt{XdmaBus} moves a run of words by DMA only when all three conditions hold (\file{sw/hal/xdma.py}):
+
+\begin{lstlisting}[language=Python,caption={The DMA decision (\file{sw/hal/xdma.py}).},label=lst:host-bydma]
+BSP_DMA_LIMIT = 512 * 1024
+DMA_MIN_WORDS = 16
+...
+def by_dma(self, address: int, count: int) -> bool:
+    end = address + WORD_BYTES * count
+    return (
+        count >= self.dma_min_words
+        and end <= self.dma_limit
+        and any(base <= address and end <= base + size for base, size in self.dma_regions)
+    )
+\end{lstlisting}
+
+\begin{enumerate}
+\item \textbf{It lies inside a ring window} (\texttt{DMA\_REGIONS}).
+A DMA read fetches whole 32-byte beats, and the register block has unmapped holes, so registers stay on the BAR.
+\item \textbf{It lies below 512 KiB.}
+The BSP library reaches only that much card memory, the size of its own example's, and its API names that size (\texttt{AS02\_MEMORY\_BYTES}).
+On the NIC's map that covers port 0's two receive windows and its transmit data window, the rings where the feed and the order sessions travel (\file{docs/ports.md}).
+Port 1's rings, the spare port, go over the BAR.
+Port 0's transmit header window starts at exactly \hex{80000}, the limit itself.
+It is moved over the BAR, which costs little: each header is four words, below the third condition's minimum.
+\item \textbf{It is at least 16 words long.}
+A DMA transfer costs a few microseconds to set up, while a BAR read costs about one (\file{docs/host.md}).
+\end{enumerate}
+
+The 512~KiB limit is a limit of the library, not of the NIC.
+The NIC's \module{axi\_to\_axil} passes on the low 32 bits of whatever address the XDMA issues.
+What the library will issue is the limit.
+
+\subsection{The costs, and what was measured}
+
+A BAR read is a non-posted memory read: the CPU stalls for a round trip to the card (\cref{sec:host-tlp}).
+The host documentation puts it at about a microsecond.
+A BAR write is posted and does not stall.
+
+The BSP's logged self-test measured DMA on its own example design, not on this NIC, in a KVM guest with the card passed through (\file{bsp/docs/evidence/pcie\_host\_dma.log}, \file{bsp/docs/pcie\_bringup.md}).
+The link in that run trained at 8~GT/s by x4.
+\cref{tab:host-dma-bench} gives the results.
+They bound what the XDMA channel can do.
+They say nothing about the NIC's \module{axi\_to\_axil} path, which is slower by design.
+\file{docs/host.md} lists the NIC's own DMA throughput and the card's write-completion ordering under ``still to check on the board''.
+
+\begin{table}[tb]
+\centering
+\caption{The BSP's DMA benchmark on its own example design (\file{pcie\_host\_dma.log}). 8~GT/s x4 link, 4~KiB pages.}
+\label{tab:host-dma-bench}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Transfer & Throughput or latency & Direction \\
+\midrule
+512 KiB $\times$ 64 & \qty{2635.4}{MB/s} & host to card \\
+512 KiB $\times$ 64 & \qty{2349.7}{MB/s} & card to host \\
+64 B $\times$ 1000 & median \qty{5.4}{\micro s}, p99 \qty{18.4}{\micro s} & host to card \\
+64 B $\times$ 1000 & median \qty{4.8}{\micro s}, p99 \qty{9.1}{\micro s} & card to host \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two correctness issues are tracked in \file{docs/host.md}.
+The first is whether the XDMA reports a host-to-card transfer complete only after its writes have landed in the card.
+\texttt{Nic.send} relies on that before it writes the header and index over the BAR.
+The second is the throughput of the NIC's DMA path.
+Neither is claimed as done here.
+
+\subsection{A card in a virtual machine}
+
+\file{docs/host.md} and the BSP note describe how the card is used from a guest (\file{docs/host.md}, \file{bsp/docs/pcie\_bringup.md}).
+
+\begin{itemize}
+\item \begin{sloppypar}The card enumerates as class 05/80/00, so no host driver claims it.
+Proxmox's device picker hides that class by default.
+\texttt{pvesh get /nodes/<node>/hardware/pci --pci-class-blacklist ""} lists it, and \texttt{qm set <vmid> -hostpci0 0000:01:00.0,pcie=1} (q35 machine) passes it through without the picker.
+\end{sloppypar}
+\item Rescan the PCIe bus after each JTAG load: the load takes the link down and clears the card's configuration space, so the BARs and the command register are lost.
+\item Unplug the card from the guest before loading a bitstream, since QEMU may stop a guest that sees a PCIe error on an assigned device.
+\item A guest without a virtual IOMMU needs VFIO's no-IOMMU mode, which lets the card DMA anywhere in guest memory, so it is for test systems.
+\item A closed root port memory window makes every BAR read return all ones (\cref{sec:host-enum}).
+\end{itemize}
+
+Everything else about the host's PCIe setup (hugepages, IOMMU kernel options, group permissions) is in the BSP's README, which this book does not repeat.
+
+\section{The JTAG host path}\label{sec:host-jtag}
+
+\subsection{What JTAG is, for an RTL engineer}
+
+JTAG (IEEE 1149.1) is a serial test interface: a few wires (clock TCK, mode TMS, data in TDI and out TDO) that walk every device on the chain through a state machine and shift bits in and out of selectable registers.
+Every FPGA has it for configuration and debug.
+AMD's \emph{JTAG-to-AXI} IP uses one of the FPGA's user scan registers to shift an AXI transaction into the fabric and the response out.
+The FPGA's own logic then sees ordinary AXI.
+No pins besides the JTAG cable are needed, and a design that has not trained PCIe can still be reached.
+
+\subsection{In this design}
+
+\file{rtl/board/top\_nic.sv} instantiates the IP as \sig{jtag\_axi\_0}, an AXI4-Lite 32-bit master with a 32-bit address, clocked by the \qty{100}{MHz} system clock (\file{bsp/examples/eth\_sfp/ip/jtag\_axi\_0.tcl}).
+It connects straight to \module{nic\_core}'s host port, with no arbiter and no DMA.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The JTAG-to-AXI master on the host port (\file{rtl/board/top\_nic.sv}).},label=lst:host-jtag-rtl]
+jtag_axi_0 jtag_axi_i (
+    .aclk(clk), .aresetn(!rst),
+    .m_axi_awaddr(axil_awaddr), .m_axi_awprot(), .m_axi_awvalid(axil_awvalid),
+    .m_axi_awready(axil_awready), .m_axi_wdata(axil_wdata), .m_axi_wstrb(axil_wstrb),
+    ...
+    .m_axi_rready(axil_rready)
+);
+\end{lstlisting}
+
+\subsection{On the host: \texttt{JtagBus}}
+
+Vivado's hardware manager is the only thing that can talk to the cable.
+\texttt{JtagBus} (\file{sw/hal/jtag.py}) therefore starts \emph{one persistent Vivado Tcl session} and sends it commands, with the BSP's AXI helper doing the transactions.
+Each access costs one Tcl round trip rather than a Vivado start.
+A run of words goes in one command (up to 1024 words).
+
+\begin{lstlisting}[language=Python,caption={A run of words over JTAG (\file{sw/hal/jtag.py}).},label=lst:host-jtag-run]
+def read_words(self, address: int, count: int) -> list[int]:
+    out: list[int] = []
+    for start in range(0, count, RUN_WORDS):
+        n = min(RUN_WORDS, count - start)
+        reply = self.shell.eval(f"bsp::axi::read {address + WORD_BYTES * start:#x} {n}")
+        words = [int(w, 0) for w in reply.split()]
+        if len(words) != n:
+            raise BusError(f"read {address:#x}: {len(words)} words back, not {n}")
+        out += words
+    return out
+\end{lstlisting}
+
+The session takes care with the board (\file{docs/host.md}).
+
+\begin{itemize}
+\item \textbf{An explicit cable serial.}
+\texttt{JtagBus.open} needs \texttt{serial=} or \texttt{\$JTAG\_SERIAL}, and raises an error without one.
+It never auto-detects, because auto-detection opens every cable on the hardware server.
+On a bench with more than one board, opening the wrong cable could program the wrong one.
+\item The BSP refuses a target that is not an XCKU3P.
+\item A bitstream is loaded over JTAG only, which is volatile.
+The configuration flash is never written.
+\end{itemize}
+
+\file{sw/hal/test\_jtag.py} checks the protocol without hardware, with \cmd{tclsh} in Vivado's place: the BSP's real AXI helper runs on fake hardware-manager commands.
+
+\subsection{Why it is slow}
+
+The BSP's helper selects the master with \texttt{bsp::axi::use lite}, which sets the maximum burst to one beat for an AXI4-Lite master (\file{bsp/scripts/tcl/as02mc04\_axi.tcl}).
+So a run of words is one Tcl command but still one AXI-Lite transaction per 32-bit word.
+Each transaction goes through the cable's serial link and the hardware server, and on the board it takes about \qty{5}{ms}.
+That is under \qty{1}{KB/s}: a 200-byte frame takes about \qty{0.2}{s} to read (\file{docs/host.md}, \file{sw/hal/jtag.py}).
+It is enough for registers, ping, ARP and TCP session setup and control, not for a market-data feed at full rate.
+Under the lab market maker's \qty{20}{Hz} quotes a 64-slot receive ring fills in seconds, and frames are dropped at the port until the host catches up.
+It is used for bring-up, for loading the bitstream, and as the first host channel that was working.
+The PCIe channel exists because frame data needs more than JTAG gives.
+
+\section{The host software layers}\label{sec:host-sw}
+
+\cref{fig:host-hal} shows the layers of the host library and the backends that connect it to a card, a simulation or a model.
+
+\begin{figure}[tb]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm,>={Stealth[length=2mm]},
+  b/.style={draw,rounded corners,minimum height=0.8cm,align=center,font=\scriptsize,fill=blue!5}]
+\node[b,minimum width=4.2cm,fill=green!8] (app) at (4.2,6.2) {\texttt{sw/flow}: \texttt{TcpClient} \quad \texttt{sw/apps}: sessions, t2tctl, console};
+\node[b,minimum width=4.2cm] (pk) at (4.2,5.0) {\texttt{sw/pktio}: \texttt{FramePort}, \texttt{TapBridge}, \texttt{Cable}};
+\node[b,minimum width=4.2cm] (nic) at (4.2,3.8) {\texttt{sw/hal}: \texttt{Nic}, \texttt{Flows}, \texttt{T2t}};
+\node[b,minimum width=4.2cm] (csr) at (4.2,2.6) {\texttt{sw/hal/csr.py}: \texttt{CsrBus}, \texttt{CsrBlock}, \texttt{regmaps/}};
+\node[b,minimum width=2.1cm] (jt) at (0.4,0.8) {\texttt{JtagBus}\\ Vivado Tcl};
+\node[b,minimum width=2.1cm] (xd) at (3.0,0.8) {\texttt{XdmaBus}\\ BAR, DMA};
+\node[b,minimum width=2.1cm] (sm) at (5.6,0.8) {\texttt{SimBus}\\ cocotb};
+\node[b,minimum width=2.1cm] (mk) at (8.2,0.8) {\texttt{MockNic}\\ Python model};
+\foreach \a/\c in {app/pk,pk/nic,nic/csr} \draw[->] (\a) -- (\c);
+\foreach \x in {jt,xd,sm,mk} \draw[->] (csr.south) -- (\x.north);
+\node[font=\scriptsize,gray] at (0.4,-0.4) {the card (JTAG)};
+\node[font=\scriptsize,gray] at (3.0,-0.4) {the card (PCIe)};
+\node[font=\scriptsize,gray] at (5.6,-0.4) {RTL in simulation};
+\node[font=\scriptsize,gray] at (8.2,-0.4) {no hardware};
+\end{tikzpicture}
+\caption{The host software layers. The layers above \texttt{CsrBus} are written once and run against every backend (\file{docs/host.md}).}
+\label{fig:host-hal}
+\end{figure}
+
+\subsection{The bus interface}
+
+\texttt{CsrBus} (\file{sw/hal/csr.py}) is word access at byte addresses: \texttt{read32}, \texttt{write32}, and runs of consecutive words, \texttt{read\_words} and \texttt{write\_words}.
+
+\begin{lstlisting}[language=Python,caption={The bus protocol (\file{sw/hal/csr.py}).},label=lst:host-csrbus]
+class CsrBus(Protocol):
+    """32-bit access at byte addresses, one word or a run of consecutive words.
+
+    A run is transferred in ascending address order, so a wide word written through 32-bit lanes
+    lands when its top lane arrives. A transport that can batch (a JTAG session, PCIe DMA) does the
+    run in one exchange.
+    """
+
+    def read32(self, address: int) -> int: ...
+
+    def write32(self, address: int, value: int) -> None: ...
+
+    def read_words(self, address: int, count: int) -> list[int]: ...
+
+    def write_words(self, address: int, words: Sequence[int]) -> None: ...
+\end{lstlisting}
+
+The ascending-order rule in the docstring is the software twin of \module{axi\_to\_axil}'s hardware rule.
+\texttt{WordBus} is the base class for a backend that moves one word at a time.
+It implements the runs as loops, and a subclass gives \texttt{read32} and \texttt{write32}.
+\texttt{CsrBlock} reads and writes a register block by register and field name through any bus.
+The register maps it uses (\file{sw/hal/regmaps/}) are generated from \file{csr/*.yaml} by \file{tools/csrgen}, the same files that generate the SystemVerilog register files, so the two sides cannot drift (\cref{app:regs}).
+
+\subsection{The NIC driver}
+
+\texttt{Nic} (\file{sw/hal/nic.py}) is the driver for the NIC's registers and rings.
+On start it checks the card's identity and register map version.
+It also reads the ring indices the host owns (\sig{tx\_head}, \sig{rx\_tail}) from the card, so a restarted host carries on where the last one stopped.
+Only one \texttt{Nic} may drive a card at a time.
+
+\begin{lstlisting}[language=Python,caption={Queueing frames on a transmit ring (\file{sw/hal/nic.py}).},label=lst:host-nicsend]
+count = min(len(frames), self.tx_free(port))
+head = self._tx_head[port]
+for i, frame in enumerate(frames[:count]):
+    slot = head % SLOTS
+    tag = tags[i] if tags is not None else None
+    self.bus.write_words(
+        window(port, Ring.TX_DATA) + slot * SLOT_BYTES, bytes_to_words(frame)
+    )
+    header = FrameHeader(
+        len(frame),
+        poison=poison,
+        stamp=tag is not None,
+        flow=tag.flow if tag is not None else 0,
+        ctr=tag is not None and tag.ctr,
+    ).pack()
+    self.bus.write_words(
+        window(port, Ring.TX_HEADER) + slot * HEADER_BYTES,
+        int_to_words(header, HEADER_BYTES // WORD_BYTES),
+    )
+    head = (head + 1) % INDEX_WRAP
+if count:
+    self._tx_head[port] = head
+    self.regs.write("tx_head", head, port)
+\end{lstlisting}
+
+The order is the protocol: data words first, then the header, then the index.
+Several frames go over with one index write.
+A frame becomes visible to the card only when the index moves, so the card never sees a half-written slot.
+Over PCIe, the data run is one DMA transfer if it is long enough, and that is where the question of write completion arises: the header and index travel over the BAR, a different path, so the data must have landed first.
+
+\subsection{A frame over PCIe, counted in host accesses}
+
+The host cost of the ring protocol follows from the accesses \texttt{Nic.send} and \texttt{Nic.receive} issue and the rule of \cref{lst:host-bydma}.
+Counting them shows where the time goes.
+A frame of $L$ bytes occupies $2\lceil L/8\rceil$ 32-bit lanes in its data slot (\texttt{lanes\_for} in \file{sw/hal/nic.py}).
+A header is 16 bytes, which is 4 lanes.
+
+\begin{table}[tb]
+\centering
+\caption{Host accesses to move one frame over PCIe, for a 171-byte frame (an order, 44 data lanes). Counts follow from \file{sw/hal/nic.py} and \file{sw/hal/xdma.py}.}
+\label{tab:host-accesses}
+\begin{tabular}{@{}llrl@{}}
+\toprule
+Direction & Step & Count & Path \\
+\midrule
+Receive & read \reg{rx\_head} & 1 & BAR read \\
+ & read the header (4 lanes) & 4 & BAR reads \\
+ & read the data (44 lanes) & 1 & one DMA read \\
+ & write \reg{rx\_tail} & 1 & BAR write \\
+Send & write the data (44 lanes) & 1 & one DMA write \\
+ & write the header (4 lanes) & 4 & BAR writes \\
+ & write \reg{tx\_head} & 1 & BAR write \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A single frame therefore costs about five stalling BAR reads and one DMA read to receive.
+When several frames wait, the headers are read as one run, which crosses the 16-lane threshold from four frames up, so a burst pays one DMA read for all its headers and one per frame for its data (\file{docs/host.md}).
+The data DMA applies from 57 bytes up (8 data words, 16 lanes), so the smallest frames still go over the BAR.
+
+The send side is mostly posted writes.
+Only the BAR \emph{reads} stall the CPU, and the design keeps them to the ring index and the headers.
+
+\subsection{Backends}
+
+\begin{description}[leftmargin=2em,style=nextline]
+\item[\texttt{JtagBus}] the card over JTAG, as in \cref{sec:host-jtag}.
+\item[\texttt{XdmaBus}] the card over PCIe: BAR 0 for words and DMA for runs, as in \cref{sec:host-xdmabus}.
+\item[\texttt{SimBus}] (\file{sw/hal/sim.py}) the RTL in cocotb.
+Host code is blocking and cocotb coroutines are not, so the host code runs in a thread started with \texttt{cocotb.task.bridge}.
+Each bus access suspends the thread until the simulated AXI-Lite transfer completes, and the simulation runs only while the host waits on the bus.
+Given a second, AXI4 master, runs go as bursts through it, as PCIe DMA moves them.
+\texttt{tb/nic/test\_nic\_pcie\_path.py} uses this to run the NIC driver against the RTL of the PCIe host path.
+\item[\texttt{MockNic}] (\file{sw/hal/mock\_nic.py}) a Python model of the card with the same address map, reset values, indices, drops, counters and error responses.
+It does not model time: a frame the host hands over is sent at once.
+\file{tb/nic/test\_nic\_core.py} keeps it honest by reading every register and error probe from both the RTL and the mock and comparing the answers.
+\end{description}
+
+An error response, or a transport that fails, raises \texttt{BusError}.
+A BAR read that the card refuses does not raise an error in software: the CPU's load returns \hex{FFFFFFFF}.
+That is the reason \texttt{Nic} checks identity at start.
+DMA errors raise \texttt{BusError}.
+
+\subsection{Frames as a network interface: \texttt{sw/pktio}}
+
+\texttt{FramePort} (\file{sw/pktio/port.py}) gives raw Ethernet frames on one card port through its rings: \texttt{send}, \texttt{send\_all} (waits for ring room) and \texttt{receive}.
+\texttt{TapBridge} (\file{sw/pktio/tap.py}) moves frames between a Linux TAP device and a port's rings, so ping, arping, tcpdump and the kernel's own TCP stack work on the card's ports.
+
+\begin{lstlisting}[language=Python,caption={One pass of the TAP bridge (\file{sw/pktio/tap.py}).},label=lst:host-tap]
+def pump(self) -> int:
+    """One pass both ways; returns the frames moved."""
+    self._from_host()
+    sent = self.port.send(list(self._backlog)) if self._backlog else 0
+    for _ in range(sent):
+        self._backlog.popleft()
+    self.stats.to_card += sent
+    moved = sent
+    for frame in self.port.receive():
+        if frame.bad:
+            self.stats.dropped_bad += 1
+            continue
+        os.write(self.fd, frame.data)
+        self.stats.to_host += 1
+        moved += 1
+    return moved
+\end{lstlisting}
+
+The bridge's rules are in the code.
+A frame with a bad FCS from the card is counted and not passed to the kernel.
+A frame larger than a 2~KB slot from the kernel is counted and not sent.
+While the transmit ring is full, up to 256 frames from the kernel wait in order, and any beyond that are counted and dropped.
+The interfaces are created once, owned by the user, so neither the bridge nor Vivado needs root:
+
+\begin{lstlisting}[language=bash,caption={Creating the TAP devices and running the bridge (\file{docs/host.md}).},label=lst:host-tapcmd]
+sudo ip tuntap add dev sbe0 mode tap user "$USER"
+sudo ip tuntap add dev sbe1 mode tap user "$USER"
+sudo ip link set sbe0 up && sudo ip link set sbe1 up
+make nic-tap                         # load top_nic over JTAG and bridge both ports until Ctrl-C
+python -m sw.pktio.tap --mock        # the same, against the mock card with its ports cabled
+\end{lstlisting}
+
+\texttt{TapEnd} is the same bridge viewed from the other side: a TAP device as the far end of a \texttt{Cable}, so the frames the card sends reach a kernel in another network namespace.
+The exchange simulator uses it (\cref{ch:software}).
+
+\section{Summary of the numbers}\label{sec:host-numbers}
+
+\begin{table}[tb]
+\centering
+\small
+\caption{Numbers of this chapter and where each came from.}
+\label{tab:host-summary}
+\begin{tabularx}{\textwidth}{@{}XXl@{}}
+\toprule
+Quantity & Value & Source \\
+\midrule
+XDMA link capability & Gen3 (8 GT/s), x8 & \file{xdma\_nic.tcl} \\
+XDMA user interface & 256 bit, \qty{250}{MHz} (4 ns period) & \file{timing\_summary.rpt} \\
+AXI4-Lite BAR & 2 MiB & \file{xdma\_nic.tcl} \\
+Channels & 1 H2C, 1 C2H & \file{xdma\_nic.tcl} \\
+Device ID, class & \hex{10EE}:\hex{9038}, 05/80/00 & \file{xdma\_nic.tcl} \\
+Link in the BSP's host & 8 GT/s, x4 & \file{pcie\_bringup.md} \\
+DMA threshold & 16 words, below 512 KiB, in a ring window & \file{xdma.py} \\
+PCIe NIC, WNS / WHS & \qty{0.128}{ns} / \qty{0.010}{ns} & \file{timing\_summary.rpt} \\
+PCIe NIC, \sig{host\_clk} WNS & \qty{0.268}{ns} & \file{timing\_summary.rpt} \\
+PCIe NIC, LUTs & 43,594 (26.79\,\%) & \file{utilization.rpt} \\
+BSP DMA benchmark & 2635.4 and \qty{2349.7}{MB/s} & \file{pcie\_host\_dma.log} \\
+JTAG throughput & about \qty{5}{ms} per 32-bit word, under \qty{1}{KB/s} & \file{docs/host.md} \\
+JTAG host clock & \qty{100}{MHz} & \file{docs/nic.md} \\
+\bottomrule
+\end{tabularx}
+\end{table}

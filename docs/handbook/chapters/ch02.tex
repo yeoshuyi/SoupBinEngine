@@ -1,0 +1,974 @@
+\chapter{The 10GBASE-R physical layer}\label{ch:phy}
+
+This chapter follows a frame from the SFP+ cage to the first register of the MAC and back.
+It covers everything below the Ethernet frame: the optical or copper module, the serial line, the 64b/66b block code, the scrambler, block synchronisation, the gearbox, the GTY transceiver and the clock crossing into the core clock.
+The next chapter (\cref{ch:mac}) covers the frame itself.
+The split follows the repository.
+Everything in this chapter lives in \file{rtl/l0\_\allowbreak{}eth/} (modules named \module{eth\_\allowbreak{}*}) or in \file{rtl/board/gt\_\allowbreak{}sfp\_\allowbreak{}pair.sv}.
+
+\section{What the physical layer does}\label{sec:phy-overview}
+
+A 10 Gb/s Ethernet port moves bits between two devices over one pair of conductors in each direction.
+Each direction is a single serial lane.
+The standard that describes this lane for 10 Gb/s is called 10GBASE-R (IEEE 802.3, clause 49 for the coding).
+The ``R'' stands for the 64b/66b block code that this chapter explains.
+
+\subsection{The SFP+ module and the cable}\label{sec:phy-sfp}
+
+The AS02MC04 card has two SFP28 cages, which also take the 10 Gb/s SFP+ modules used here.
+An SFP+ module is a small pluggable transceiver.
+The card never sees light or copper pairs.
+It sees an electrical serial interface to the module, which the SFP+ specification (SFF-8431) calls SFI, and the module does the rest.
+Three kinds of module are common.
+
+\begin{description}
+\item[Optical module (SR or LR).] A laser and a photodiode.
+  The module converts the electrical lane to light and back.
+  Short-range (SR) modules use multimode fibre for up to a few hundred metres; long-range (LR) modules use single-mode fibre for kilometres.
+\item[Direct-attach copper cable (DAC).] A passive twinax cable with an SFP+ plug on each end.
+  It carries the electrical lane directly, with no conversion, for up to a few metres.
+  It has no conversion stage, so it is the usual choice inside a rack.
+\item[Active optical cable (AOC).] Two optical modules with a fibre permanently attached.
+\end{description}
+
+Whatever the module, the card sees the same thing: a differential transmit pair (TX\_\allowbreak{}P, TX\_\allowbreak{}N), a differential receive pair (RX\_\allowbreak{}P, RX\_\allowbreak{}N), a reference clock that is \emph{not} part of the cable, and a handful of slow control wires (module present, loss of signal, a two-wire serial bus to read the module's EEPROM).
+The repository does not read the EEPROM.
+It only needs the high-speed lanes.
+
+\begin{primer}[A serial lane has no clock wire]
+A parallel bus sends a clock beside its data.
+A serial lane sends only data, and the receiver rebuilds a clock from the data's own transitions with a clock and data recovery (CDR) circuit.
+The CDR is a phase-locked loop that steers a local oscillator so that its edges sit in the middle of the bits.
+It can only do this if the data has enough transitions, and that is why the line code of the next section exists.
+The consequence for the FPGA is that the receive side has its own clock, the \emph{recovered clock}, which differs from the transmit clock by up to a few hundred parts per million.
+\Cref{sec:phy-cdc} deals with the crossing.
+\end{primer}
+
+\subsection{Line rate}\label{sec:phy-rate}
+
+The line carries 10 Gb/s of payload.
+The 64b/66b code adds two bits to every 64, so the line runs at
+\begin{equation}
+  10\,\mathrm{Gb/s}\times\frac{66}{64}=10.3125\,\mathrm{Gbaud}.
+\end{equation}
+One bit lasts $\qty{96.97}{\pico\second}$.
+The FPGA does not run any logic at that rate.
+The GTY transceiver, a hard block on the chip, serialises 64 bits at a time, so the fabric sees a 64-bit word every
+\begin{equation}
+  \frac{64}{10.3125\,\mathrm{GHz}}=\qty{6.206}{\nano\second},
+\end{equation}
+which is a clock of $10.3125\,\mathrm{GHz}/64=\qty{161.1328125}{\mega\hertz}$.
+Every cycle count in this book is a count of this clock unless the text says otherwise.
+The transceiver derives it from a \qty{156.25}{\mega\hertz} reference clock: $156.25\,\mathrm{MHz}\times 66=10.3125\,\mathrm{GHz}$ (\cref{sec:phy-gty}).
+
+\subsection{The layers of the port}\label{sec:phy-layers}
+
+IEEE 802.3 splits the port into sublayers.
+\Cref{fig:phy-layers} shows the ones that matter here and where each one is in this repository.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,minimum width=3.6cm,minimum height=0.8cm,align=center,font=\small},
+  lbl/.style={font=\footnotesize,align=left},
+  >=Stealth]
+  \node[box,fill=blue!8] (mac) {MAC};
+  \node[box,fill=green!10,below=0.25cm of mac] (pcs) {PCS\\{\footnotesize 64b/66b, scrambler, block lock}};
+  \node[box,fill=green!10,below=0.25cm of pcs] (gb) {gearbox};
+  \node[box,fill=orange!15,below=0.25cm of gb] (pma) {PMA\\{\footnotesize SerDes, CDR}};
+  \node[box,fill=gray!15,below=0.25cm of pma] (pmd) {PMD\\{\footnotesize in the SFP+ module}};
+  \node[lbl,right=0.8cm of mac,xshift=1.2cm] {\file{eth\_\allowbreak{}rx\_\allowbreak{}deframe}, \file{eth\_\allowbreak{}tx\_\allowbreak{}frame}\\(\cref{ch:mac})};
+  \node[lbl,right=0.8cm of pcs,xshift=1.2cm] {\file{eth\_\allowbreak{}rx\_\allowbreak{}blocktype}, \file{eth\_\allowbreak{}block\_\allowbreak{}lock},\\\file{eth\_\allowbreak{}rx\_\allowbreak{}descramble}, \file{eth\_\allowbreak{}tx\_\allowbreak{}scramble}};
+  \node[lbl,right=0.8cm of gb,xshift=1.2cm] {\file{eth\_\allowbreak{}rx\_\allowbreak{}gearbox}, \file{eth\_\allowbreak{}tx\_\allowbreak{}gearbox}};
+  \node[lbl,right=0.8cm of pma,xshift=1.2cm] {GTY transceiver, \file{gt\_\allowbreak{}sfp\_\allowbreak{}pair.sv}};
+  \node[lbl,right=0.8cm of pmd,xshift=1.2cm] {laser, photodiode or copper};
+  \foreach \a/\b in {mac/pcs,pcs/gb,gb/pma,pma/pmd} \draw[<->] (\a) -- (\b);
+\end{tikzpicture}
+\caption{The 10GBASE-R sublayers and the files that implement them. The standard puts the gearbox inside the PCS; it is drawn apart because it is a separate module here.}
+\label{fig:phy-layers}
+\end{figure}
+
+The PCS (physical coding sublayer) turns frames into 66-bit blocks and back.
+The PMA (physical medium attachment) serialises and deserialises.
+The GTY transceiver provides the PMA as a hard macro.
+It is configured in \emph{raw} mode (\texttt{TX\_\allowbreak{}DATA\_\allowbreak{}ENCODING} and \texttt{RX\_\allowbreak{}DATA\_\allowbreak{}DECODING} both \texttt{RAW}), so it moves 64-bit words and knows nothing about blocks.
+The PCS, which many FPGA transceivers also offer as a hard block, is written in RTL here.
+That choice is what makes the latency work possible: the design leaves out every register a generic PCS needs and this one does not.
+
+\section{The 64b/66b line code}\label{sec:phy-6466}
+
+\subsection{Why a line code}\label{sec:phy-why}
+
+A serial receiver needs two things from the bit stream.
+The first is \emph{transition density}: enough changes between 0 and 1 for the CDR to stay locked.
+A frame of all zeros would give a flat line.
+The second is \emph{DC balance}: over time, about as many ones as zeros.
+AC-coupled links, and every SFP+ module has coupling capacitors, drift if the average level is not zero.
+A third need is specific to 10GBASE-R: the receiver must find where a block begins in a stream with no framing wire.
+
+Gigabit Ethernet and the older four-lane 10-gigabit interfaces use 8b/10b, which maps each byte to a 10-bit symbol and so raises the line rate by 25\,\%.
+The 64b/66b code raises it by 3.125\,\%.
+It takes a different route to the same properties.
+It does not guarantee balance by construction.
+It scrambles the payload (\cref{sec:phy-scrambler}) so that the statistics of the line are those of random data, and it adds a 2-bit sync header that is \emph{never scrambled} and always contains a transition.
+That header gives both the block boundary and the guaranteed transition.
+
+\subsection{The block}\label{sec:phy-block}
+
+A block is 66 bits: the sync header and 64 bits of payload.
+The sync header is \texttt{01} or \texttt{10} on the wire, where the left bit is sent first.
+\texttt{01} marks a block of eight data bytes.
+\texttt{10} marks a control block.
+\texttt{00} and \texttt{11} are invalid and exist so that the receiver can detect a wrong alignment.
+
+\begin{primer}[Bit order and the repository's notation]
+Ethernet sends the least significant bit of every byte first.
+The transceiver sends bit 0 of its 64-bit word first.
+So a word is a bit string with bit 0 at the head of the line.
+The repository's 2-bit header value has the first bit sent in bit 0.
+The wire pattern \texttt{01} (zero first, then one) is therefore the value \texttt{2'b10}, and the code writes \texttt{SYNC\_\allowbreak{}DATA = 2'b10} and \texttt{SYNC\_\allowbreak{}CTRL = 2'b01}.
+This chapter prints the wire order when it says ``sync header \texttt{01}'' and the register value when it quotes code.
+\end{primer}
+
+In a data block the 64 payload bits are the eight data bytes of the frame, byte 0 in bits 7:0.
+In a control block bits 7:0 are a \emph{block type} field and the other 56 bits depend on the type.
+\Cref{fig:phy-blocks} shows the layouts the design uses.
+Bit 0 is at the left, which is the order bits leave the transceiver.
+
+\begin{figure}[ht]
+\centering
+\footnotesize
+\begin{bytefield}[bitwidth=0.011\textwidth,endianness=little]{66}
+  \bitheader[endianness=little]{0,1,2,9,10,65} \\
+  \bitbox{2}{\tiny sy} \bitbox{64}{Data block: D0 D1 D2 D3 D4 D5 D6 D7 (sync \texttt{01} on the wire)} \\
+  \bitbox{2}{\tiny sy} \bitbox{8}{\tiny 0x1E} \bitbox{56}{Idle block: eight 7-bit control characters, all idle (sync \texttt{10})} \\
+  \bitbox{2}{\tiny sy} \bitbox{8}{\tiny 0x78} \bitbox{56}{Start in lane 0: D1 D2 D3 D4 D5 D6 D7 (the preamble)} \\
+  \bitbox{2}{\tiny sy} \bitbox{8}{\tiny 0x33} \bitbox{28}{C0 C1 C2 C3} \bitbox{4}{} \bitbox{24}{D5 D6 D7} \\
+  \bitbox{2}{\tiny sy} \bitbox{8}{\tiny 0x87} \bitbox{56}{Terminate in lane 0: seven idle characters} \\
+  \bitbox{2}{\tiny sy} \bitbox{8}{\tiny 0xFF} \bitbox{56}{Terminate in lane 7: D0 D1 D2 D3 D4 D5 D6}
+\end{bytefield}
+\caption{Block layouts used by the design, bit 0 at the left. The sync header is the first two bits (\texttt{sy}); the block-type byte is bits 9:2 of the 66-bit block, shown as the 8 bits after it.}
+\label{fig:phy-blocks}
+\end{figure}
+
+\Cref{tab:phy-types} lists the block types the design decodes.
+
+\begin{table}[ht]
+\centering
+\caption{Block types as decoded by \module{eth\_\allowbreak{}rx\_\allowbreak{}blocktype}. ``Lane'' is the byte position, 0 to 7, in the 8 bytes that the block carries.}
+\label{tab:phy-types}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+Sync (wire) & Block type & Meaning \\
+\midrule
+\texttt{01} & none & Eight data bytes. \\
+\texttt{10} & \hex{1E} & Eight control characters, normally all idle. \\
+\texttt{10} & \hex{78} & Start in lane 0, seven data bytes follow in this block. \\
+\texttt{10} & \hex{33} & Four control characters, then start in lane 4, three data bytes. \\
+\texttt{10} & \hex{66} & An ordered set in lanes 0--3, then start in lane 4. Treated as a lane-4 start. \\
+\texttt{10} & \hex{87} & Terminate in lane 0: no data bytes, then idles. \\
+\texttt{10} & \hex{99}, \hex{AA}, \hex{B4}, \hex{CC}, \hex{D2}, \hex{E1} & Terminate after 1, 2, 3, 4, 5 and 6 data bytes. \\
+\texttt{10} & \hex{FF} & Terminate after 7 data bytes. \\
+\texttt{10} & \hex{2D}, \hex{4B}, \hex{55} & Other control blocks (ordered sets). Accepted and ignored. \\
+\texttt{00}, \texttt{11} & none & Invalid header. Counted as a bad block. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The block type is a code, and \emph{the position of the terminate is in the code}.
+That is the point of the layout: a receiver reads one byte and knows how many data bytes the block carries.
+\Cref{ch:mac} uses it directly.
+
+The 7-bit control characters of an idle block deserve a note.
+XGMII, the interface that IEEE 802.3 defines between a MAC and a PCS, carries bytes in lanes with one control flag per lane, and uses 8-bit control characters (\hex{07} for idle, \hex{FB} for start, \hex{FD} for terminate).
+The 64b/66b code compresses an idle character to 7 bits (0 for idle, \hex{1E} for error).
+The transmit side writes idle as the block \texttt{0x1E} followed by 56 zero bits.
+The constants in \file{rtl/l0\_\allowbreak{}eth/eth\_\allowbreak{}tx\_\allowbreak{}frame.sv} are the whole encoder for it:
+
+\begin{lstlisting}[language=SystemVerilog,caption={Block constants of the transmit framer (\file{rtl/l0\_eth/eth\_tx\_frame.sv}).},label=lst:phy-consts]
+localparam logic [1:0]  SYNC_DATA   = 2'b10;
+localparam logic [1:0]  SYNC_CTRL   = 2'b01;
+localparam logic [63:0] IDLE_BLOCK  = 64'h1E;
+localparam logic [63:0] START_BLOCK = 64'hD555_5555_5555_5578;
+\end{lstlisting}
+
+The start block \hex{D555555555555578} reads from the low byte: the block type \hex{78}, six preamble bytes \hex{55}, and the start-frame delimiter \hex{D5} in lane 7.
+The standard preamble is seven \hex{55} bytes followed by \hex{D5}, eight bytes in total.
+The start character replaces the first of them, which is why a lane-0 start block carries only six \hex{55} bytes.
+
+\subsection{A frame as blocks: a worked example}\label{sec:phy-example}
+
+Take a 60-byte frame, which is the minimum before the 4-byte FCS.
+Its destination MAC is 02:00:00:00:00:02 and its source is 02:00:00:00:00:01.
+The EtherType is \hex{88B5}, and the payload is the ASCII text \texttt{HELLO, 10GBASE-R} padded with zeros.
+Its CRC-32 is \hex{0DC7076C}, which goes on the wire little-endian as the bytes \hex{6C 07 C7 0D} (\cref{sec:mac-fcs}).
+The frame with its FCS is 64 bytes, eight data blocks.
+The transmit framer produces, in order, the following blocks \emph{before} scrambling.
+
+\begin{table}[ht]
+\centering
+\caption{The 64-byte example frame as blocks, as \module{eth\_\allowbreak{}tx\_\allowbreak{}frame} emits them. The payload column is the 64-bit value with lane 0 in the low byte.}
+\label{tab:phy-example}
+\small
+\begin{tabular}{@{}rlll@{}}
+\toprule
+Block & Sync (value) & Payload & Content \\
+\midrule
+0 & \texttt{2'b01} & \hex{D555555555555578} & start, lane 0, preamble and SFD \\
+1 & \texttt{2'b10} & \hex{0002020000000002} & dst MAC, first two source bytes \\
+2 & \texttt{2'b10} & \hex{4548B58801000000} & rest of src MAC, EtherType, \texttt{HE} \\
+3 & \texttt{2'b10} & \hex{473031202C4F4C4C} & \texttt{LLO, 10G} \\
+4 & \texttt{2'b10} & \hex{0000522D45534142} & \texttt{BASE-R} and two zero bytes \\
+5--7 & \texttt{2'b10} & \hex{0000000000000000} & padding \\
+8 & \texttt{2'b10} & \hex{0DC7076C00000000} & four last pad bytes, then the FCS \\
+9 & \texttt{2'b01} & \hex{0000000000000087} & terminate in lane 0 (\hex{87}) \\
+10 & \texttt{2'b01} & \hex{000000000000001E} & idle \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The frame occupies 8 data blocks (blocks 1--8), preceded by one start block and followed by a terminate block.
+Block 8 is full of frame bytes because 60 + 4 is a multiple of 8; if the frame had been two bytes longer, the terminate block would have carried those two bytes and its type would have been \hex{AA}.
+The preamble costs nothing extra: it rides in the start block.
+
+\section{The self-synchronising scrambler}\label{sec:phy-scrambler}
+
+\subsection{The polynomial}\label{sec:phy-poly}
+
+The 64 payload bits of every block, but not the sync header, are scrambled before they are sent.
+The scrambler is a linear feedback shift register built on the polynomial
+\begin{equation}
+  G(x)=1+x^{39}+x^{58}.
+\end{equation}
+For each bit $d_n$ of payload and each scrambled bit $s_n$ sent on the line, the transmit scrambler computes
+\begin{equation}
+  s_n=d_n\oplus s_{n-39}\oplus s_{n-58},
+\end{equation}
+and the receive descrambler computes
+\begin{equation}
+  d_n=s_n\oplus s_{n-39}\oplus s_{n-58}.
+\end{equation}
+\Cref{fig:phy-lfsr} draws both.
+The important detail is which bits feed the shift register.
+In the \emph{transmitter} the register holds previous scrambled (output) bits.
+In the \emph{receiver} it holds previous received bits, which are the same scrambled bits.
+Both sides use the same line bits as register input, and that makes the scrambler self-synchronising.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  reg/.style={draw,minimum width=0.9cm,minimum height=0.6cm,font=\scriptsize},
+  xor/.style={draw,circle,inner sep=0pt,minimum size=0.5cm,font=\footnotesize},
+  >=Stealth]
+  \node[reg] (r1) at (0,0) {$s_{n-1}$};
+  \node[reg,right=0.9cm of r1] (r2) {$s_{n-2}$};
+  \node[right=0.5cm of r2] (dots1) {$\cdots$};
+  \node[reg,right=0.5cm of dots1] (r39) {$s_{n-39}$};
+  \node[right=0.5cm of r39] (dots2) {$\cdots$};
+  \node[reg,right=0.5cm of dots2] (r58) {$s_{n-58}$};
+  \draw[->] (r1) -- (r2);
+  \draw[->] (r2) -- (dots1);
+  \draw[->] (dots1) -- (r39);
+  \draw[->] (r39) -- (dots2);
+  \draw[->] (dots2) -- (r58);
+  \node[xor] (xb) at (r39 |- 0,1.4) {$\oplus$};
+  \node[xor] (xc) at (1.4,1.4) {$\oplus$};
+  \draw[->] (r58.north) |- (xb.east);
+  \draw[->] (r39.north) -- (xb.south);
+  \draw[->] (xb) -- (xc);
+  \draw[<-] (xc.north) -- ++(0,0.6) node[above,font=\scriptsize] {payload bit $d_n$};
+  \draw[->] (xc.west) -- ++(-0.9,0) coordinate (out) node[left,font=\scriptsize] {line bit $s_n$};
+  \draw[->] ($(xc.west)+(-0.45,0)$) |- (0,-0.9) -- (r1.south);
+\end{tikzpicture}
+\caption{Transmit scrambler. The 58-bit shift register holds the last 58 line bits. Two taps (bit $n-39$ and bit $n-58$) are added to the payload bit. The receive descrambler has the same register and taps, but the register is fed by the received line bit, and the output is the sum.}
+\label{fig:phy-lfsr}
+\end{figure}
+
+\subsection{Why it is self-synchronising}\label{sec:phy-selfsync}
+
+A scrambler that feeds the output back into its register is a self-synchronising scrambler.
+(A \emph{frame-synchronous} scrambler, as used in SONET, restarts from a known state at a known time and needs a framing signal.)
+The receiver of a self-synchronising scrambler does not need to know the transmitter's state.
+Its output $d_n=s_n\oplus s_{n-39}\oplus s_{n-58}$ depends only on received bits.
+If the receiver's register starts in the wrong state, the first 58 outputs may be wrong and every output after that is right, because by then the register holds 58 received bits and nothing else.
+
+The unit test for the descrambler checks exactly this against an independent model.
+\Cref{tab:phy-scr} gives a worked example from that model (\file{tb/lib/baser.py}): the transmitter starts with every register bit set, which is the state \module{eth\_\allowbreak{}tx\_\allowbreak{}scramble} resets to, and scrambles the first three blocks of the example frame.
+A receiver whose register started at \hex{2AAAAAAAAAAAAAA}, which is wrong, gets the first block wrong in 48 of 64 bits and the two next blocks exactly right.
+
+\begin{table}[ht]
+\centering
+\caption{Scrambling the first three payloads of the example frame from the reset state, and descrambling them from a wrong state. All values are 64-bit payloads, bit 0 first on the wire.}
+\label{tab:phy-scr}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Block & Unscrambled & On the wire & Descrambled from a wrong state \\
+\midrule
+start & \hex{D555555555555578} & \hex{9C0016D555555578} & \hex{D400002AAAAAAA87} (48 bits wrong) \\
+data 1 & \hex{0002020000000002} & \hex{596DFC95555E3FFD} & \hex{0002020000000002} \\
+data 2 & \hex{4548B58801000000} & \hex{45B428D6E2AB3255} & \hex{4548B58801000000} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The price of self-synchronisation is error multiplication.
+One bit error on the line corrupts $s_n$, which feeds three output equations ($d_n$, $d_{n+39}$ and $d_{n+58}$), so a single line error becomes three payload errors.
+The CRC catches all of them, and for a trading link a bad frame is dropped either way.
+
+Self-synchronisation matters in another way for a link.
+A device does not need to be reset when a cable is plugged in.
+Whatever the register holds, 58 bits later the stream is clean.
+The \emph{block lock} state machine of \cref{sec:phy-lock} only has to find the 66-bit alignment.
+It does not need to find a scrambler phase.
+
+\subsection{Why it does not scramble the header}\label{sec:phy-nohdr}
+
+The 2-bit header carries the only guaranteed transition and the block boundary.
+If it were scrambled it would lose both.
+The scrambler therefore skips the header bits: its register shifts 64 bits per block, not 66.
+The code reflects this: the scrambler's state is updated with \texttt{scrambled[63:6]} (the last 58 payload bits), and the header goes through beside it.
+
+\subsection{Parallel form}\label{sec:phy-parallel}
+
+The equations are bit-serial.
+The design needs 64 bits per clock.
+The registers are unrolled: output bit $i$ of a block depends on previous outputs $s_{i-39}$ and $s_{i-58}$, some of which are earlier bits of the same block.
+\Cref{lst:phy-scr} is the transmit scrambler.
+The trick is a 122-bit vector \texttt{s} that holds the 58 old bits below and the 64 new bits above.
+Each new bit reads two entries 19 and 58 below it, and a combinational \texttt{for} loop resolves the within-block dependencies.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The transmit scrambler (\file{rtl/l0\_eth/eth\_tx\_scramble.sv}). Index 58 + i is scrambled bit i; the taps 39 and 58 appear as offsets 19 and 58 from index 58 + i.},label=lst:phy-scr]
+logic [57:0] state;   // the last 58 scrambled bits, state[57] most recent
+logic [63:0] scrambled;
+
+always_comb begin
+    logic [121:0] s;   // s[57:0]: previous bits, s[58 + i]: scrambled bit i
+    s = {64'd0, state};
+    for (int i = 0; i < 64; i++) begin
+        s[58 + i] = in_payload[i] ^ s[19 + i] ^ s[i];
+    end
+    scrambled = s[121:58];
+end
+
+always_ff @(posedge clk) begin
+    if (en) begin
+        out_header  <= in_header;
+        out_payload <= scrambled;
+        state       <= scrambled[63:6];
+    end
+    if (rst) begin
+        state       <= '1;
+        out_header  <= 2'b01;
+        out_payload <= 64'h1E;   // a fixed control block until the first scrambled one
+    end
+end
+\end{lstlisting}
+
+The module header gives the logic depth as two XOR levels: bit $i$ reads $s_{19+i}$ and $s_i$, and for $i\ge 39$ the first of those is itself a bit of the same block.
+The synthesis tool folds this into LUTs.
+The module header states 124 flip-flops (58 of state, 66 of output) and about 64 LUTs.
+The enable \sig{en} is the transmit gearbox's \sig{in\_\allowbreak{}ready} (\cref{sec:phy-gearbox}).
+The scrambler's output register is the \emph{only} data register of the transmit path between the AXI-Stream input and the gearbox, so the block assembly in front of it is combinational and the scrambler holds the cycle's last word.
+
+The descrambler (\cref{lst:phy-desc}) is the mirror image and is simpler: because it reads \emph{received} bits, no output dependency exists between its 64 bits.
+Every output bit is a three-input XOR of received bits, one LUT.
+It has no register of its own in the low-latency path (parameter \texttt{OUT\_\allowbreak{}REG = 0}); the clock-crossing FIFO behind it supplies the register.
+With \texttt{OUT\_\allowbreak{}REG = 1} the module behaves as the BSP's descrambler, with a registered output, which the unit tests check against the model as well.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The descrambler (\file{rtl/l0\_eth/eth\_rx\_descramble.sv}). Every output bit is one XOR of three received bits.},label=lst:phy-desc]
+logic [57:0] state = '0;   // the last 58 received bits, state[57] most recent
+logic [63:0] plain;
+
+always_comb begin
+    logic [121:0] s;
+    s = {in_payload, state};
+    for (int i = 0; i < 64; i++) begin
+        plain[i] = s[58 + i] ^ s[19 + i] ^ s[i];
+    end
+end
+
+always_ff @(posedge clk) begin
+    if (en) state <= in_payload[63:6];
+end
+\end{lstlisting}
+
+The descrambler updates only when \sig{en} is high, which is the cycles in which the RX gearbox outputs a block.
+On the 33rd cycle of every 33 there is no block and the state holds.
+
+\section{Block lock}\label{sec:phy-lock}
+
+\subsection{The problem}\label{sec:phy-lockprob}
+
+The transceiver delivers 64-bit words with no knowledge of where a 66-bit block starts.
+After power-up the block boundary can be at any of 66 bit positions.
+\emph{Block lock} is the procedure that finds the right one.
+The method uses the sync header: with the wrong alignment, the two bits read as a header are two bits of scrambled, essentially random, data, and half of the time they will be \texttt{00} or \texttt{11}, which a valid header never is.
+With the right alignment the header is always \texttt{01} or \texttt{10}.
+
+IEEE 802.3 clause 49 defines the state machine.
+It has two stages.
+In the unlocked state the receiver tests the headers one by one.
+A single bad header means this alignment is wrong, so it slips one bit position and starts counting again.
+After 64 good headers in a row the alignment is accepted.
+In the locked state the receiver tolerates errors, because a line with a few bit errors should not fall out of lock.
+If 16 or more of the headers in a window of 64 are invalid, the lock is dropped.
+
+\subsection{The state machine as implemented}\label{sec:phy-lockfsm}
+
+\module{eth\_\allowbreak{}block\_\allowbreak{}lock} implements both stages with three counters.
+Its thresholds, taken from the code, are:
+
+\begin{table}[ht]
+\centering
+\caption{Thresholds of \module{eth\_\allowbreak{}block\_\allowbreak{}lock}.}
+\label{tab:phy-lock}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Parameter & Value \\
+\midrule
+Consecutive valid headers to lock & 64 \\
+Window while locked & 64 headers \\
+Invalid headers in a window that drop the lock & 16 \\
+Valid cycles ignored after a slip (\texttt{SETTLE\_\allowbreak{}CYCLES}) & 4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  st/.style={draw,rounded corners,minimum width=2.8cm,minimum height=1.2cm,align=center,font=\small},
+  >=Stealth]
+  \node[st] (ul) {UNLOCKED\\{\footnotesize header\_\allowbreak{}cnt counts good headers}};
+  \node[st,right=3.6cm of ul] (lk) {LOCKED\\{\footnotesize invalid\_\allowbreak{}cnt per 64 headers}};
+  \draw[->] (ul.north east) to[bend left=25] node[above,font=\footnotesize,align=center] {64 good headers\\in a row} (lk.north west);
+  \draw[->] (lk.south west) to[bend left=25] node[below,font=\footnotesize,align=center] {16 invalid in 64\\slip} (ul.south east);
+  \draw[->] ([xshift=-8mm]ul.south) to[out=-100,in=-80,looseness=3] node[below,font=\footnotesize,align=center] {invalid header: slip,\\restart count, settle 4} ([xshift=8mm]ul.south);
+\end{tikzpicture}
+\caption{The two states of \module{eth\_\allowbreak{}block\_\allowbreak{}lock}. A \texttt{slip} is a one-cycle pulse to the receive gearbox.}
+\label{fig:phy-lockfsm}
+\end{figure}
+
+\begin{lstlisting}[language=SystemVerilog,caption={The unlocked branch of \module{eth\_block\_lock} (\file{rtl/l0\_eth/eth\_block\_lock.sv}).},label=lst:phy-lockcode]
+wire invalid = header == 2'b00 || header == 2'b11;
+...
+always_ff @(posedge clk) begin
+    slip <= 1'b0;
+    if (valid) begin
+        if (settle != 3'd0) begin
+            settle <= settle - 1'b1;
+        end else if (!locked) begin
+            if (invalid) begin
+                slip       <= 1'b1;
+                settle     <= 3'(SETTLE_CYCLES);
+                header_cnt <= '0;
+            end else if (header_next >= 7'd64) begin
+                locked      <= 1'b1;
+                header_cnt  <= '0;
+                invalid_cnt <= '0;
+            end else begin
+                header_cnt <= header_next;
+            end
+        end else begin
+            ...
+\end{lstlisting}
+
+The \sig{valid} input is the RX gearbox's \sig{out\_\allowbreak{}valid}, one block in 33 cycles of the 64-bit clock lacking.
+Cycles with \sig{valid} low change nothing, which the test \texttt{invalid\_\allowbreak{}cycles\_\allowbreak{}change\_\allowbreak{}nothing} checks.
+
+\paragraph{The settle delay.}
+When the block lock asks the gearbox to slip, the gearbox needs a few cycles before the headers it presents are the ones of the new alignment.
+The 4-cycle settle window discards those headers.
+Without it, the stale headers of the old alignment would count as evidence about the new one.
+
+\paragraph{The locked branch.}
+While locked, \texttt{header\_\allowbreak{}cnt} counts headers up to 64 and \texttt{invalid\_\allowbreak{}cnt} counts bad ones.
+When \texttt{invalid\_\allowbreak{}cnt} would reach 16 the module drops \sig{locked}, pulses \sig{slip} and returns to unlocked.
+When the 64-header window ends, both counters reset, so 15 invalid headers spread over many windows never add up.
+
+\paragraph{Latency.}
+\sig{slip} and \sig{locked} are registers, one cycle after the header that causes them (module header).
+
+\paragraph{Tests.}
+\file{tb/l0\_\allowbreak{}eth/test\_\allowbreak{}eth\_\allowbreak{}block\_\allowbreak{}lock.py} drives the module against a bit-exact Python gearbox that obeys \sig{slip}.
+It checks that lock is found from each of the 66 bit offsets, that 15 invalid headers in a window leave the lock in place and 16 drop it, and that cycles with \sig{valid} low change nothing.
+
+\paragraph{Cost of lock.}
+Worst-case acquisition time depends on the alignment.
+Every wrong alignment survives only until its first invalid header, which a scrambled stream produces within a few blocks, and a slip costs 4 settle cycles on top.
+The test logs the worst-case lock time for the 66 offsets but the repository records no figure for it, so this book does not state one.
+After a transceiver reset, the bring-up logs show \texttt{lock=11} (both cages locked) before the first frame is sent.
+
+\section{The gearbox}\label{sec:phy-gearbox}
+
+\subsection{Why a gearbox}\label{sec:phy-gbwhy}
+
+The transceiver moves 64 bits per cycle and a block is 66 bits.
+The two do not divide.
+The smallest common length is 2112 bits, which is 33 words of 64 bits and also 32 blocks of 66 bits.
+So in every 33 cycles the receive side completes 32 blocks, and the transmit side must accept 32 blocks.
+One cycle in 33 carries no block.
+The gearbox is the buffer that absorbs this ratio.
+\Cref{fig:phy-gearbox} draws the start of the pattern.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[x=0.058cm,y=0.5cm,>=Stealth]
+  % words
+  \foreach \w in {0,1,2,3} {
+    \draw[fill=blue!8] (\w*64,0) rectangle (\w*64+64,1);
+    \node[font=\scriptsize] at (\w*64+32,0.5) {word \w};
+  }
+  % blocks
+  \foreach \b in {0,1,2} {
+    \draw[fill=green!12] (\b*66,-1.5) rectangle (\b*66+66,-0.5);
+    \node[font=\scriptsize] at (\b*66+33,-1.0) {block \b};
+  }
+  \node[font=\scriptsize,anchor=west] at (0,-2.2) {Block $n$ ends at bit $66n+65$, so it is complete after word $\lfloor(66n+65)/64\rfloor$:};
+  \node[font=\scriptsize,anchor=west] at (0,-3.0) {words 1, 2, 3, \dots, 32 each complete one block; the next block completes after word 34, so word 33 yields none.};
+\end{tikzpicture}
+\caption{Blocks and words. The block boundary moves by 2 bits per word. After 33 words it has moved by 66 bits, which is a whole block, and the pattern repeats.}
+\label{fig:phy-gearbox}
+\end{figure}
+
+The valid pattern is therefore periodic with period 33.
+In the receive direction a block is valid (\sig{out\_\allowbreak{}valid} high) on 32 of every 33 cycles.
+In the transmit direction one word leaves every cycle and the framer is asked for a block on 32 of every 33 cycles.
+The 33rd is a pause: the MAC must not present a new block.
+That pause is what makes \sig{tready} of the transmit AXI-Stream interface fall for one cycle in 33.
+The path is therefore never idle, but its throughput is $32/33$ of a block per cycle, which is exactly the $64/66$ ratio.
+
+\subsection{The receive gearbox and slip}\label{sec:phy-rxgb}
+
+\module{eth\_\allowbreak{}rx\_\allowbreak{}gearbox} keeps the received bits that have not yet been output in a 130-bit shift buffer with the oldest bit at position 0 and a count of valid bits.
+Each cycle it appends the incoming 64-bit word above the existing bits, and if the buffer then holds 66 bits or more, it outputs the lowest 66 as a block and shifts them out.
+The count always stays below 66 between cycles.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The receive gearbox (\file{rtl/l0\_eth/eth\_rx\_gearbox.sv}). A \sig{slip} drops the oldest unconsumed bit.},label=lst:phy-rxgb]
+always_ff @(posedge clk) begin
+    logic [BUF_W-1:0] merged;
+    logic [CNT_W-1:0] total;
+    merged = buffer | (BUF_W'(in_data) << count);
+    total  = count + CNT_W'(64);
+    if (slip) begin
+        merged = merged >> 1;
+        total  = total - 1'b1;
+    end
+    out_valid                 <= total >= CNT_W'(BLOCK_W);
+    {out_payload, out_header} <= merged[BLOCK_W-1:0];
+    if (total >= CNT_W'(BLOCK_W)) begin
+        buffer <= merged >> BLOCK_W;
+        count  <= total - CNT_W'(BLOCK_W);
+    end else begin
+        buffer <= merged;
+        count  <= total;
+    end
+    ...
+end
+\end{lstlisting}
+
+The slip mechanism is the \texttt{if (slip)} branch.
+Shifting \texttt{merged} down by one and decrementing \texttt{total} discards one bit, so every later block boundary moves by one bit.
+After up to 65 slips the boundary has visited all 66 alignments.
+\Cref{tab:phy-gb} lists the first cycles.
+Output \texttt{out\_\allowbreak{}valid} and the block are registered, so the block appears one cycle after the word that completes it.
+
+\begin{table}[ht]
+\centering
+\caption{Receive gearbox occupancy with no slip. \texttt{count} is the number of buffered bits at the start of the cycle; the block is visible in the next cycle.}
+\label{tab:phy-gb}
+\small
+\begin{tabular}{@{}rrrl@{}}
+\toprule
+Word & \texttt{count} before & Bits after merge & Block output \\
+\midrule
+0 & 0 & 64 & none \\
+1 & 64 & 128 & block 0, 62 bits left \\
+2 & 62 & 126 & block 1, 60 bits left \\
+3 & 60 & 124 & block 2, 58 bits left \\
+$\vdots$ & & & \\
+32 & 2 & 66 & block 31, 0 bits left \\
+33 & 0 & 64 & none \\
+34 & 64 & 128 & block 32, 62 bits left \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The module header gives the latency as one cycle from the word that completes a block to \sig{out\_\allowbreak{}valid} with that block, and about 138 flip-flops.
+The test \texttt{output\_\allowbreak{}follows\_\allowbreak{}the\_\allowbreak{}completing\_\allowbreak{}word\_\allowbreak{}by\_\allowbreak{}one\_\allowbreak{}cycle} checks it for every block: block $n$ is valid exactly after word $\lfloor(66n+65)/64\rfloor$.
+The test \texttt{slip\_\allowbreak{}drops\_\allowbreak{}exactly\_\allowbreak{}one\_\allowbreak{}bit} compares the output of a slip against a reference stream with one bit removed.
+The test \texttt{blocks\_\allowbreak{}come\_\allowbreak{}out\_\allowbreak{}in\_\allowbreak{}order\_\allowbreak{}32\_\allowbreak{}of\_\allowbreak{}33\_\allowbreak{}cycles} checks that never more than one cycle in a row is empty and that every window of 33 cycles holds exactly 32 blocks.
+
+\subsection{The transmit gearbox}\label{sec:phy-txgb}
+
+The transmit gearbox does the inverse.
+It holds the bits not yet sent.
+Each cycle it appends a new 66-bit block and sends the lowest 64 bits.
+Because it is always sending 64 bits and receiving 66, the number of buffered bits grows by 2 per cycle: 0, 2, 4, \dots, 64.
+When it reaches 64 the buffer already holds a full word, so no block is needed that cycle.
+That is the cycle on which \sig{in\_\allowbreak{}ready} is low.
+
+\begin{lstlisting}[language=SystemVerilog,caption={The transmit gearbox (\file{rtl/l0\_eth/eth\_tx\_gearbox.sv}).},label=lst:phy-txgb]
+logic [127:0] buffer;   // bits not yet sent, oldest at bit 0
+logic [6:0]   count;    // valid bits in buffer: 0, 2, ..., 64
+
+assign in_ready = count != 7'd64;
+
+always_ff @(posedge clk) begin
+    logic [127:0] merged;
+    merged = buffer;
+    if (in_ready) merged = buffer | (128'({in_payload, in_header}) << count);
+    out_data <= merged[63:0];
+    buffer   <= {64'd0, merged[127:64]};
+    count    <= in_ready ? count + 7'd2 : '0;
+    ...
+end
+\end{lstlisting}
+
+The gearbox has one output register and nothing else in its path, so a block taken at a rising edge begins to leave in the word registered at that same edge.
+The upstream pipeline must present a new block whenever \sig{in\_\allowbreak{}ready} is high.
+For that reason \sig{in\_\allowbreak{}ready} is the clock enable of the whole transmit path: \module{eth\_\allowbreak{}tx\_\allowbreak{}frame}, \module{eth\_\allowbreak{}tx\_\allowbreak{}scramble} and the gearbox itself advance together on \sig{en}.
+No FIFO sits between the framer and the gearbox.
+The test \file{tb/l0\_\allowbreak{}eth/test\_\allowbreak{}eth\_\allowbreak{}tx\_\allowbreak{}gearbox.py} drives blocks on every ready cycle and compares the serial bit stream with the reference model.
+
+\subsection{Resource and clock}\label{sec:phy-gbres}
+
+Both gearboxes use the module header's figures: about 130 plus 8 flip-flops and a 130-bit shifter on receive, and about 135 flip-flops on transmit.
+The receive gearbox runs in the recovered clock of its cage.
+The transmit gearbox runs in the shared transmit clock, the same \qty{161.13}{\mega\hertz} clock as the rest of the core.
+
+\section{The GTY transceiver}\label{sec:phy-gty}
+
+\subsection{What the hard block does}\label{sec:phy-gtywhat}
+
+The Kintex UltraScale+ XCKU3P has GTY transceivers.
+Each channel contains a serialiser, a deserialiser with the CDR, equalisation, polarity control, and loopback paths.
+Two channels, X0Y15 and X0Y14, are wired to SFP0 and SFP1 on the card.
+Both channels share a quad PLL, QPLL0, fed by a \qty{156.25}{\mega\hertz} reference clock on the transceiver reference-clock pin pair (\texttt{MGTREFCLK0}, bank 227).
+The line rate is 66 times the reference.
+
+The configuration lives in \file{ip/gt\_\allowbreak{}sfp\_\allowbreak{}config.tcl}, a copy of the BSP's wizard script (\file{bsp/examples/eth\_\allowbreak{}sfp/ip/gt\_\allowbreak{}sfp.tcl}) reduced to 10GBASE-R and kept in the repository so that the transceiver can be tuned for latency.
+It starts from the vendor's \texttt{GTY-10GBASE-R} preset.
+It sets:
+\begin{itemize}
+\item raw data encoding in both directions, so the transceiver does no 64b/66b of its own;
+\item a 64-bit user and internal data width, which makes every user clock \qty{161.13}{\mega\hertz};
+\item the optional ports for loopback, receive and transmit polarity, and QPLL lock;
+\item the transmit user clock located in the core and the receive user clock built per channel, because each cage may face a different partner and so recover a different clock.
+\end{itemize}
+
+The BSP, the board support package for the AS02MC04 card, is a git submodule in \file{bsp/}.
+Besides the original wizard script, the design reuses its CRC and synchroniser primitives.
+The same script also sets the buffer-bypass options of \cref{sec:phy-bypass} when it builds the second wizard instance.
+
+\subsection{Clocks in the transceiver wrapper}\label{sec:phy-gtyclk}
+
+\module{gt\_\allowbreak{}sfp\_\allowbreak{}pair} (\file{rtl/board/gt\_\allowbreak{}sfp\_\allowbreak{}pair.sv}) wraps both channels.
+It produces three clocks.
+\sig{tx\_\allowbreak{}clk} is one transmit user clock for both channels, built by the wizard from the master channel X0Y15, whose serialiser runs from the QPLL.
+\sig{rx\_\allowbreak{}clk[0]} and \sig{rx\_\allowbreak{}clk[1]} are the recovered clocks of the two channels, each through a \texttt{BUFG\_\allowbreak{}GT} buffer.
+The wrapper holds each \texttt{BUFG\_\allowbreak{}GT} in clear while the channel's RX PMA reset is not done, and derives an ``RX clock active'' flag from a two-stage shift register clocked by the recovered clock and cleared \emph{asynchronously} by the same reset.
+The asynchronous clear is deliberate and the source comments say why: the recovered clock is stopped while the PMA reset is active, so a synchronous reset would never act.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,minimum width=2.4cm,minimum height=0.9cm,align=center,font=\small},
+  >=Stealth]
+  \node[box,fill=gray!15] (ref) at (0,0) {\qty{156.25}{\mega\hertz}\\reference};
+  \node[box,fill=orange!15] (pll) at (3.3,0) {QPLL0\\$\times 66$};
+  \node[box,fill=orange!15] (g0) at (6.8,1.1) {GTY X0Y15\\(SFP0)};
+  \node[box,fill=orange!15] (g1) at (6.8,-1.1) {GTY X0Y14\\(SFP1)};
+  \node[box] (tx)  at (12.4,2.2) {\sig{tx\_\allowbreak{}clk}\\shared};
+  \node[box] (rx1) at (12.4,0.55) {\sig{rx\_\allowbreak{}clk[1]}\\recovered};
+  \node[box] (rx0) at (12.4,-1.1) {\sig{rx\_\allowbreak{}clk[0]}\\recovered};
+  \draw[->] (ref) -- (pll);
+  \draw[->] (pll) -- (g0.west);
+  \draw[->] (pll) -- (g1.west);
+  \draw[->] ([yshift=2mm]g0.east) -- ++(0.4,0) |- node[pos=0.75,above,font=\scriptsize] {TX user clock} (tx.west);
+  \draw[->] ([yshift=-2mm]g0.east) -- ++(0.4,0) |- node[pos=0.75,above,font=\scriptsize] {RXOUTCLK} (rx1.west);
+  \draw[->] (g1.east) -- node[midway,above,font=\scriptsize] {RXOUTCLK} (rx0.west);
+\end{tikzpicture}
+\caption{Clocks around the transceiver pair. The index mapping is in the wrapper: channel 0 is X0Y14 (SFP1) and channel 1 is X0Y15 (SFP0). Each recovered clock passes through its own \texttt{BUFG\_\allowbreak{}GT}.}
+\label{fig:phy-gtyclk}
+\end{figure}
+
+\subsection{Buffer mode and buffer-bypass mode}\label{sec:phy-bypass}
+
+A GTY has two small FIFOs in its datapath.
+The \emph{TX buffer} lets the parallel clock the fabric supplies have any phase relative to the serialiser's clock.
+The \emph{RX elastic buffer} does the same for the recovered clock, and can add or delete idle words to compensate for ppm-level clock differences.
+Both cost cycles and both make the delay depend on the buffer's fill level.
+
+With the buffers \emph{bypassed}, the data goes straight between the fabric and the serialiser.
+Without the FIFO the phase between the two clocks is no longer hidden, so the transceiver wizard adds an alignment controller that adjusts a phase-alignment circuit after every reset until the fabric clock and the PMA clock are aligned.
+The parameter \texttt{BUFFER\_\allowbreak{}BYPASS} of \module{gt\_\allowbreak{}sfp\_\allowbreak{}pair} selects between two wizard instances: \texttt{gt\_\allowbreak{}sfp} with the buffers and \texttt{gt\_\allowbreak{}sfp\_\allowbreak{}byp} without.
+In bypass mode, the done signals \sig{tx\_\allowbreak{}done} and \sig{rx\_\allowbreak{}done} wait for the alignment too, and \sig{align\_\allowbreak{}error} reports a failed one.
+\Cref{tab:phy-loop} gives the measured effect.
+In the buffered design the user data path has an elastic buffer between the line and the fabric; bypass removes it.
+
+\begin{table}[ht]
+\centering
+\caption{Loop latency of a frame start through the MAC and the transceivers in near-end PMA loopback, from the transmit start block leaving the MAC to the start block leaving the receive clock crossing. Measured on the board over 20 transceiver resets per variant with minimum-size frames at line rate (about 143 million frames per variant, \file{docs/evidence/latency\_\allowbreak{}loop.log}).}
+\label{tab:phy-loop}
+\small
+\begin{tabular}{@{}llrrl@{}}
+\toprule
+Buffers & Synchroniser & Cycles (min--max) & ns & Mean (cycles) \\
+\midrule
+used & two flops & 20--23 & 124--143 & 21.5--21.7 \\
+bypassed & two flops & 14--16 & 87--99 & 14.5 \\
+bypassed & one flop & 13--14 & 81--87 & 13.5--13.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Bypassing the buffers saves 7.1 cycles (44 ns) over the transmit and receive directions together.
+The one-flop synchroniser saves a further cycle (\cref{sec:phy-cdc}).
+A simulation with a one-cycle wire in place of the transceivers takes 8--10 cycles over every bit alignment (\file{tb/board/test\_\allowbreak{}eth\_\allowbreak{}ll\_\allowbreak{}test\_\allowbreak{}port.py}), so the transceivers themselves contribute about 14 cycles (87 ns) with their buffers and about 7 cycles (43 ns) without, each within a cycle.
+The bring-up design and the board tests default to buffers bypassed and one flop.
+
+The bypass mode has a cost in complexity.
+After every transceiver reset the alignment must complete.
+The bring-up runs the bypass variants through 20 resets each and every run aligns cleanly; the CSR status field \texttt{STATUS[22:20]} holds the three alignment error bits, which the log shows as zero after reset and again under traffic.
+
+\subsection{Resets and done flags}\label{sec:phy-reset}
+
+The transceiver is brought up by the wizard's reset controller, clocked by a free-running clock (\qty{100}{\mega\hertz}, \texttt{FREERUN\_\allowbreak{}FREQUENCY} in the script).
+It first releases the PLL and the PMA, then the user clock buffers, and signals done.
+\module{gt\_\allowbreak{}sfp\_\allowbreak{}pair} synchronises each done flag into the free-running clock one by one, \emph{then} combines them, so that no logic sits in front of a synchroniser.
+\sig{tx\_\allowbreak{}done} and \sig{rx\_\allowbreak{}done} appear in the free-running clock three cycles after their last condition.
+The user logic holds its own resets until these are high, which is the condition checked by the bring-up test (\texttt{QPLL0 lock, reset done}, status \texttt{0x0003F337}).
+
+\subsection{Polarity}\label{sec:phy-pol}
+
+A differential pair can be wired with P and N swapped on a board.
+The transceiver can invert either direction in hardware, so the polarity control is a static register bit, synchronised into the clock of its pin.
+The bring-up test turns on RX inversion deliberately and checks that every frame is rejected: for the inverted case the log shows \texttt{tx=814204 ok=0 bad=1628408}: no frame is received correctly.
+
+\section{The receive clock crossing}\label{sec:phy-cdc}
+
+\subsection{The two clock domains}\label{sec:phy-twoclk}
+
+Everything up to the descrambler runs in a recovered clock that the CDR derives from the line.
+Everything behind it runs in the shared transmit clock.
+The two are nominally identical (both \qty{161.13}{\mega\hertz}) and in practice differ by tens of ppm for a partner whose reference is within spec, and by up to a few hundred in the worst case.
+The phase between them is arbitrary, and it is different after every reset.
+
+The design must pass 66-bit blocks from one to the other without losing or duplicating one.
+\module{eth\_\allowbreak{}rx\_\allowbreak{}cdc} does it with an asynchronous FIFO.
+
+\subsection{An asynchronous FIFO with no handshake}\label{sec:phy-fifo}
+
+The module is a small LUTRAM FIFO of \texttt{DEPTH} entries of 66 bits (default 16) with gray-coded pointers.
+The write pointer is gray-coded and synchronised into the read clock by \texttt{SYNC\_\allowbreak{}STAGES} flip-flops (1 or 2), and the read pointer likewise in the other direction.
+This is the standard asynchronous FIFO.
+Three decisions make it fit this design.
+
+\begin{enumerate}
+\item The read side has no \texttt{ready} input.
+  Every block is presented first-word-fall-through as soon as its pointer has crossed, and the consumer takes it in that cycle.
+  The consumer's first register is therefore the only register after the crossing.
+\item The FIFO cannot fill in normal use.
+  Blocks arrive at most 32 cycles in 33 of a clock within $\pm$200 ppm of the read clock, so occupancy returns to 0 or 1 at every gearbox gap.
+  \sig{overflow} is a sticky diagnostic bit.
+\item Reset of either side does not need the other.
+  \sig{wr\_\allowbreak{}rst} only stops writes and the pointers are never reset across the crossing.
+  \sig{rd\_\allowbreak{}rst} flushes the read side by jumping its pointer to the synchronised write pointer.
+\end{enumerate}
+
+\begin{lstlisting}[language=SystemVerilog,caption={The read side of \module{eth\_rx\_cdc} (\file{rtl/l0\_eth/eth\_rx\_cdc.sv}). A block is valid as soon as the synchronised write pointer differs from the read pointer.},label=lst:phy-cdc]
+wire [PW-1:0] wr_ptr_r = from_gray(wr_sync[SYNC_STAGES-1]);
+
+assign rd_valid                = !rd_rst && rd_ptr != wr_ptr_r;
+assign {rd_header, rd_payload} = mem[rd_ptr[AW-1:0]];
+
+always_ff @(posedge rd_clk) begin
+    wr_sync[0] <= wr_gray;
+    for (int i = 1; i < SYNC_STAGES; i++) wr_sync[i] <= wr_sync[i - 1];
+    if (rd_rst) begin
+        rd_ptr  <= wr_ptr_r;
+        rd_gray <= to_gray(wr_ptr_r);
+    end else if (rd_valid) begin
+        rd_ptr  <= rd_ptr + 1'b1;
+        rd_gray <= to_gray(rd_ptr + 1'b1);
+    end
+end
+\end{lstlisting}
+
+The depth minimum of 8 comes from the module header: the writer sees the read pointer a full pointer round trip late, up to $2\times(\texttt{SYNC\_\allowbreak{}STAGES}+1)$ cycles, and must not mistake that for full.
+
+\subsection{Latency and what \texttt{SYNC\_\allowbreak{}STAGES} buys}\label{sec:phy-cdclat}
+
+From the write edge to the cycle in which \sig{rd\_\allowbreak{}valid} is high takes \texttt{SYNC\_\allowbreak{}STAGES} to \texttt{SYNC\_\allowbreak{}STAGES}\,$+$\,1 read edges, depending on the phase.
+The unit test \file{tb/l0\_\allowbreak{}eth/test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}cdc.py} runs the FIFO with the read clock 1\,\% fast, 320 ppm slow and 2\,\% slow, for depths 8 and 16 and both values of \texttt{SYNC\_\allowbreak{}STAGES}.
+It asserts that no block is lost, duplicated or reordered, that the consume latency is within one of two values, and that a backlog is rare.
+A read clock three times too slow must set the sticky \sig{overflow}, which only a write reset clears, and a read reset must flush the FIFO and resume cleanly.
+
+A one-flop synchroniser is not the usual recommendation, because a flip-flop can go metastable when its input changes near the clock edge.
+The pointer is gray coded, so at most one bit changes per crossing, and a first flop that resolves late settles to either the old or the new pointer, both of which are valid.
+The risk is a flop that has not settled by the time the FIFO logic samples it.
+The design signs that risk off numerically.
+\file{docs/latency\_\allowbreak{}budget.md} describes how.
+The build writes the settling time that every pointer bit's path leaves in the clock period, computes the mean time between failures from it, and fails the build below 1000 years.
+The path after each first flop is constrained to at most \qty{3.2}{\nano\second}, which leaves at least \qty{3.0}{\nano\second} of the \qty{6.206}{\nano\second} period.
+For the current default build the worst bit has \qty{3.50}{\nano\second} and the two crossings together give an MTBF of $3.4\times10^{16}$ years.
+Without the constraint the worst bit moved between builds from \qty{3.02}{\nano\second} to \qty{2.28}{\nano\second}, which would have cut the MTBF from about $10^{12}$ to $10^{6}$ years; so the bound is part of the design.
+
+The LUTRAM data path is a second hazard.
+The data of a block is read out as soon as the pointer has crossed, so the data bits must have settled by then.
+The constraint holds that path to one clock period (it routes in about \qty{3}{\nano\second}).
+The constraints also set a bus-skew limit between the bits of a pointer: below one read period on the write pointer and below one write period on the read pointer, so a pointer is never sampled half-updated.
+\Cref{ch:verif} covers the build checks.
+
+\section{The receive and transmit pipelines assembled}\label{sec:phy-assembled}
+
+\subsection{Receive}\label{sec:phy-rx}
+
+\module{eth\_\allowbreak{}rx\_\allowbreak{}ll} wires the receive side in two clock domains (\cref{fig:phy-rxpipe}).
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,minimum width=2.1cm,minimum height=0.9cm,align=center,font=\footnotesize},
+  >=Stealth]
+  \node[box,fill=orange!15] (gt) {GTY\\raw 64-bit};
+  \node[box,fill=green!10,right=0.5cm of gt] (gb) {rx\_\allowbreak{}gearbox\\{\scriptsize reg}};
+  \node[box,fill=green!10,right=0.5cm of gb] (ds) {rx\_\allowbreak{}descramble\\{\scriptsize comb.}};
+  \node[box,fill=yellow!20,right=0.5cm of ds] (cdc) {rx\_\allowbreak{}cdc\\{\scriptsize LUTRAM}};
+  \node[box,fill=blue!8,right=0.5cm of cdc] (df) {rx\_\allowbreak{}deframe\\{\scriptsize reg}};
+  \node[box,above=0.7cm of ds,fill=green!10] (bl) {block\_\allowbreak{}lock};
+  \draw[->] (gt) -- (gb);
+  \draw[->] (gb) -- (ds);
+  \draw[->] (ds) -- (cdc);
+  \draw[->] (cdc) -- (df);
+  \draw[->] (gb.north) |- (bl.west);
+  \draw[->] (bl.south west) ++(0.3,0) -- ++(0,-0.2) -| (gb.north east) node[pos=0.15,above,font=\scriptsize] {slip};
+  \draw[->] (bl.east) -| (cdc.north) node[pos=0.25,above,font=\scriptsize] {locked};
+  \draw[dashed] ($(cdc.north west)+(-0.25,0.5)$) -- ($(cdc.south west)+(-0.25,-0.5)$);
+  \node[font=\scriptsize,below=0.25cm of gb] {recovered \sig{rx\_\allowbreak{}clk}};
+  \node[font=\scriptsize,below=0.25cm of df] {shared \sig{clk}};
+\end{tikzpicture}
+\caption{The receive path of \module{eth\_\allowbreak{}rx\_\allowbreak{}ll}. The descrambler has no register of its own; the LUTRAM write of the clock crossing is the next register. The dashed line is the clock-domain boundary, which is inside the FIFO.}
+\label{fig:phy-rxpipe}
+\end{figure}
+
+Blocks cross only while block lock holds (the write enable is \texttt{gb\_\allowbreak{}valid \&\& locked}).
+Block lock itself crosses the boundary through a two-flop synchroniser, so the framer knows when to cut a frame whose line went away.
+The decoder to XGMII, which a generic PCS has, does not exist: framing reads the block type directly (\cref{ch:mac}).
+
+The module header states the latency from the transceiver word that completes a block to that block in the framer's early view as
+\begin{equation}
+  1\ (\text{gearbox}) + \texttt{SYNC\_\allowbreak{}STAGES} + 1\ (\text{crossing, by read edges})\ \text{cycles},
+\end{equation}
+and one more cycle to the aligned AXI-Stream output.
+That is at most 4 cycles with two flops and 3 with one.
+
+\subsection{Transmit}\label{sec:phy-tx}
+
+\module{eth\_\allowbreak{}tx\_\allowbreak{}ll} chains the framer, the scrambler and the gearbox (\cref{fig:phy-txpipe}).
+The framer's block output is combinational from the current AXI-Stream beat and its state.
+The scrambler register is the only data register.
+The gearbox adds its own register on the way to the transceiver.
+
+\begin{figure}[ht]
+\centering
+\begin{tikzpicture}[
+  box/.style={draw,minimum width=2.4cm,minimum height=0.9cm,align=center,font=\footnotesize},
+  >=Stealth]
+  \node[box,fill=blue!8] (fr) {tx\_\allowbreak{}frame\\{\scriptsize comb.}};
+  \node[box,fill=green!10,right=1.2cm of fr] (sc) {tx\_\allowbreak{}scramble\\{\scriptsize reg}};
+  \node[box,fill=green!10,right=0.8cm of sc] (gb) {tx\_\allowbreak{}gearbox\\{\scriptsize reg}};
+  \node[box,fill=orange!15,right=0.8cm of gb] (gt) {GTY\\raw 64-bit};
+  \draw[<-] (fr.west) -- ++(-0.8,0) node[left,font=\scriptsize] {AXI-S};
+  \draw[->] (fr) -- (sc) node[midway,above,font=\scriptsize] {block};
+  \draw[->] (sc) -- (gb);
+  \draw[->] (gb) -- (gt);
+  \draw[->] (gb.south) -- ++(0,-0.6) -| (sc.south) node[pos=0.25,below,font=\scriptsize] {\sig{in\_\allowbreak{}ready} = \sig{en}};
+  \draw[->] (gb.south) ++(0,-0.6) -| (fr.south);
+\end{tikzpicture}
+\caption{The transmit path of \module{eth\_\allowbreak{}tx\_\allowbreak{}ll}. The gearbox's \sig{in\_\allowbreak{}ready} is the clock enable of the whole path.}
+\label{fig:phy-txpipe}
+\end{figure}
+
+\Cref{tab:phy-lat} lists the cycle counts. 
+The test \texttt{tx\_\allowbreak{}to\_\allowbreak{}reference\_\allowbreak{}decoder} in \file{tb/l0\_\allowbreak{}eth/test\_\allowbreak{}eth\_\allowbreak{}tx\_\allowbreak{}ll.py} checks the early-start case: the start block's first bit is in the word sampled 2 cycles after \sig{started}, and 3 if the gearbox pauses between.
+
+\begin{table}[ht]
+\centering
+\caption{Cycle counts of the PCS modules, in cycles of the \qty{161.13}{\mega\hertz} clock (6.206\,ns), from the module headers. ``comb.'' means a combinational path with no register.}
+\label{tab:phy-lat}
+\small
+\begin{tabular}{@{}llp{6cm}@{}}
+\toprule
+Module & Latency & Note \\
+\midrule
+\module{eth\_\allowbreak{}rx\_\allowbreak{}gearbox} & 1 & word completing a block to \sig{out\_\allowbreak{}valid} \\
+\module{eth\_\allowbreak{}block\_\allowbreak{}lock} & 1 & \sig{slip}, \sig{locked} registered after the header \\
+\module{eth\_\allowbreak{}rx\_\allowbreak{}descramble} & comb. (\texttt{OUT\_\allowbreak{}REG}) & one XOR3 level, with \texttt{OUT\_\allowbreak{}REG = 0} \\
+\module{eth\_\allowbreak{}rx\_\allowbreak{}cdc} & \texttt{SYNC\_\allowbreak{}STAGES} to \texttt{SYNC\_\allowbreak{}STAGES} + 1 & read edges after the write, by phase \\
+\module{eth\_\allowbreak{}rx\_\allowbreak{}blocktype} & comb. & block type decode \\
+\module{eth\_\allowbreak{}tx\_\allowbreak{}scramble} & 1 & the path's one data register \\
+\module{eth\_\allowbreak{}tx\_\allowbreak{}gearbox} & 1, or 2 across a pause & block taken to word registered \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The BSP's PCS, measured by \file{docs/mac.md}, takes 5--6 cycles from an encoded start block to the descrambled start block in loopback (scrambler, TX gearbox, RX gearbox including block accumulation, descrambler), plus the XGMII encoder register (1--2 cycles) and decoder register (1 cycle).
+The low-latency PCS has no XGMII encode or decode and no descrambler register, which is the PCS share of the savings in \file{docs/latency\_\allowbreak{}budget.md}; the rest comes from the MAC (\cref{ch:mac,ch:t2t}).
+
+\section{PMA loopback and bring-up}\label{sec:phy-loopback}
+
+A new serial link does not work on the first try.
+The cure is to remove variables one at a time, and the transceiver supports that with loopback modes controlled by a 3-bit \texttt{loopback\_\allowbreak{}in} port per channel.
+The bring-up CSR (\file{csr/eth\_\allowbreak{}ll.yaml}) exposes it as two 3-bit fields, one per cage.
+The values are:
+\begin{description}
+\item[0] normal operation.
+\item[2] \emph{near-end PMA loopback}: the transmit serialiser's output is connected to the receive CDR inside the transceiver, before the pins.
+\item[4] \emph{far-end PMA loopback}: the received data is reflected back to the transmitter after the CDR.
+\end{description}
+
+Near-end PMA loopback needs neither module nor cable, so it tests the fabric, the clocks and the transceiver alone.
+It is what the board tests use first.
+The transmitter sends frames; the receiver on the same channel receives them through the transceiver's own loopback path, with the recovered clock now derived from the transmitter's own bits.
+
+The bring-up design (\file{rtl/board/top\_\allowbreak{}eth\_\allowbreak{}ll.sv}) puts a frame generator on one cage and a checker on each.
+The test \texttt{make hw-eth-ll} sends frames of 60, 61, 64, 67, 1514 and 9000 bytes at line rate for each build variant and reports counters:
+for every size and both cages the log shows \texttt{ok} equal to \texttt{tx} and \texttt{bad=0}.
+For instance in the buffers-bypassed, two-flop build, SFP0 sent 42\,692\,961 frames of 64 bytes and received all 42\,692\,961 without an error, and 416\,297 frames of 9000 bytes likewise (\file{docs/evidence/eth\_\allowbreak{}ll\_\allowbreak{}bringup.log}).
+The log also shows block lock on both cages, no clock-crossing overflow after reset and under traffic, and a zero buffer-bypass alignment error.
+The log reports about 10.0 Gb/s of frames at the larger sizes; the exact figure printed per line is the test's own accounting.
+
+The same loopback measures latency (\cref{tab:phy-loop}).
+Each cage timestamps its frames from the start block leaving the MAC to the start block arriving out of its receive clock crossing, so the number is the PCS transmit path, the transceivers in loopback, and the PCS receive path up to the crossing.
+The phase between the transmit clock and the recovered clock is new after every transceiver reset, so each variant runs over 20 resets.
+The histogram for one of them (buffers bypassed, two flops, SFP0) is 14 cycles: 65\,874\,171 samples, 15 cycles: 77\,729\,000, 16 cycles: 224\,143.
+The spread is the phase, as predicted by \cref{sec:phy-cdclat}.
+
+\section{Corner cases the tests cover}\label{sec:phy-corner}
+
+The module tests in \file{tb/l0\_\allowbreak{}eth/} check the PCS against Python models written from the standard (\file{tb/lib/baser.py}) rather than against the RTL's own assumptions.
+The table gathers what each one covers.
+
+\begin{table}[ht]
+\centering
+\caption{PCS unit tests and the corner cases they cover.}
+\label{tab:phy-tests}
+\small
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Test & Corner cases \\
+\midrule
+\file{test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}gearbox.py} & output order and the 32-of-33 valid pattern; output exactly one cycle after the completing word; slip drops one bit; reset in the middle of a stream restarts alignment \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}tx\_\allowbreak{}gearbox.py} & \sig{in\_\allowbreak{}ready} low exactly once in 33 cycles; blocks leave in order; a block taken in cycle $t$ starts in the word registered at the end of cycle $t$ \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}block\_\allowbreak{}lock.py} & lock from each of 66 offsets; 15 errors tolerated, 16 drop; invalid cycles change nothing \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}descramble.py} & both \texttt{OUT\_\allowbreak{}REG} values against the clause 49 scrambler model \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}tx\_\allowbreak{}scramble.py} & the scrambler against the same model \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}cdc.py} & read clock 1\,\% fast, 320 ppm slow and 2\,\% slow; depths 8 and 16; both \texttt{SYNC\_\allowbreak{}STAGES}; no loss, duplicate or reorder; sticky overflow; read-reset flush \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}rx\_\allowbreak{}ll.py} & replays the raw words of the unmodified BSP transmitter at every bit offset; a transceiver RX reset that drops lock with no invalid block cuts the open frame \\
+\file{test\_\allowbreak{}eth\_\allowbreak{}tx\_\allowbreak{}ll.py} & transmitted words decoded by the reference models, by the BSP receiver and by \module{eth\_\allowbreak{}rx\_\allowbreak{}ll}; early-start latency of 2 or 3 cycles \\
+\bottomrule
+\end{tabularx}
+\end{table}

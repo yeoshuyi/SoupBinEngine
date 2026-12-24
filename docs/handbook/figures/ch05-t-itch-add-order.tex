@@ -1,0 +1,19 @@
+\begin{table}[H]
+\centering
+\caption{sgx\_titan\_itch, message \texttt{add\_order} (type \texttt{'A'}, 45 bytes)}\label{tab:mkt-itch-add-order}
+\begin{tabular}{>{\footnotesize}r>{\footnotesize}r>{\footnotesize}l>{\footnotesize}l>{\footnotesize}p{6.3cm}}
+\toprule Offset & Bytes & Kind & Field & Notes \\ \midrule
+0 & 1 & char & type & \texttt{'A'} \\
+1 & 4 & uint & \texttt{timestamp\_ns} &  \\
+5 & 8 & uint & \texttt{order\_id} & Unique per order book and side. \\
+13 & 4 & uint & \texttt{order\_book\_id} &  \\
+17 & 1 & alpha & \texttt{side} & B (buy) or S (sell). \\
+18 & 4 & uint & \texttt{order\_book\_position} & Rank at its price. \\
+22 & 8 & uint & \texttt{quantity} &  \\
+30 & 4 & int & \texttt{price} & Decimals from the order book directory; 0x80000000 means no price. No value: \texttt{0x80000000}. \\
+34 & 2 & uint & \texttt{order\_attributes} &  \\
+36 & 1 & uint & \texttt{lot\_type} &  \\
+37 & 8 & uint & \texttt{ranking\_time} &  \\
+\bottomrule
+\end{tabular}
+\end{table}

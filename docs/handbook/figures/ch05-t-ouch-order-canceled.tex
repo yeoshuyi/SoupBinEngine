@@ -1,0 +1,15 @@
+\begin{table}[H]
+\centering
+\caption{sgx\_titan\_ouch, message \texttt{order\_canceled} (type \texttt{'C'}, 37 bytes)}\label{tab:mkt-ouch-order-canceled}
+\begin{tabular}{>{\footnotesize}r>{\footnotesize}r>{\footnotesize}l>{\footnotesize}l>{\footnotesize}p{6.3cm}}
+\toprule Offset & Bytes & Kind & Field & Notes \\ \midrule
+0 & 1 & char & type & \texttt{'C'} \\
+1 & 8 & uint & \texttt{timestamp} &  \\
+9 & 14 & alpha & \texttt{order\_token} &  \\
+23 & 4 & uint & \texttt{order\_book\_id} &  \\
+27 & 1 & alpha & \texttt{side} &  \\
+28 & 8 & uint & \texttt{order\_id} &  \\
+36 & 1 & uint & \texttt{reason} &  \\
+\bottomrule
+\end{tabular}
+\end{table}

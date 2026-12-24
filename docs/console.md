@@ -11,6 +11,7 @@ python -m sw.apps.console                         # mock mode, on this machine's
 python -m sw.apps.console --host 127.0.0.1        # local only; reach it through an SSH tunnel
 python -m sw.apps.console --executor host --seed 7 --speed 2
 python -m sw.apps.console --mock --self-test      # check it all on localhost, then exit
+python -m sw.apps.console --exchange unix:/run/soupbin/exch.sock  # show a daemon's status
 ```
 
 It prints the address to open, with an access token. The token is random unless the
@@ -70,6 +71,11 @@ second while it is shown:
   segment the card sent (by its TCP sequence number). Each shows min, median, p99 and max.
 - **Exchange:** its checks, each participant's orders, fills and traded quantity, ours marked,
   and the partner's receive CRC errors.
+
+With `--exchange unix:PATH` the exchange part also carries the status of an exchange daemon
+(`docs/exchange_sim.md`), read from its control socket outside the runtime's thread, or why it
+could not be read. The console's card still trades its in-process lab. The daemon becomes the
+counterparty once the card's port reaches it through a TAP in the daemon's namespace.
 
 In mock mode the card and the timing are models, and the view says so (`"modelled": true`): the
 log's cycles come from the card model, and the lab steps a millisecond at a time, so the wire

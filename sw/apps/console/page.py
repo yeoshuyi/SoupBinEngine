@@ -309,6 +309,13 @@ function drawTelemetry(t) {
   const ex = t.exchange;
   rows("t_people", [["player", x => x.name], ["orders", x => x.orders], ["fills", x => x.fills], ["traded", x => x.traded]], ex.participants, x => x.ours ? "good" : "");
   $("t_people").insertRow().appendChild(document.createElement("td")).textContent = `partner rx CRC errors: ${ex.partner_rx_crc_errors.value ?? "-"} (${ex.partner_rx_crc_errors.source})`;
+  const d = ex.daemon;
+  if (d) {
+    const st = d.status;
+    $("t_people").insertRow().appendChild(document.createElement("td")).textContent = st
+      ? `daemon ${d.path}: ${st.sessions.length} sessions, ${st.feed.packets} feed packets, ${st.stats.logins} logins`
+      : `daemon ${d.path}: ${d.error}`;
+  }
   const orders = t.sessions.flatMap(s => s.orders.map(o => ({...o, account: s.username}))).reverse();
   rows("t_orders", [["account", o => o.account], ["token", o => o.token], ["book", o => o.order_book_id], ["side", o => o.side], ["qty", o => o.quantity],
     ["price", o => o.price], ["status", o => o.status], ["filled", o => o.filled], ["by", o => o.by_trigger ? "trigger" : "host"]], orders);

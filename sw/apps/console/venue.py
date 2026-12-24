@@ -369,8 +369,10 @@ class HwVenue(_DaemonSide):
         return super().replay()
 
     def close(self) -> None:
-        self.control.close()
-        self._let_go_of_the_card()
+        try:
+            self.control.close()
+        finally:
+            self._let_go_of_the_card()
 
     def _let_go_of_the_card(self) -> None:
         close = getattr(self.nic.bus, "close", None)  # a real card's bus; a model has none

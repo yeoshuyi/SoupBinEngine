@@ -388,6 +388,13 @@ def check_config(c: Config) -> None:
         raise ConsoleError("the watchdog must be longer than the heartbeat period")
 
 
+def latency_source(mode: Mode) -> str:
+    """The capture rows latency is timed from. The lab and netns modes always have the cable
+    model's rows, while the daemon's wire rows need its optional --capture; hw mode has no cable
+    model, and the daemon captures the X520's port."""
+    return "wire" if mode is Mode.HW else "cable"
+
+
 class Runtime:
     def __init__(self, config: Config | None = None) -> None:
         self.config = c = config or Config()
@@ -437,8 +444,7 @@ class Runtime:
         self._feed = ipaddress.IPv4Address(p.feed_group).packed + p.feed_udp_port.to_bytes(2, "big")
         self.capture = Capture(p.feed_udp_port)
         self.cable_frames = 0
-        # the lab's cable model has the only rows in mock mode; the daemon stamps the wire otherwise
-        self.latency = Latency(source="cable" if c.mode is Mode.MOCK else "wire")
+        self.latency = Latency(source=latency_source(c.mode))
         self._setting_up = True  # waits while setting up let the lab run
         self.shares: list[_Share] = []
         # the lab's exchange is new, but the daemon's has seen the tokens of earlier runs today

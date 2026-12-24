@@ -554,3 +554,13 @@ def test_the_host_executor_s_orders_are_timed_from_feed_to_order_on_the_wire() -
         assert s["order_book_id"] == 7
     spreads = view["order_ns"]
     assert spreads["total"]["count"] == 3 and spreads["decide"]["count"] == 3
+
+
+def test_latency_is_timed_from_rows_every_venue_of_the_mode_has() -> None:
+    """The daemon's wire rows need its optional --capture: only hw mode, with no cable model,
+    times from them."""
+    from sw.apps.console.runtime import latency_source
+
+    assert [latency_source(m) for m in (Mode.MOCK, Mode.NETNS, Mode.HW)] == [
+        "cable", "cable", "wire",
+    ]  # fmt: skip

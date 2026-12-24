@@ -516,7 +516,7 @@ function drawOrderLatency(L, mode) {
   const o = L.orders, S = L.order_ns;
   $("ol_label").textContent = o.length ? `${S.total.count} orders timed` : "";
   $("ol_how").textContent = mode === "netns"
-    ? "Measured for each order on the wall clock, the same clock at both ends: from the feed packet's kernel timestamp as the daemon sends it into the TAP to the order's as it comes back. The card is the model behind the TAP, so the legs time the host's software, not a card."
+    ? "Measured for each order on the wall clock, the same clock at both ends: from the feed packet reaching the cable model behind the TAP to the order leaving it. The card is that model, so the legs time the host's software, not a card."
     : mode === "hw"
     ? "Measured for each order on the exchange host's clock, the same clock at both ends: from the feed packet's kernel timestamp as it leaves the X520 to the order's kernel timestamp as it arrives back. Feed to host is the fibre, the card's receive path, the DMA ring and the host's poll of it. Host decision is the trigger model deciding on the host. Order to wire is the order session, the card's send path and the fibre."
     : "Modelled time: the lab steps 1 ms at a time, so the legs are whole steps. Each order the host executor sends is timed from its feed packet on the cable to the order on the cable.";

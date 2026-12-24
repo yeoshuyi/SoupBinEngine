@@ -294,38 +294,50 @@ function editedRules() {
   catch (e) { showProposal({problems: [{rule: "", message: `not JSON: ${e.message}`}], changes: []}); return null; }
 }
 
-$("r_load").onclick = async () => {
-  const r = await fetch("/api/rules", {headers: {"X-Token": token}});
-  if (!r.ok) { $("error").textContent = r.statusText; return; }
-  const view = await r.json();
+// One request of the editor's: the answer, or null after showing what went wrong.
+async function rulesCall(method, path, body) {
+  try {
+    const init = {method, headers: {"X-Token": token, "Content-Type": "application/json"}};
+    if (body !== undefined) init.body = JSON.stringify(body);
+    const r = await fetch(path, init);
+    const answer = await r.json().catch(() => ({error: r.statusText}));
+    if (answer.problems) { showProposal({problems: answer.problems, changes: []}, true); return null; }
+    if (!r.ok) { $("error").textContent = answer.error || r.statusText; return null; }
+    $("error").textContent = "";
+    return answer;
+  } catch (e) { $("error").textContent = `the console did not answer: ${e.message}`; return null; }
+}
+
+async function loadLive() {
+  const view = await rulesCall("GET", "/api/rules");
+  if (!view) return false;
   const rules = view.rules || {rules: [], globals: {}};
   $("r_text").value = JSON.stringify(rules, null, 2);
-  drawGlobals(rules.globals); $("r_result").replaceChildren();
-};
+  drawGlobals(rules.globals);
+  return true;
+}
+
+$("r_load").onclick = async () => { if (await loadLive()) $("r_result").replaceChildren(); };
 $("r_validate").onclick = async () => {
   const rules = editedRules(); if (!rules) return;
-  const answer = await post("/api/rules/validate", {rules});
+  const answer = await rulesCall("POST", "/api/rules/validate", {rules});
   if (answer) showProposal(answer.result, false);
 };
 $("r_apply").onclick = async () => {
   const rules = editedRules(); if (!rules) return;
   if (!confirm("Apply this rule set? The strategy turns off.")) return;
-  const r = await fetch("/api/rules", {method: "PUT", headers: {"X-Token": token, "Content-Type": "application/json"}, body: JSON.stringify({rules})});
-  const answer = await r.json().catch(() => ({error: r.statusText}));
-  if (answer.problems) showProposal({problems: answer.problems, changes: []}, true);
-  else if (!r.ok) $("error").textContent = answer.error || r.statusText;
-  else { showProposal({problems: [], changes: []}, true); $("r_load").onclick(); }
+  if (await rulesCall("PUT", "/api/rules", {rules})) { await loadLive(); showProposal({problems: [], changes: []}, true); }
 };
 $("g_apply").onclick = async () => {
   const globals = {};
   for (const input of $("r_globals").querySelectorAll("input")) {
-    globals[input.id.substring(2)] = input.type === "checkbox" ? input.checked : Number(input.value);
+    const name = input.id.substring(2);
+    if (input.type !== "checkbox" && input.value.trim() === "") {
+      showProposal({problems: [{rule: "", message: `globals: ${name} is empty`}], changes: []}, true); return;
+    }
+    globals[name] = input.type === "checkbox" ? input.checked : Number(input.value);
   }
-  const r = await fetch("/api/rules/globals", {method: "PUT", headers: {"X-Token": token, "Content-Type": "application/json"}, body: JSON.stringify({globals})});
-  const answer = await r.json().catch(() => ({error: r.statusText}));
-  if (answer.problems) showProposal({problems: answer.problems, changes: []}, true);
-  else if (!r.ok) $("error").textContent = answer.error || r.statusText;
-  else { $("error").textContent = ""; $("r_load").onclick(); }
+  if (await rulesCall("PUT", "/api/rules/globals", {globals})) { await loadLive(); showProposal({problems: [], changes: []}, true); }
 };
 $("r_rearm").onclick = () => post("/api/rules/rearm", {names: [$("r_name").value]});
 $("r_rearm_all").onclick = () => post("/api/rules/rearm", {});

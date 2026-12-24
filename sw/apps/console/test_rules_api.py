@@ -4,7 +4,19 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from sw.apps.console.rules import Change, diff
+from sw.apps.console.runtime import (
+    ApplyRules,
+    Config,
+    ConsoleError,
+    GetRules,
+    Rearm,
+    RulesView,
+    Runtime,
+    SetStrategy,
+)
 from sw.apps.console.server import Server
 from sw.apps.console.test_server import call, runtime, server
 from sw.apps.t2tctl.ruleset import Globals, Order, Rule, RuleSet
@@ -66,7 +78,8 @@ def test_validate_shows_problems_and_changes_and_applies_nothing(server: Server)
     problems = answer["result"]["problems"]
     assert status == 200 and problems and problems[0]["rule"] == "quiet"
     assert "flow" in problems[0]["message"]
-    assert live(server) == {**before, "stats": live(server)["stats"]}  # the same rules, live
+    after = live(server)
+    assert (after["source"], after["rules"]) == (before["source"], before["rules"])  # unchanged
 
 
 def test_apply_shows_the_set_live_and_a_refusal_changes_nothing(server: Server) -> None:
@@ -87,39 +100,73 @@ def test_apply_shows_the_set_live_and_a_refusal_changes_nothing(server: Server) 
     assert call(server, "PUT", "/api/rules", {"rules": {"bogus": 1}})[0] == 400
 
 
-def test_top_up_and_re_arm(server: Server) -> None:
-    assert put(server, "/api/rules", {"rules": rules_of(QUIET)})[0] == 200
-    assert post(server, "/api/rules/topup", {"name": "quiet", "credits": 5})[0] == 200
-    assert credits(server) == {"quiet": 8}
+def test_top_up_and_re_arm_reach_only_the_rule_named(server: Server) -> None:
+    other = {**QUIET, "name": "other", "credits": 4}
+    assert put(server, "/api/rules", {"rules": rules_of(QUIET, other)})[0] == 200
+    assert post(server, "/api/rules/topup", {"name": "other", "credits": 5})[0] == 200
+    assert credits(server) == {"quiet": 3, "other": 9}
+    assert post(server, "/api/rules/topup", {"name": "other", "credits": CREDIT_MAX - 9})[0] == 200
+    assert credits(server) == {"quiet": 3, "other": CREDIT_MAX}  # up to the card's limit
     status, answer = post(server, "/api/rules/topup", {"name": "quiet", "credits": CREDIT_MAX})
-    assert status == 409 and str(CREDIT_MAX) in answer["error"] and credits(server) == {"quiet": 8}
+    assert status == 409 and str(CREDIT_MAX) in answer["error"]
+    assert credits(server) == {"quiet": 3, "other": CREDIT_MAX}
     assert post(server, "/api/rules/topup", {"name": "nope", "credits": 1})[0] == 409
     assert post(server, "/api/rules/topup", {"name": "quiet", "credits": 0})[0] == 400
     assert post(server, "/api/disarm", {})[0] == 200
-    assert credits(server) == {"quiet": 0}
-    assert post(server, "/api/rules/rearm", {"names": ["quiet"]})[0] == 200
-    assert credits(server) == {"quiet": 3}  # what it is configured with
-    assert post(server, "/api/disarm", {})[0] == 200
+    assert post(server, "/api/rules/rearm", {"names": ["other"]})[0] == 200
+    assert credits(server) == {"quiet": 0, "other": 4}  # what it is configured with
     assert post(server, "/api/rules/rearm", {})[0] == 200  # every rule
-    assert credits(server) == {"quiet": 3}
+    assert credits(server) == {"quiet": 3, "other": 4}
     assert post(server, "/api/rules/rearm", {"names": ["nope"]})[0] == 409
     for names in ([], "quiet", [1]):
         assert post(server, "/api/rules/rearm", {"names": names})[0] == 400
 
 
+def test_the_source_stays_with_who_set_the_rules(server: Server) -> None:
+    assert post(server, "/api/strategy", {"on": False})[0] == 200
+    assert live(server)["source"] == "strategy"  # its rules, disarmed
+    assert put(server, "/api/rules", {"rules": rules_of(QUIET)})[0] == 200
+    assert live(server)["source"] == "fixed"
+    assert post(server, "/api/strategy", {"on": True})[0] == 200
+    assert live(server)["source"] == "strategy"
+
+
+def test_no_rules_and_an_empty_re_arm() -> None:
+    rt = Runtime(Config(seed=3))
+    rt.controller.image = None
+    ticket = rt.submit(GetRules())
+    rt.run(0.002)
+    view = ticket.wait()
+    assert isinstance(view, RulesView) and view.source == "none" and view.rules is None
+    rt.submit(SetStrategy(False))
+    rt.submit(ApplyRules(RuleSet.from_dict(rules_of(QUIET))))
+    ticket = rt.submit(Rearm(()))
+    rt.run(0.002)
+    with pytest.raises(ConsoleError, match="name a rule"):
+        ticket.wait()
+
+
+def test_get_rules_answers_while_the_runtime_is_stopped(server: Server) -> None:
+    runtime(server).stop()
+    try:
+        status, answer = call(server, "GET", "/api/rules")
+        assert status == 409 and isinstance(answer, dict) and answer["error"]
+    finally:
+        runtime(server).start(10)
+
+
 def test_the_globals_editor(server: Server) -> None:
     assert put(server, "/api/rules", {"rules": rules_of(QUIET)})[0] == 200
-    assert (
-        put(server, "/api/rules/globals", {"globals": {"arm_all": True, "poison_burst": 2}})[0]
-        == 200
-    )
+    assert put(server, "/api/rules/globals", {"globals": {"poison_burst": 2}})[0] == 200
     g = live(server)["rules"]["globals"]
     assert g["poison_burst"] == 2 and g["hb_timeout"] == runtime(server).watchdog
+    assert g["arm_all"] is True  # a field not named is kept
     assert [r["name"] for r in live(server)["rules"]["rules"]] == ["quiet"]  # rules kept
     status, answer = put(server, "/api/rules/globals", {"globals": {"hb_timeout": 10}})
     assert status == 409 and "heartbeat" in answer["problems"][0]["message"]
     assert live(server)["rules"]["globals"]["poison_burst"] == 2
-    assert put(server, "/api/rules/globals", {"globals": {"nope": 1}})[0] == 400
+    for bad in ({"nope": 1}, {}, "x", {"poison_burst": "two"}):
+        assert put(server, "/api/rules/globals", {"globals": bad})[0] == 400
 
 
 def test_put_only_for_the_rules_and_with_the_token(server: Server) -> None:

@@ -28,7 +28,7 @@ import sys
 import threading
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import cast
@@ -189,7 +189,11 @@ def command_for(path: str, body: dict[str, object]) -> Command:
     if path == "/api/rules/validate":
         return ValidateRules(_rules(body.get("rules")))
     if path == "/api/rules/globals":
-        return SetGlobals(_rules({"globals": body.get("globals")}).globals)
+        given = body.get("globals")
+        if not isinstance(given, dict) or not given:
+            raise BadRequest("globals must be an object naming the fields to change")
+        parsed = asdict(_rules({"globals": given}).globals)  # checks names and types
+        return SetGlobals(tuple((k, parsed[k]) for k in given))
     if path == "/api/rules/rearm":
         names = body.get("names")
         if names is not None and not (
@@ -289,8 +293,14 @@ def make_server(
             elif url.path == "/api/snapshot":
                 self._json(HTTPStatus.OK, console.runtime.snapshot().to_dict())
             elif url.path == "/api/rules":
-                view = console.runtime.submit(GetRules()).wait()
-                self._json(HTTPStatus.OK, cast(dict[str, object], _plain(view)))
+                try:
+                    view = console.runtime.submit(GetRules()).wait()
+                except ConsoleError as e:  # stopped, failed, or between two in a restart
+                    self._json(HTTPStatus.CONFLICT, {"error": str(e)})
+                except TimeoutError:
+                    self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "the runtime is busy"})
+                else:
+                    self._json(HTTPStatus.OK, cast(dict[str, object], _plain(view)))
             elif url.path in ("/api/capture", "/api/capture.pcap"):
                 self._capture(url.path, parse_qs(url.query))
             else:

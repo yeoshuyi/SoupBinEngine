@@ -137,9 +137,10 @@ class TopUp:
 
 @dataclass(frozen=True)
 class SetGlobals:
-    """The live rules with new globals, checked and applied as any rule set is."""
+    """The live rules with some globals changed (the rest kept), checked and applied as any
+    rule set is."""
 
-    globals: Globals
+    changes: tuple[tuple[str, int | bool], ...]
 
 
 @dataclass(frozen=True)
@@ -428,6 +429,7 @@ class Runtime:
         )
         self.runner = Runner(self.lifter, self.controller, self.framers, self.card)
         self.strategy_on = True
+        self.rules_source = "strategy"  # until a fixed set is applied
         self.heartbeat_on = True
         self.heartbeats = 0
         self.counters: Counter[Reason] = Counter()
@@ -645,14 +647,16 @@ class Runtime:
         elif isinstance(cmd, ApplyRules):
             return self._apply_rules(cmd.rules)
         elif isinstance(cmd, SetGlobals):
-            return self._apply_rules(
-                replace(self._editable("change the globals"), globals=cmd.globals)
-            )
+            live = self._editable("change the globals")
+            changed = RuleSet.from_dict(
+                {"globals": {**asdict(live.globals), **dict(cmd.changes)}}
+            ).globals
+            return self._apply_rules(replace(live, globals=changed))
         elif isinstance(cmd, ValidateRules):
             rules, problems = self._checked(cmd.rules)
             return Proposal(tuple(problems), tuple(diff(self._live(), rules)))
         elif isinstance(cmd, GetRules):
-            source = "none" if self._live() is None else "strategy" if self.strategy_on else "fixed"
+            source = "none" if self._live() is None else self.rules_source
             return RulesView(source, self._live(), tuple(self.controller.rule_stats()))
         elif isinstance(cmd, Rearm):
             live = self._editable("re-arm")
@@ -660,6 +664,8 @@ class Runtime:
             unknown = sorted(set(cmd.names or ()) - known)
             if unknown:
                 raise ConsoleError(f"no rule {', '.join(unknown)}")
+            if cmd.names == ():
+                raise ConsoleError("name a rule to re-arm, or none for all")
             self.controller.rearm(cmd.names)
             self._log(f"re-armed {', '.join(cmd.names) if cmd.names else 'every rule'}")
         elif isinstance(cmd, TopUp):
@@ -736,6 +742,7 @@ class Runtime:
             return problems
         self.controller.apply(compile_image(rules, self.framers))
         self.strategy_on = False
+        self.rules_source = "fixed"
         self._log(f"applied {len(rules.rules)} rules; strategy off")
         return problems
 
@@ -753,6 +760,7 @@ class Runtime:
                 reasons = "; ".join(p.message for p in why) or "no book has a two-sided market"
                 raise ConsoleError(f"the strategy's rules were refused: {reasons}")
             self.strategy_on = True
+            self.rules_source = "strategy"  # until a fixed set is applied
             image = self.controller.image
             assert image is not None
             for i, rule in enumerate(image.ruleset.rules):  # a new budget, only where it trades

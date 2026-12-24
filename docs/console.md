@@ -60,7 +60,14 @@ The editor works on the rule set as JSON, in the format `t2tctl` reads ([format]
 - **Apply** makes the set live in one bank swap and turns the strategy off. A set with problems
   is refused and nothing changes; the page shows the validator's reasons.
 - **Globals** is a form of the live set's globals. Applying it applies the live rules with the
-  new globals, checked like any set.
+  new globals, checked like any set. The API changes only the globals it is given.
+
+The diff matches rules by name. A rule moved to another place in the list shows no change, but
+it takes another of the card's entries, so it starts again with its configured credits.
+
+`GET /api/rules` says where the live set came from: `strategy` (its rules, also once it is
+switched off and they are disarmed), `fixed` (a set applied through the editor or the API) or
+`none`.
 
 A set without a watchdog (`hb_timeout` 0) gets the runtime's, since the runtime is the heartbeat.
 
@@ -127,7 +134,7 @@ GETs answer JSON. POSTs take a JSON object and answer `{"ok": true, "result": ..
 | `GET /api/rules` | | The live rule set: `{"source": "strategy" \| "fixed" \| "none", "rules", "stats"}`, with each rule's credits, triggers, committed and poisoned counts |
 | `PUT /api/rules` (or `POST`) | `{"rules": <rule set JSON>}` | Applies a fixed rule set ([format](t2tctl.md)); 409 with its `problems` if refused |
 | `POST /api/rules/validate` | `{"rules": ...}` | Checks a set without applying it: `{"problems", "changes"}` against the live set |
-| `PUT /api/rules/globals` | `{"globals": {...}}` | The live fixed set with new globals |
+| `PUT /api/rules/globals` (or `POST`) | `{"globals": {...}}` | The live fixed set with the named globals changed; the others are kept |
 | `POST /api/rules/rearm` | `{"names"?: [...]}` | Gives rules (all, without `names`) their configured credits |
 | `POST /api/rules/topup` | `{"name", "credits"}` | Adds credits to a rule |
 | `POST /api/reset` | `{"seed", "executor": "model" \| "host"}` | A new runtime. The old one carries on if the new one cannot be built, and a restart is refused while KILL is set. Snapshot versions carry on from the old runtime's, so the stream follows across it |

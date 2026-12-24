@@ -229,3 +229,23 @@ def test_a_full_collection_is_timed() -> None:
     gc.collect()
     assert GcPauses.longest_ns > 0
     assert gc.callbacks.count(GcPauses._on_gc) == 1
+
+
+def _row(source: str, direction: str, t: int, layers: dict[str, dict[str, str]]) -> Row:
+    named = tuple(Layer(n, tuple(f.items())) for n, f in layers.items())
+    return Row(0, t, source, direction, "x", "", "", (), named, b"")
+
+
+def test_an_order_is_timed_once_from_one_source() -> None:
+    """In netns mode each frame has a cable row and the daemon's wire row, and a retransmission
+    repeats an order on the wire: one order is one sample, all from the venue's one clock."""
+    from sw.apps.t2tctl.host import Send
+
+    lat = Latency({"T1": Send(10, 1_000, 2_000, 7)}, source="wire")
+    feed = {"MoldUDP64": {"sequence": "10", "messages": "1"}}
+    order = {"OUCH enter_order": {"order_token": "T1"}}
+    lat.on_row(_row("cable", "to_card", 500, feed))
+    lat.on_row(_row("wire", "to_card", 600, feed))
+    for source, t in (("cable", 3000), ("wire", 3100), ("wire", 3900)):  # the last: resent
+        lat.on_row(_row(source, "from_card", t, order))
+    assert [(o.to_host_ns, o.decide_ns, o.to_wire_ns) for o in lat.orders] == [(400, 1000, 1100)]

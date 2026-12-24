@@ -17,7 +17,7 @@ from __future__ import annotations
 import gc
 import time
 from collections import OrderedDict, deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, MutableMapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -104,8 +104,13 @@ class OrderTime:
 class Latency:
     """Latency samples from the trigger's log and the capture's times."""
 
-    def __init__(self, sends: Mapping[str, Send] | None = None) -> None:
+    def __init__(
+        self, sends: MutableMapping[str, Send] | None = None, source: str = "cable"
+    ) -> None:
         self.sends = sends  # the host executor's, when it is the one sending
+        # The capture rows the times come from: one source, so one clock and one row per frame.
+        # A netns venue has a cable row and the daemon's wire row of each frame.
+        self.source = source
         self.orders: deque[OrderTime] = deque(maxlen=KEEP)
         self.fire: deque[int] = deque(maxlen=KEEP)  # ns from ingress start to the fire
         self.order_out: deque[int] = deque(maxlen=KEEP)  # to the order frame's last beat
@@ -115,8 +120,8 @@ class Latency:
         self._waiting: deque[LogRecord] = deque(maxlen=WAITING)
 
     def on_row(self, row: Row) -> None:
-        """A cable or wire row: note when feed messages came to the card and orders left it."""
-        if row.source not in ("cable", "wire") or row.bad:
+        """A row of the source: note when feed messages came to the card and orders left it."""
+        if row.source != self.source or row.bad:
             return
         layers = {la.name: dict(la.fields) for la in row.layers}
         if row.direction == "from_card":
@@ -136,12 +141,14 @@ class Latency:
 
     def _time_order(self, at: int, layers: dict[str, dict[str, str]]) -> None:
         enter = layers.get("OUCH enter_order")
-        send = (
-            self.sends.get(enter.get("order_token", "").strip()) if enter and self.sends else None
-        )
+        if enter is None or self.sends is None:
+            return
+        token = enter.get("order_token", "").strip()
+        send = self.sends.get(token)
         feed = self._feed.get(send.sequence) if send else None
         if send is None or feed is None:
             return
+        del self.sends[token]  # timed once: a retransmission of the order is not a new one
         self.orders.append(
             OrderTime(
                 at,

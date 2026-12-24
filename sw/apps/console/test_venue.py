@@ -194,3 +194,46 @@ def test_the_daemon_venue_reports_the_cable_models_crc_errors(
         assert venue.partner_rx_crc_errors() == (2, "the cable model")
     finally:
         venue.close()
+
+
+def test_closing_the_hw_venue_lets_go_of_the_card(tmp_path: Path) -> None:
+    """The bus holds the card's vfio group, which the kernel lets one process open at a time:
+    a restart's new venue could not open it otherwise."""
+    daemon = Daemon(tmp_path)
+    bus = MockNic(flows=2)
+    closed: list[bool] = []
+    bus.close = lambda: closed.append(True)  # type: ignore[attr-defined]
+    venue = HwVenue(daemon.path, PROFILE, Nic(bus), depth=3)
+    venue.close()
+    daemon.stop()
+    assert closed == [True]
+
+
+def test_a_hw_venue_that_cannot_start_lets_go_of_the_card(tmp_path: Path) -> None:
+    bus = MockNic(flows=2)
+    closed: list[bool] = []
+    bus.close = lambda: closed.append(True)  # type: ignore[attr-defined]
+    with pytest.raises(OSError):
+        HwVenue(str(tmp_path / "no-daemon.sock"), PROFILE, Nic(bus), depth=3)
+    assert closed == [True]
+
+
+def test_the_hw_venue_does_not_sleep_while_frames_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A step sleeps only with the card's ring empty: a waiting feed frame is read at once."""
+    daemon = Daemon(tmp_path)
+    venue = HwVenue(daemon.path, PROFILE, Nic(MockNic(flows=2)), depth=3)
+    slept: list[float] = []
+    monkeypatch.setattr("sw.apps.console.venue.time.sleep", slept.append)
+    try:
+        venue._next_poll = venue._t + 10**12  # no poll due
+        monkeypatch.setattr(venue.nic, "rx_waiting", lambda port: 1)
+        venue.step()
+        assert slept == []
+        monkeypatch.setattr(venue.nic, "rx_waiting", lambda port: 0)
+        venue.step()
+        assert slept == [0.001]
+    finally:
+        venue.close()
+        daemon.stop()

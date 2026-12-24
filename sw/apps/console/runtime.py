@@ -370,22 +370,28 @@ class _Share:
 STEP_PHASES = ("commands", "exchange", "capture", "card rx", "books", "sessions", "card", "publish")
 
 
+def check_config(c: Config) -> None:
+    """Raise ConsoleError if a runtime could not run with `c`, before anything is opened: a
+    restart checks this before it stops the runtime it would replace."""
+    if c.mode is not Mode.MOCK and not c.exchange:
+        raise ConsoleError(f"{c.mode.value} mode needs the exchange daemon's control socket")
+    if c.mode is Mode.HW:
+        if c.executor is ExecutorKind.CARD:
+            raise ConsoleError("the card executor needs the trigger RTL")
+        if c.executor is ExecutorKind.MODEL:
+            raise ConsoleError("the model executor needs the card model: use host in hw mode")
+    elif c.executor is ExecutorKind.CARD:
+        raise ConsoleError("the card executor needs hw mode")
+    if len(c.accounts) != len({s.partition for s in c.instruments}):
+        raise ConsoleError("one account per partition")
+    if c.watchdog_ms <= c.heartbeat_ms:
+        raise ConsoleError("the watchdog must be longer than the heartbeat period")
+
+
 class Runtime:
     def __init__(self, config: Config | None = None) -> None:
         self.config = c = config or Config()
-        if c.mode is not Mode.MOCK and not c.exchange:
-            raise ConsoleError(f"{c.mode.value} mode needs the exchange daemon's control socket")
-        if c.mode is Mode.HW:
-            if c.executor is ExecutorKind.CARD:
-                raise ConsoleError("the card executor needs the trigger RTL")
-            if c.executor is ExecutorKind.MODEL:
-                raise ConsoleError("the model executor needs the card model: use host in hw mode")
-        elif c.executor is ExecutorKind.CARD:
-            raise ConsoleError("the card executor needs hw mode")
-        if len(c.accounts) != len({s.partition for s in c.instruments}):
-            raise ConsoleError("one account per partition")
-        if c.watchdog_ms <= c.heartbeat_ms:
-            raise ConsoleError("the watchdog must be longer than the heartbeat period")
+        check_config(c)
         specs = list(c.instruments)
         t2t_on = c.executor is ExecutorKind.MODEL
         self.venue: Venue
@@ -397,7 +403,12 @@ class Runtime:
             self.venue = LabVenue(lab, players)
         elif c.mode is Mode.HW:  # the same daemon, with the card on the far end of a fibre
             try:
-                nic = Nic(XdmaBus.open(c.pci_address or None, dma_regions=DMA_REGIONS))
+                bus = XdmaBus.open(c.pci_address or None, dma_regions=DMA_REGIONS)
+                try:
+                    nic = Nic(bus)
+                except BaseException:  # the venue owns the bus once it has it, not before
+                    bus.close()
+                    raise
                 self.venue = HwVenue(c.exchange, Profile(), nic, c.depth)
             except (OSError, ValueError, ControlError, BusError, NicError) as e:
                 raise ConsoleError(f"the card at {c.pci_address or 'the first slot'}: {e}") from e
@@ -426,7 +437,8 @@ class Runtime:
         self._feed = ipaddress.IPv4Address(p.feed_group).packed + p.feed_udp_port.to_bytes(2, "big")
         self.capture = Capture(p.feed_udp_port)
         self.cable_frames = 0
-        self.latency = Latency()
+        # the lab's cable model has the only rows in mock mode; the daemon stamps the wire otherwise
+        self.latency = Latency(source="cable" if c.mode is Mode.MOCK else "wire")
         self._setting_up = True  # waits while setting up let the lab run
         self.shares: list[_Share] = []
         # the lab's exchange is new, but the daemon's has seen the tokens of earlier runs today
@@ -718,7 +730,10 @@ class Runtime:
         if len(s.orders) > self._orders_seen[flow]:
             new = islice(s.orders.values(), self._orders_seen[flow], None)
             fired = self.host.fired if self.host is not None else set()
-            self._open_fires[flow].update(o.token for o in new if o.by_trigger or o.token in fired)
+            for o in new:
+                if o.by_trigger or o.token in fired:
+                    self._open_fires[flow].add(o.token)
+                    fired.discard(o.token)  # seen: the set holds only orders not yet looked at
             self._orders_seen[flow] = len(s.orders)
         ended = {t for t in self._open_fires[flow] if s.orders[t].status in ENDED}
         if ended:

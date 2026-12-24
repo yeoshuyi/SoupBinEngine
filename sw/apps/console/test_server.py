@@ -246,6 +246,13 @@ def test_hw_mode_needs_a_daemon_the_host_executor_and_the_wall_clock() -> None:
         prepare([*local, "--pci", "0000:01:00.0"])
 
 
+def test_the_budget_period_is_a_finite_count_of_seconds() -> None:
+    local = ["--host", "127.0.0.1", "--port", "0", "--mock"]
+    for bad in ("-1", "nan", "inf"):
+        with pytest.raises(ConsoleError, match="--budget-period"):
+            prepare([*local, "--budget-period", bad])
+
+
 def test_the_token_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CONSOLE_TOKEN", "from-env")
     for argv, token in ((["--port", "0"], "from-env"), (["--port", "0", "--token", "arg"], "arg")):
@@ -519,3 +526,21 @@ def test_a_netns_restart_lets_go_before_it_builds_and_survives_a_failure(
     assert second.calls == ["follow 5", "start"] and console.runtime is cast(Runtime, second)
     console.close()
     assert second.calls[-1] == "close"
+
+
+def test_a_hw_restart_with_an_executor_hw_mode_cannot_run_leaves_the_old_one_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The model executor needs the card model, which hw mode has not: refused before the old
+    runtime lets go of anything."""
+    from sw.apps.console import server as server_module
+    from sw.apps.console.runtime import ExecutorKind, Mode
+
+    FakeRuntime.made = []
+    monkeypatch.setattr(server_module, "Runtime", FakeRuntime)
+    console = Console(Config(mode=Mode.HW, exchange="/x", executor=ExecutorKind.HOST), 1.0, "/x")
+    first = FakeRuntime.made[0]
+    with pytest.raises(ConsoleError, match="model executor needs the card model"):
+        console.reset(2, ExecutorKind.MODEL)
+    assert first.calls == ["start"] and len(FakeRuntime.made) == 1
+    assert console.runtime is cast(Runtime, first)

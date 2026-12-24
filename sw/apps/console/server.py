@@ -21,6 +21,7 @@ import argparse
 import hmac
 import ipaddress
 import json
+import math
 import os
 import secrets
 import shutil
@@ -69,6 +70,7 @@ from .runtime import (
     TopUp,
     Unkill,
     ValidateRules,
+    check_config,
 )
 
 DEFAULT_PORT = 8410
@@ -262,8 +264,10 @@ class Console:
 
     def _reset_daemon(self, old: Runtime, config: Config) -> None:
         """The daemon keeps each account to one session, and in netns mode has one TAP: the old
-        runtime lets go of them before the new one takes them. If the new one cannot start,
-        nothing runs, and the page shows the old one stopped with the reason."""
+        runtime lets go of them before the new one takes them. A config no runtime could run is
+        refused first, with the old one still running; if the new one fails after that, nothing
+        runs, and the page shows the old one stopped with the reason."""
+        check_config(config)
         old.stop()
         if old.controller.t2t.killed:
             old.start(self.speed)
@@ -594,7 +598,7 @@ def prepare(
     config = Config(mode=mode, executor=ExecutorKind(args.executor), seed=args.seed,
                     exchange=exchange if mode is not Mode.MOCK else "",
                     pci_address=args.pci or "", budget_period_s=args.budget_period)  # fmt: skip
-    if args.budget_period < 0:
+    if not math.isfinite(args.budget_period) or args.budget_period < 0:
         raise ConsoleError("--budget-period is seconds, 0 or more")
     console = Console(config, args.speed, exchange)
     token = args.token or os.environ.get(TOKEN_ENV) or secrets.token_urlsafe(16)

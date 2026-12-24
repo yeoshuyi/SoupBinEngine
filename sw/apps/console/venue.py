@@ -337,7 +337,12 @@ class HwVenue(_DaemonSide):
         depth: int,
         clock: Callable[[], int] = time.time_ns,
     ) -> None:
-        self.control = ControlClient(path)
+        self.nic = nic  # its bus holds the card's vfio group: close() lets go of it
+        try:
+            self.control = ControlClient(path)
+        except BaseException:
+            self._let_go_of_the_card()
+            raise
         self.captured: list[Captured] = []
         try:
             self._attach(profile, nic, depth, clock)
@@ -350,8 +355,8 @@ class HwVenue(_DaemonSide):
         self._t = max(self._t, self.clock())
         if self._t >= self._next_poll:
             self.poll()
-        else:
-            time.sleep(WAIT_S)  # the runtime reads the card's rings after each step
+        elif not self.nic.rx_waiting(0):  # frames waiting: the runtime reads them at once
+            time.sleep(WAIT_S)
         fills, self._fills = self._fills, []
         return fills
 
@@ -365,3 +370,9 @@ class HwVenue(_DaemonSide):
 
     def close(self) -> None:
         self.control.close()
+        self._let_go_of_the_card()
+
+    def _let_go_of_the_card(self) -> None:
+        close = getattr(self.nic.bus, "close", None)  # a real card's bus; a model has none
+        if close is not None:
+            close()

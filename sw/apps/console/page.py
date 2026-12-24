@@ -312,6 +312,11 @@ function linkState(text, cls) { $("link").textContent = text; $("link").classNam
 function draw(snap) {
   last = snap;
   $("mode").textContent = MODE[snap.mode] || snap.mode;
+  const card = $("reset_executor").options[0];  // the card model: hw mode has none to run
+  if (card.disabled !== (snap.mode === "hw")) {
+    card.disabled = snap.mode === "hw";
+    if (card.disabled) $("reset_executor").value = "host";
+  }
   $("executor").textContent = EXECUTOR[snap.executor] || snap.executor;
   $("time").textContent = seconds(snap.t_ns);
   $("killed").hidden = !snap.killed; $("unkill").hidden = !snap.killed;
@@ -510,7 +515,9 @@ function axisY(g, w, h, top, pad, max) {
 function drawOrderLatency(L, mode) {
   const o = L.orders, S = L.order_ns;
   $("ol_label").textContent = o.length ? `${S.total.count} orders timed` : "";
-  $("ol_how").textContent = mode === "hw"
+  $("ol_how").textContent = mode === "netns"
+    ? "Measured for each order on the wall clock, the same clock at both ends: from the feed packet's kernel timestamp as the daemon sends it into the TAP to the order's as it comes back. The card is the model behind the TAP, so the legs time the host's software, not a card."
+    : mode === "hw"
     ? "Measured for each order on the exchange host's clock, the same clock at both ends: from the feed packet's kernel timestamp as it leaves the X520 to the order's kernel timestamp as it arrives back. Feed to host is the fibre, the card's receive path, the DMA ring and the host's poll of it. Host decision is the trigger model deciding on the host. Order to wire is the order session, the card's send path and the fibre."
     : "Modelled time: the lab steps 1 ms at a time, so the legs are whole steps. Each order the host executor sends is timed from its feed packet on the cable to the order on the cable.";
   if (!o.length) $("ol_how").textContent += " No order has been timed yet: only orders the host executor sends are, once the exchange's copy of both frames is in.";
@@ -531,7 +538,7 @@ function drawOrderLatency(L, mode) {
   });
   g.fillStyle = "#5d6976"; g.textAlign = "left"; g.textBaseline = "alphabetic";
   const first = AXIS + 2 + (n - o.length) * bw;  // under the oldest bar, if clear of "now"
-  if (o.length && first < w - 130) g.fillText(new Date(o[0].at_ns / 1e6).toLocaleTimeString(), first, h - 5);
+  if (o.length && first < w - 130) g.fillText(new Date(o[0].at_ns / 1e6).toISOString().slice(11, 19) + " UTC", first, h - 5);
   g.textAlign = "right"; g.fillText("now", w - 6, h - 5);
 
   [g, w, h] = sized("ol_hist");

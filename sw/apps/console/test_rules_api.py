@@ -102,7 +102,7 @@ def test_apply_shows_the_set_live_and_a_refusal_changes_nothing(server: Server) 
 
 
 def test_top_up_and_re_arm_reach_only_the_rule_named(server: Server) -> None:
-    other = {**QUIET, "name": "other", "credits": 4}
+    other = {**QUIET, "name": "other", "order_book_id": 9, "credits": 4}
     assert put(server, "/api/rules", {"rules": rules_of(QUIET, other)})[0] == 200
     assert post(server, "/api/rules/topup", {"name": "other", "credits": 5})[0] == 200
     assert credits(server) == {"quiet": 3, "other": 9}

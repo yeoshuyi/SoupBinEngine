@@ -142,6 +142,7 @@ def validate(rules: RuleSet, card: Card) -> list[Problem]:
     for name in sorted({n for n in names if names.count(n) > 1}):
         problems.append(Problem(name, "the name is used twice"))
     modes: dict[int, str] = {}
+    taken: dict[tuple[int, str], str] = {}  # (book, type): the first rule that takes it
     for r in rules.rules:
 
         def bad(message: str, r: Rule = r) -> None:
@@ -165,6 +166,15 @@ def validate(rules: RuleSet, card: Card) -> list[Problem]:
             bad(f"mode must be one of {', '.join(MODES)}")
         elif modes.setdefault(r.flow, r.mode) != r.mode:
             bad(f"flow {r.flow} is {modes[r.flow]}: one mode per flow")
+        # the card fires the first entry for the book whose rule takes the message's type
+        for t in sorted(
+            {t for t in r.types if taken.setdefault((r.order_book_id, t), r.name) != r.name}
+        ):
+            first, book = taken[(r.order_book_id, t)], r.order_book_id
+            bad(
+                f"rule {first} comes first on book {book} for type {t},"
+                f" so this rule never fires on {t}"
+            )
         if r.flow not in card.flows_up:
             bad(f"flow {r.flow} is not up on the card")
         o = r.order

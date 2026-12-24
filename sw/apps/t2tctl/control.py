@@ -9,7 +9,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from sw.book.market import MarketBook, Update
-from sw.hal.t2t import LogRecord, Reason, T2t, T2tError, Table
+from sw.hal.t2t import CamEntry, LogRecord, Reason, T2t, T2tError, Table, check_cam
+from sw.hal.t2t import Rule as RuleRow
 
 from .image import Image, global_words
 
@@ -52,6 +53,9 @@ class Controller:
             raise T2tError(f"{len(image.entries)} rules; this block holds {capacity}")
         if any(flow >= t.flows for flow in image.headers):
             raise T2tError(f"a rule's flow is beyond this block's {t.flows} flows")
+        cam = [CamEntry.from_words(e.cam) for e in image.entries]
+        types = [RuleRow.from_words(e.rule).type_mask for e in image.entries]
+        check_cam(cam, types, t.cam_entries)  # before any rule is disarmed
         writes = global_words(image.ruleset.globals)
         kept = {
             i
@@ -75,12 +79,10 @@ class Controller:
                     j, configured = before[r.name]
                     now = left[j] if j in left else t.credit(j)
                     spent[i] = max(0, configured - now)
-        for i in range(t.cam_entries):
-            e = image.entries[i] if i < len(image.entries) else None
-            t.write_row(Table.CAM, i, e.cam if e else [0, 0])
-            if e:
-                t.write_row(Table.RULES, i, e.rule)
-                t.write_row(Table.TEMPLATES, i, e.template)
+        t.write_cam(cam, types)
+        for i, e in enumerate(image.entries):
+            t.write_row(Table.RULES, i, e.rule)
+            t.write_row(Table.TEMPLATES, i, e.template)
         for flow, header in image.headers.items():
             t.write_row(Table.HEADERS, flow, header)
         for flow in range(t.flows):

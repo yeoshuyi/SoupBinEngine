@@ -93,6 +93,11 @@ For each message of a feed frame on the feed port, the block does the following:
 2. **Tap.** It reads the Order Book ID of an `A`, `E`, `C`, `D` or `P` message, and compares it
    with the active CAM. The lowest valid entry with that ID whose rule takes the message type is
    the match. Other messages, and books not in the CAM, are not triggers.
+   In RTL the CAM is `obid_cam` (`rtl/l3_infra`): 64 register entries, each a `cam_entry` that
+   compares the ID's bytes in the cycle they arrive, so the match is known one cycle after the
+   last one, with no RAM read on the way. The message type comes first, so the entries whose
+   rule takes it are known by then (`take`), and the lowest matching entry gives the flow and
+   template slot. The entries are banked in registers and swap with the other tables.
 3. **The risk gate.** The first gate that applies stops the trigger, in this order (`GATES` in
    the model; the contract for the RTL's `risk_gate`):
 

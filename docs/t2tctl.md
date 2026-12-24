@@ -41,6 +41,8 @@ Rules are tried in order. The first one whose types take a message is the one th
 - field ranges, the globals against their register fields included;
 - unique names;
 - one mode per flow;
+- no two rules for one book that take the same type: the first one would always take it, so
+  the second could never fire on it (`T2t.write_cam` refuses such a CAM image too);
 - the rule count against the CAM and template slots;
 - that each rule's flow is up on the card (owned, session open);
 - the order limits;

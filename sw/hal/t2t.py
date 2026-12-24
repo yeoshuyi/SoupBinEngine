@@ -222,6 +222,25 @@ def word(register: str, **fields: int) -> int:
     return out
 
 
+def check_cam(entries: Sequence[CamEntry | None], type_masks: Sequence[int], rows: int) -> None:
+    """Raise T2tError if the image does not fit `rows`, or if a later valid entry for a book
+    takes a message type an earlier one takes: the card fires the first, so it never would."""
+    if len(entries) > rows or len(type_masks) != len(entries):
+        raise T2tError(f"the CAM has {rows} rows, each with a type mask")
+    first: dict[tuple[int, int], int] = {}  # (book, type bit): the row that takes it
+    for row, (e, types) in enumerate(zip(entries, type_masks, strict=True)):
+        if e is None or not e.valid:
+            continue
+        for bit in range(types.bit_length()):
+            if types >> bit & 1:
+                earlier = first.setdefault((e.order_book_id, bit), row)
+                if earlier != row:
+                    raise T2tError(
+                        f"Order Book ID {e.order_book_id}: rows {earlier} and {row}"
+                        " take the same type"
+                    )
+
+
 class T2t:
     """The block over any CsrBus: the card over PCIe or JTAG, or MockNic(t2t=True)."""
 
@@ -253,6 +272,17 @@ class T2t:
         if self.regs.read_field("tbl_status", "range_error"):
             self._clear_range_error()
             raise T2tError(f"table {table.name} row {row}: the card refused the write")
+
+    def write_cam(self, entries: Sequence[CamEntry | None], type_masks: Sequence[int]) -> None:
+        """The whole CAM into the shadow bank: entries[i] in row i (None, or past the end, an
+        empty row), its rule taking the message types in type_masks[i]. The card fires the first
+        valid entry for a book whose rule takes the message's type, so a later entry for the same
+        book that takes one of the same types could never fire on it: such an image is refused
+        before any row is written."""
+        check_cam(entries, type_masks, self.cam_entries)
+        for row in range(self.cam_entries):
+            e = entries[row] if row < len(entries) else None
+            self.write_row(Table.CAM, row, e.words() if e else [0, 0])
 
     def _check_row(self, table: Table, row: int) -> None:
         if not 0 <= row < self.rows(table):

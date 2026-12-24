@@ -245,6 +245,7 @@ class Console:
                 mode=self.config.mode, executor=executor, seed=seed,
                 instruments=self.config.instruments, accounts=self.config.accounts,
                 exchange=self.config.exchange, pci_address=self.config.pci_address,
+                budget_period_s=self.config.budget_period_s,
             )  # fmt: skip
             if config.mode is not Mode.MOCK:
                 self._reset_daemon(old, config)
@@ -554,6 +555,11 @@ def prepare(
     )  # fmt: skip
     parser.add_argument("--executor", choices=["model", "host"], default="model")
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument(
+        "--budget-period", type=float, default=60.0, metavar="S",
+        help="the strategy's budget of orders per book comes back every S seconds (0: once per "
+        "trading phase)",
+    )  # fmt: skip
     parser.add_argument("--speed", type=float, default=1.0, help="model time per real time")
     args = parser.parse_args(argv)
     if args.self_test:
@@ -587,7 +593,9 @@ def prepare(
         raise ConsoleError("--pci is the card's address: it goes with --hw")
     config = Config(mode=mode, executor=ExecutorKind(args.executor), seed=args.seed,
                     exchange=exchange if mode is not Mode.MOCK else "",
-                    pci_address=args.pci or "")  # fmt: skip
+                    pci_address=args.pci or "", budget_period_s=args.budget_period)  # fmt: skip
+    if args.budget_period < 0:
+        raise ConsoleError("--budget-period is seconds, 0 or more")
     console = Console(config, args.speed, exchange)
     token = args.token or os.environ.get(TOKEN_ENV) or secrets.token_urlsafe(16)
     try:

@@ -47,6 +47,7 @@ class HostExecutor:
         self.block = MockT2t(flows, self._owned, self._send, now, link=lambda: [True, True])
         self.controller = Controller(T2t(_Window(self.block)))
         self.sent = 0
+        self.fired: set[str] = set()  # the tokens of the orders the block sent, not typed ones
 
     def on_frame(self, frame: bytes) -> None:
         """A frame the host received; only the feed's go to the block."""
@@ -61,12 +62,13 @@ class HostExecutor:
         if poison:
             return True, 0
         m = ouch.decode(frame[TCP_PAYLOAD_AT + SOUPBIN_HEADER :])
-        self.sessions[flow].enter(
+        order = self.sessions[flow].enter(
             m.number("order_book_id"),
             m.text("side"),
             m.number("quantity"),
             m.number("price"),
             m.number("time_in_force"),
         )
+        self.fired.add(order.token)
         self.sent += 1
         return False, 0

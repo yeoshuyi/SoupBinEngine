@@ -192,7 +192,9 @@ kernel's TCP/UDP stack, which is a more realistic counterparty than the lab's us
 - `bot`, `order`, `cancel` and `mid` drive the players. Rates, quantities and prices are held
   to the ranges the console takes, and checked before the engine books an order, so the feed
   can always carry what is booked;
-- `poll`: the exchange's ladders, the bots, every fill and the wire frames, each list from a
+- `poll`: the exchange's ladders with `feed_seq`, the last feed message they include (null while
+  some messages wait to be sent), so a host book is compared with them only when it has applied the
+  same messages; the bots, every fill and the wire frames, each list from a
   cursor the caller keeps, with the cursors for the next call. It is what a console attached to
   the daemon reads every few milliseconds. A cursor that fell out of the ring says how many items
   it missed. With a capture, the answer also has `iface`: the capture interface's name and its

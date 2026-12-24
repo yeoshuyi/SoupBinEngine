@@ -153,6 +153,26 @@ def test_the_hw_venue_reads_the_daemon_with_nothing_cabled(tmp_path: Path) -> No
         daemon.stop()
 
 
+def test_the_hw_venue_drops_the_frames_the_card_held_before_the_replay(tmp_path: Path) -> None:
+    """The card's ring fills while no console reads it: frames older than the replay would come
+    before the live feed with a gap between, which disarms the rules."""
+    daemon = Daemon(tmp_path)
+    card = MockNic(flows=2)
+    venue = HwVenue(daemon.path, PROFILE, Nic(card), depth=3)
+    try:
+        stale = bytes(64)
+        for _ in range(3):
+            card.arrive(0, stale)
+        assert venue.nic.rx_waiting(0) == 3
+        list(venue.replay())
+        assert venue.nic.rx_waiting(0) == 0
+        card.arrive(0, stale)  # what comes after the replay is the live feed: kept
+        assert len(venue.nic.receive(0)) == 1
+    finally:
+        venue.close()
+        daemon.stop()
+
+
 def test_the_hw_venue_reports_the_partner_figure_the_daemon_gives(tmp_path: Path) -> None:
     daemon = Daemon(tmp_path)
     venue = HwVenue(daemon.path, PROFILE, Nic(MockNic(flows=2)), depth=3)

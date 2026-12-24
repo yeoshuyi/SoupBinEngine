@@ -281,6 +281,22 @@ def test_a_poll_gives_the_books_the_bots_and_every_fill_from_its_cursor(daemon: 
     c.close()
 
 
+def test_a_poll_names_the_feed_sequence_its_ladders_stand_at(daemon: Daemon) -> None:
+    """A host book compared with the ladders must be at the same message: the poll says which."""
+    c = daemon.client()
+    c.call("order", order_book_id=7, side="S", quantity=3, price=1001)
+    for _ in range(100):  # the daemon's next step sends what the order put on the feed
+        p = c.call("poll", depth=1)
+        status = c.call("status")
+        if p["feed_seq"] is not None and p["feed_seq"] == status["feed"]["next_sequence"] - 1:
+            break
+        time.sleep(0.01)
+    else:
+        raise AssertionError(f"the poll never stood at the feed's last message: {p['feed_seq']}")
+    assert p["books"]["7"]["S"] == [[1001, 3, 1]]
+    c.close()
+
+
 def test_a_poll_with_a_capture_reports_the_interface_crc_errors(
     daemon: Daemon, tmp_path: Path
 ) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import replace
 
 import pytest
@@ -28,6 +29,7 @@ from sw.apps.console.runtime import (
 from sw.apps.console.venue import LabVenue
 from sw.apps.t2tctl.image import Card
 from sw.apps.t2tctl.ruleset import Globals, Order, Rule, RuleSet
+from sw.apps.t2tsession.session import OrderSession
 from sw.hal.csr import BusError
 from sw.hal.t2t import Reason
 from sw.hal.xdma import XdmaBus
@@ -61,9 +63,9 @@ def cheap_offers(rt: Runtime, n: int, book: int = 7) -> int:
     return committed(rt) - before
 
 
-def quiet(seed: int = 3, executor: ExecutorKind = ExecutorKind.MODEL) -> Runtime:
+def quiet(seed: int = 3, executor: ExecutorKind = ExecutorKind.MODEL, **config: float) -> Runtime:
     """A runtime with only the market maker on, so the only cheap offers are the test's."""
-    rt = Runtime(Config(executor=executor, seed=seed))
+    rt = Runtime(Config(executor=executor, seed=seed, **config))  # type: ignore[arg-type]
     for bot in ("SELLER", "NOISE", "TAKER"):
         rt.submit(SetBot(bot, enabled=False))
     rt.run(2)
@@ -350,8 +352,11 @@ def test_a_stopped_runtime_refuses_commands_and_a_successor_keeps_counting() -> 
         after.stop()
 
 
-def test_finished_trigger_orders_are_reported_done_so_a_cap_does_not_stick() -> None:
-    rt = Runtime(Config(seed=3))
+@pytest.mark.parametrize("executor", [ExecutorKind.MODEL, ExecutorKind.HOST])
+def test_finished_trigger_orders_are_reported_done_so_a_cap_does_not_stick(
+    executor: ExecutorKind,
+) -> None:
+    rt = Runtime(Config(executor=executor, seed=3))
     rt.submit(SetBot("SELLER", enabled=False))
     rt.run(1)
     lift = Rule("lift", 7, Order("B", 1, 999, IOC), types="A", sides="S", price_max=999, credits=3)
@@ -366,8 +371,9 @@ def test_finished_trigger_orders_are_reported_done_so_a_cap_does_not_stick() -> 
     assert rt.controller.t2t.outstanding(0) == 0
 
 
-def test_a_host_order_ending_is_not_reported_as_the_triggers() -> None:
-    rt = Runtime(Config(seed=3))
+@pytest.mark.parametrize("executor", [ExecutorKind.MODEL, ExecutorKind.HOST])
+def test_a_host_order_ending_is_not_reported_as_the_triggers(executor: ExecutorKind) -> None:
+    rt = Runtime(Config(executor=executor, seed=3))
     rt.submit(SetBot("SELLER", enabled=False))
     rt.run(1)
     rest = Rule("rest", 7, Order("B", 1, 1, 0), types="A", sides="S", price_max=999, credits=1)
@@ -392,3 +398,95 @@ def test_hw_mode_wraps_a_card_that_will_not_open(monkeypatch: pytest.MonkeyPatch
                 mode=Mode.HW, executor=ExecutorKind.HOST, exchange="/x", pci_address="0000:01:00.0"
             )
         )
+
+
+@pytest.mark.parametrize("executor", [ExecutorKind.MODEL, ExecutorKind.HOST])
+def test_a_spent_budget_comes_back_each_period(executor: ExecutorKind) -> None:
+    rt = quiet(executor=executor, orders_per_book=1, budget_period_s=5.0)
+    assert cheap_offers(rt, 2) == 1  # the book's one order, then nothing
+    rt.run(5)
+    assert cheap_offers(rt, 2) == 1  # a new period, a new budget
+
+
+def test_a_disarm_holds_the_budget_until_the_strategy_is_switched_back_on() -> None:
+    rt = quiet(orders_per_book=1, budget_period_s=5.0)
+    assert cheap_offers(rt, 1) == 1
+    rt.submit(DisarmAll())
+    rt.run(6)
+    assert cheap_offers(rt, 1) == 0  # the period passed: a disarm is not undone by it
+    assert any("budget refill held" in text for _, text in rt.snapshot().actions)
+    rt.submit(SetStrategy(False))
+    rt.submit(SetStrategy(True))  # the strategy's rules are re-armed by switching it back on
+    rt.run(0.1)
+    assert cheap_offers(rt, 1) == 1
+    rt.run(5)
+    assert cheap_offers(rt, 1) == 1  # and the refills carry on
+
+
+def test_no_budget_period_keeps_the_budget_per_trading_phase() -> None:
+    rt = quiet(orders_per_book=1, budget_period_s=0.0)
+    assert cheap_offers(rt, 1) == 1
+    rt.run(6)
+    assert cheap_offers(rt, 1) == 0
+
+
+def test_slow_logins_do_not_set_off_the_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On the wire the logins take longer than the heartbeat timeout; nothing kicks meanwhile."""
+    login = OrderSession.login
+
+    def slow(self: OrderSession, *args: object, **kwargs: object) -> None:
+        login(self, *args, **kwargs)  # type: ignore[arg-type]
+        end = self.client.now() + 0.6  # longer than the 500 ms watchdog
+        while self.client.now() < end:
+            pass
+
+    monkeypatch.setattr(OrderSession, "login", slow)
+    rt = Runtime(Config(seed=3))
+    rt.run(1)
+    assert [e.reason for e in rt.controller.events] == []
+
+
+def daemon_like(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch, seq: Callable[[], int | None]
+) -> None:
+    """The lab venue, read as the daemon is: ladders from a poll that stood at feed `seq()`."""
+    monkeypatch.setattr(rt.venue, "modelled", False)
+    monkeypatch.setattr(rt.venue, "ladder_seq", seq)
+
+
+def applied(rt: Runtime) -> int:
+    expected = rt.market.sequencer.expected
+    assert expected is not None
+    return expected - 1
+
+
+def test_books_are_judged_only_where_the_host_stands_at_the_ladders_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rt = quiet()
+    daemon_like(rt, monkeypatch, lambda: applied(rt) + 3)  # the poll is ahead of the host
+    rt.step()
+    assert rt.book_checks == 0
+    daemon_like(rt, monkeypatch, lambda: applied(rt))
+    rt.step()
+    assert (rt.book_checks, rt.book_mismatches) == (2, 0)  # both books, once per poll
+    rt.step()
+    assert rt.book_checks == 2
+
+
+def test_a_book_that_differs_at_the_same_message_is_a_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rt = quiet()
+    daemon_like(rt, monkeypatch, lambda: applied(rt))
+    depth = rt.venue.depth
+    monkeypatch.setattr(
+        rt.venue,
+        "depth",
+        lambda obid, side: depth(obid, side)[1:] if obid == 7 else depth(obid, side),
+    )
+    rt.step()
+    assert (rt.book_checks, rt.book_mismatches) == (2, 1)
+    rt.run(0.05)  # until the next snapshot
+    assert [b.match for b in rt.snapshot().books] == [False, True]
+    assert any("differs from the exchange's" in text for _, text in rt.snapshot().actions)

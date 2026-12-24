@@ -54,6 +54,11 @@ class Publisher:
     def next_sequence(self) -> int:
         return self._sent + 1
 
+    @property
+    def sent_all(self) -> bool:
+        """Every message is in a packet: the books stand at `next_sequence - 1`."""
+        return not self._pending
+
     def _add(self, now_ns: int, name: str, values: dict[str, Value]) -> None:
         second = now_ns // NS_PER_SECOND
         if second != self._second:

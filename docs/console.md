@@ -247,7 +247,7 @@ refused ones too.
 | `ValidateRules(rules)` | The checks `ApplyRules` runs, without applying: a `Proposal` of problems and changes against the live set. |
 | `GetRules` | The live set, where it came from, and each rule's counts. |
 | `Rearm(names)`, `TopUp(name, credits)`, `SetGlobals(globals)` | Credits and globals of a fixed set; refused while the strategy owns the rules. |
-| `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. Off disarms every rule, so nothing trades at a limit the strategy no longer moves. On puts its rules back at once, from the current books and with a new budget, in place of any fixed set; a book not in continuous trading stays disarmed until it is. If the rules are refused (a flow down, no two-sided book), the strategy stays off, the rules on the block stay as they were, and the command fails with the reasons. |
+| `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. Off disarms every rule, so nothing trades at a limit the strategy no longer moves. On puts its rules back at once, from the current books and with a new budget, in place of any fixed set; a book not in continuous trading stays disarmed until it is. The budget (20 orders per book) also comes back every `--budget-period` seconds (60 by default; 0 keeps it to one per trading phase), so the card keeps trading a book that never leaves continuous trading at no more than that rate. A disarm, by the card (watchdog, feed gap, poison limit) or by `DisarmAll`, holds the refills until the strategy is switched off and on again. If the rules are refused (a flow down, no two-sided book), the strategy stays off, the rules on the block stay as they were, and the command fails with the reasons. |
 | `SetBot(name, enabled, rate_hz)` | Switches a bot, or changes its rate. A refused command changes nothing. |
 | `PlayerOrder(...)` | A manual order from the other player, entered at the exchange. |
 | `SessionOrder(partition, ...)`, `SessionCancel` | An order of our own through a partition's session, through the card when it owns the connection. |
@@ -309,9 +309,15 @@ runs on, so the daemon needs no TAP, only the capture on that interface:
 ```bash
 sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve \
     --control /run/soupbin/exch.sock --capture ens16f0
-python -m sw.apps.console --hw --exchange unix:/run/soupbin/exch.sock \
-    --pci 0000:01:00.0 --executor host
+sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m sw.apps.console --hw \
+    --exchange unix:/run/soupbin/exch.sock --pci 0000:01:00.0 --executor host
 ```
+
+The console runs as root here. A guest without a virtual IOMMU binds the card in vfio no-IOMMU
+mode, and the kernel opens a no-IOMMU group only for a process with `CAP_SYS_RAWIO`. Pass the
+token through the environment (`sudo` drops it otherwise); on the command line `ps` would show it. The card's receive ring fills while nothing
+reads it, so `rx_drops` counts every frame received between the image load and the console's
+start. `tests/hw/console_soak.py` checks the drops after the runtime starts draining.
 
 `--pci` is optional: without it the first card is opened. The runtime sends and receives through
 the card's rings over PCIe, and polls the daemon every 20 ms as in netns mode; the console runs

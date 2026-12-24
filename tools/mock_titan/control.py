@@ -311,6 +311,9 @@ class ControlServer:
                 str(i): {side: b.depth(side)[:depth] for side in "BS"}
                 for i, b in ex.engine.books.items()
             },
+            # the last feed message the ladders include; None while some wait to be sent, as
+            # then no packet boundary the host could stop at matches them
+            "feed_seq": ex.publisher.next_sequence - 1 if ex.publisher.sent_all else None,
             "fills": [asdict(f) for f in taken_fills],
             "fills_next": fills_next,
             "fills_lost": fills_lost,

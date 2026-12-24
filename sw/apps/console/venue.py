@@ -103,6 +103,11 @@ class Venue(Protocol):
         """The partner's receive CRC errors, and where the figure comes from."""
         ...
 
+    def ladder_seq(self) -> int | None:
+        """The last feed message `depth` includes, or None if that is not known. A modelled venue
+        is read at the same instant as the host book, so it never needs it."""
+        ...
+
     def replay(self) -> Iterator[Packet]:
         """The feed from its first message, for a host book that joins late."""
         ...
@@ -171,6 +176,9 @@ class LabVenue:
 
     def partner_rx_crc_errors(self) -> tuple[int | None, str]:
         return self.cable.stats.rx_crc_errors, "the cable model"
+
+    def ladder_seq(self) -> int | None:
+        return None
 
     def close(self) -> None:
         pass
@@ -257,6 +265,10 @@ class _DaemonSide:
             yield Packet(r["session"], at, messages)
             at += len(messages)
 
+    def ladder_seq(self) -> int | None:
+        seq = self._last.get("feed_seq")
+        return seq if isinstance(seq, int) else None
+
     def partner_rx_crc_errors(self) -> tuple[int | None, str]:
         iface = self._last.get("iface")
         if not iface:
@@ -342,6 +354,14 @@ class HwVenue(_DaemonSide):
             time.sleep(WAIT_S)  # the runtime reads the card's rings after each step
         fills, self._fills = self._fills, []
         return fills
+
+    def replay(self) -> Iterator[Packet]:
+        """The card's ring filled while no console read it, and the frames it dropped since make
+        a gap between those and the live feed: a gap disarms the rules. They go before the replay,
+        which covers what they held, so the block's feed starts at the first live frame."""
+        while self.nic.receive(0):
+            pass
+        return super().replay()
 
     def close(self) -> None:
         self.control.close()

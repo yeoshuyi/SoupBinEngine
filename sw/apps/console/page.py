@@ -37,6 +37,7 @@ PAGE = """<!DOCTYPE html>
   #cap_rows tr { cursor: pointer; } #cap_rows tr.picked { background: #e8eef8; }
   #cap_rows td { white-space: nowrap; } #cap_rows td.summary { white-space: normal; }
   pre { font-size: 12px; margin: .3rem 0; }
+  textarea { width: 100%; font: 12px ui-monospace, monospace; box-sizing: border-box; }
   .log { max-height: 12rem; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 12px; }
 </style>
 </head>
@@ -57,7 +58,10 @@ PAGE = """<!DOCTYPE html>
 <div class="grid">
 <section><h2>Trades</h2><table id="trades"></table></section>
 <section><h2>Sessions</h2><table id="sessions"></table>
-  <h2>Rules</h2><table id="rules"></table><p id="counters" class="mono muted"></p></section>
+  <h2>Rules <span id="r_source" class="muted"></span></h2><table id="rules"></table><p id="counters" class="mono muted"></p>
+  <p><select id="r_name"></select> <button id="r_rearm">Re-arm</button>
+  <input id="r_credits" type="number" min="1" max="255" value="10"> <button id="r_topup">Top up</button>
+  <button id="r_rearm_all">Re-arm all</button></p></section>
 </div>
 <div class="grid">
 <section><h2>Send an order</h2>
@@ -71,6 +75,14 @@ PAGE = """<!DOCTYPE html>
   rules on <select id="reset_executor"><option value="model">card model</option><option value="host">host</option></select>
   <button id="reset">Restart</button></p></section>
 </div>
+<section><h2>Edit rules</h2>
+  <p class="muted">The rule set as JSON. Applying it turns the strategy off.</p>
+  <textarea id="r_text" rows="14" spellcheck="false"></textarea>
+  <p><button id="r_load">Load live</button> <button id="r_validate">Validate</button> <button id="r_apply">Apply</button></p>
+  <div id="r_result"></div>
+  <h3>Globals</h3><table id="r_globals"></table>
+  <p><button id="g_apply">Apply globals</button></p>
+</section>
 <section><h2>Capture</h2>
   <p><select id="c_protocol"><option value="">any protocol</option><option>itch</option><option>ouch</option><option>soupbintcp</option><option>mold</option><option>tcp</option><option>udp</option><option>arp</option><option>other</option></select>
   <select id="c_direction"><option value="">any direction</option><option value="to_card">to card</option><option value="from_card">from card</option><option value="to_host">to host</option></select>
@@ -145,6 +157,9 @@ function draw(snap) {
     cell(tr, r.stopped.map(([k, v]) => `${k} ${v}`).join(", "), "muted");
   }
   if (!snap.rules.length) cell(rt.insertRow(), "no rules", "muted");
+  $("r_source").textContent = snap.rules.length ? (snap.strategy ? "(set by the strategy)" : "(a fixed set)") : "";
+  const names = snap.rules.map(r => r.name), pick = $("r_name");
+  if ([...pick.options].map(o => o.value).join() !== names.join()) pick.replaceChildren(...names.map(n => new Option(n, n)));
   $("counters").textContent = snap.counters.map(([k, v]) => `${k} ${v}`).join("   ");
 
   drawBots(snap.bots);
@@ -246,6 +261,87 @@ $("o_send").onclick = () => {
   const book = last && last.books.find(b => b.order_book_id === o.order_book_id);
   return post("/api/order", {...o, partition: book ? book.partition : 0});
 };
+
+// Rules editor: the live set is loaded on request, so typing is never overwritten.
+const GLOBAL_TIPS = {hb_timeout: "cycles; the runtime fills it when 0", bucket_period: "cycles per token; 0 is off",
+  poison_period: "cycles per poison", max_outstanding: "per flow; 0 is no cap", max_quantity: "per order; 0 is no limit",
+  max_notional: "quantity times price; 0 is no limit", disarm_ports: "bit mask", deadline_margin: "cycles"};
+
+function showProposal(proposal, applied) {
+  const d = $("r_result"); d.replaceChildren();
+  const line = (text, cls) => { const p = document.createElement("div"); p.textContent = text; if (cls) p.className = cls; d.appendChild(p); };
+  if (proposal.problems.length) {
+    line(applied ? "Refused:" : "Problems:", "bad");
+    for (const p of proposal.problems) line(`${p.rule || "the set"}: ${p.message}`, "bad");
+  } else line(applied ? "Applied." : "No problems.", "good");
+  for (const c of proposal.changes || []) {
+    line(c.change === "changed" ? `${c.rule} ${c.field}: ${JSON.stringify(c.old)} to ${JSON.stringify(c.new)}` : `${c.rule}: ${c.change}`, "mono");
+  }
+}
+
+function drawGlobals(globals) {
+  const t = $("r_globals"); t.replaceChildren();
+  for (const [k, v] of Object.entries(globals)) {
+    const tr = t.insertRow(); cell(tr, k.replaceAll("_", " "));
+    const input = document.createElement("input"); input.id = "g_" + k;
+    if (typeof v === "boolean") { input.type = "checkbox"; input.checked = v; } else { input.type = "number"; input.min = "0"; input.value = v; }
+    tr.insertCell().appendChild(input); cell(tr, GLOBAL_TIPS[k] || "", "muted");
+  }
+}
+
+function editedRules() {
+  try { return JSON.parse($("r_text").value); }
+  catch (e) { showProposal({problems: [{rule: "", message: `not JSON: ${e.message}`}], changes: []}); return null; }
+}
+
+// One request of the editor's: the answer, or null after showing what went wrong.
+async function rulesCall(method, path, body) {
+  try {
+    const init = {method, headers: {"X-Token": token, "Content-Type": "application/json"}};
+    if (body !== undefined) init.body = JSON.stringify(body);
+    const r = await fetch(path, init);
+    const answer = await r.json().catch(() => ({error: r.statusText}));
+    if (answer.problems) { showProposal({problems: answer.problems, changes: []}, true); return null; }
+    if (!r.ok) { $("error").textContent = answer.error || r.statusText; return null; }
+    $("error").textContent = "";
+    return answer;
+  } catch (e) { $("error").textContent = `the console did not answer: ${e.message}`; return null; }
+}
+
+async function loadLive() {
+  const view = await rulesCall("GET", "/api/rules");
+  if (!view) return false;
+  const rules = view.rules || {rules: [], globals: {}};
+  $("r_text").value = JSON.stringify(rules, null, 2);
+  drawGlobals(rules.globals);
+  return true;
+}
+
+$("r_load").onclick = async () => { if (await loadLive()) $("r_result").replaceChildren(); };
+$("r_validate").onclick = async () => {
+  const rules = editedRules(); if (!rules) return;
+  const answer = await rulesCall("POST", "/api/rules/validate", {rules});
+  if (answer) showProposal(answer.result, false);
+};
+$("r_apply").onclick = async () => {
+  const rules = editedRules(); if (!rules) return;
+  if (!confirm("Apply this rule set? The strategy turns off.")) return;
+  if (await rulesCall("PUT", "/api/rules", {rules})) { await loadLive(); showProposal({problems: [], changes: []}, true); }
+};
+$("g_apply").onclick = async () => {
+  const globals = {};
+  for (const input of $("r_globals").querySelectorAll("input")) {
+    const name = input.id.substring(2);
+    if (input.type !== "checkbox" && input.value.trim() === "") {
+      showProposal({problems: [{rule: "", message: `globals: ${name} is empty`}], changes: []}, true); return;
+    }
+    globals[name] = input.type === "checkbox" ? input.checked : Number(input.value);
+  }
+  if (await rulesCall("PUT", "/api/rules/globals", {globals})) { await loadLive(); showProposal({problems: [], changes: []}, true); }
+};
+$("r_rearm").onclick = () => post("/api/rules/rearm", {names: [$("r_name").value]});
+$("r_rearm_all").onclick = () => post("/api/rules/rearm", {});
+$("r_topup").onclick = () => post("/api/rules/topup", {name: $("r_name").value, credits: Number($("r_credits").value)});
 
 // Capture: polled by cursor, so it never holds more than the rows on screen.
 const DIRECTION = {to_card: "to card", from_card: "from card", to_host: "to host"};

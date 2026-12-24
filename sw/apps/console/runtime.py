@@ -17,6 +17,7 @@ TAP cable in a network namespace (#116) and the card itself (#118).
 from __future__ import annotations
 
 import ipaddress
+import json
 import threading
 import time
 from collections import Counter, deque
@@ -25,6 +26,7 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 
 from sw.apps.console.capture import Capture
+from sw.apps.console.rules import Change, diff, problem_dict
 from sw.apps.t2tctl.control import CONTINUOUS, Controller, RuleStats
 from sw.apps.t2tctl.host import HostExecutor
 from sw.apps.t2tctl.image import Card, Problem, compile_image, validate
@@ -34,7 +36,7 @@ from sw.book.market import MarketBook, Update
 from sw.flow.tcp import Endpoint, TcpClient
 from sw.hal.flows import FlowTag
 from sw.hal.nic import RxFrame
-from sw.hal.t2t import Reason, T2t
+from sw.hal.t2t import CREDIT_MAX, Reason, T2t
 from sw.strategy.api import BboLifter, Book, Runner
 from tools.mock_titan.bots import MarketMaker, Noise, Players, Seller, Taker
 from tools.mock_titan.engine import DAY, Event, Fill, InstrumentSpec
@@ -107,6 +109,67 @@ class ApplyRules:
 
 
 @dataclass(frozen=True)
+class ValidateRules:
+    """Checks a rule set without applying it: the result is a `Proposal`."""
+
+    rules: RuleSet
+
+
+@dataclass(frozen=True)
+class GetRules:
+    """The live rule set and each rule's counts: the result is a `RulesView`."""
+
+
+@dataclass(frozen=True)
+class Rearm:
+    """Gives rules (every one, if `names` is None) their configured credits again."""
+
+    names: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class TopUp:
+    """Adds credits to one rule, on top of what it has left."""
+
+    name: str
+    credits: int
+
+
+@dataclass(frozen=True)
+class SetGlobals:
+    """The live rules with some globals changed (the rest kept), checked and applied as any
+    rule set is."""
+
+    changes: tuple[tuple[str, int | bool], ...]
+
+
+@dataclass(frozen=True)
+class Proposal:
+    problems: tuple[Problem, ...]
+    changes: tuple[Change, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "problems": [problem_dict(p) for p in self.problems],
+            "changes": [c.to_dict() for c in self.changes],
+        }
+
+
+@dataclass(frozen=True)
+class RulesView:
+    source: str  # "strategy", "fixed" or "none"
+    rules: RuleSet | None
+    stats: tuple[RuleStats, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "source": self.source,
+            "rules": None if self.rules is None else json.loads(self.rules.to_json()),
+            "stats": [asdict(s) for s in self.stats],
+        }
+
+
+@dataclass(frozen=True)
 class SetStrategy:
     on: bool
 
@@ -153,8 +216,8 @@ class SetHeartbeat:
 
 
 Command = (
-    Kill | Unkill | DisarmAll | ApplyRules | SetStrategy | SetBot | PlayerOrder | SessionOrder
-    | SessionCancel | SetHeartbeat
+    Kill | Unkill | DisarmAll | ApplyRules | ValidateRules | GetRules | Rearm | TopUp | SetGlobals
+    | SetStrategy | SetBot | PlayerOrder | SessionOrder | SessionCancel | SetHeartbeat
 )  # fmt: skip
 
 
@@ -366,6 +429,7 @@ class Runtime:
         )
         self.runner = Runner(self.lifter, self.controller, self.framers, self.card)
         self.strategy_on = True
+        self.rules_source = "strategy"  # until a fixed set is applied
         self.heartbeat_on = True
         self.heartbeats = 0
         self.counters: Counter[Reason] = Counter()
@@ -581,19 +645,40 @@ class Runtime:
             self.controller.disarm_all()
             self._log("disarmed all")
         elif isinstance(cmd, ApplyRules):
-            rules = cmd.rules
-            if not rules.globals.hb_timeout:  # the runtime is the heartbeat: keep its watchdog
-                rules = replace(rules, globals=replace(rules.globals, hb_timeout=self.watchdog))
-            problems: list[Problem] = validate(rules, self.card())
-            beat = self.config.heartbeat_ms * CARD_HZ // 1000
-            if rules.globals.hb_timeout <= beat:
-                problems.append(Problem("", "globals: hb_timeout is not longer than the heartbeat"))
-            if problems:
-                return problems
-            self.controller.apply(compile_image(rules, self.framers))
-            self.strategy_on = False
-            self._log(f"applied {len(cmd.rules.rules)} rules; strategy off")
-            return problems
+            return self._apply_rules(cmd.rules)
+        elif isinstance(cmd, SetGlobals):
+            live = self._editable("change the globals")
+            changed = RuleSet.from_dict(
+                {"globals": {**asdict(live.globals), **dict(cmd.changes)}}
+            ).globals
+            return self._apply_rules(replace(live, globals=changed))
+        elif isinstance(cmd, ValidateRules):
+            rules, problems = self._checked(cmd.rules)
+            return Proposal(tuple(problems), tuple(diff(self._live(), rules)))
+        elif isinstance(cmd, GetRules):
+            source = "none" if self._live() is None else self.rules_source
+            return RulesView(source, self._live(), tuple(self.controller.rule_stats()))
+        elif isinstance(cmd, Rearm):
+            live = self._editable("re-arm")
+            known = {r.name for r in live.rules}
+            unknown = sorted(set(cmd.names or ()) - known)
+            if unknown:
+                raise ConsoleError(f"no rule {', '.join(unknown)}")
+            if cmd.names == ():
+                raise ConsoleError("name a rule to re-arm, or none for all")
+            self.controller.rearm(cmd.names)
+            self._log(f"re-armed {', '.join(cmd.names) if cmd.names else 'every rule'}")
+        elif isinstance(cmd, TopUp):
+            live = self._editable("top up")
+            names = [r.name for r in live.rules]
+            if cmd.name not in names:
+                raise ConsoleError(f"no rule {cmd.name}")
+            i = names.index(cmd.name)
+            t2t = self.controller.t2t
+            if not 0 < cmd.credits <= CREDIT_MAX - t2t.credit(i):
+                raise ConsoleError(f"a rule holds at most {CREDIT_MAX} credits")
+            t2t.add_credit(i, cmd.credits)
+            self._log(f"topped up {cmd.name} by {cmd.credits}")
         elif isinstance(cmd, SetStrategy):
             self._set_strategy(cmd.on)
         elif isinstance(cmd, SetBot):
@@ -627,6 +712,40 @@ class Runtime:
             self._log(f"heartbeat {'on' if cmd.on else 'off'}")
         return None
 
+    def _live(self) -> RuleSet | None:
+        image = self.controller.image
+        return None if image is None else image.ruleset
+
+    def _editable(self, what: str) -> RuleSet:
+        """The live fixed rule set; ConsoleError if there is none, or the strategy owns them."""
+        if self.strategy_on:
+            raise ConsoleError(f"the strategy owns the rules: switch it off to {what}")
+        live = self._live()
+        if live is None:
+            raise ConsoleError("no rules are live")
+        return live
+
+    def _checked(self, rules: RuleSet) -> tuple[RuleSet, list[Problem]]:
+        """The set as it would be applied, and what stops it."""
+        if not rules.globals.hb_timeout:  # the runtime is the heartbeat: keep its watchdog
+            rules = replace(rules, globals=replace(rules.globals, hb_timeout=self.watchdog))
+        problems: list[Problem] = validate(rules, self.card())
+        beat = self.config.heartbeat_ms * CARD_HZ // 1000
+        if rules.globals.hb_timeout <= beat:
+            problems.append(Problem("", "globals: hb_timeout is not longer than the heartbeat"))
+        return rules, problems
+
+    def _apply_rules(self, proposed: RuleSet) -> list[Problem]:
+        """A set that fails validation changes nothing: the result is its problems."""
+        rules, problems = self._checked(proposed)
+        if problems:
+            return problems
+        self.controller.apply(compile_image(rules, self.framers))
+        self.strategy_on = False
+        self.rules_source = "fixed"
+        self._log(f"applied {len(rules.rules)} rules; strategy off")
+        return problems
+
     def _set_strategy(self, on: bool) -> None:
         """Off disarms every rule, so nothing trades at a limit the strategy no longer moves.
         On puts its rules back from the current books, with a new budget."""
@@ -641,6 +760,7 @@ class Runtime:
                 reasons = "; ".join(p.message for p in why) or "no book has a two-sided market"
                 raise ConsoleError(f"the strategy's rules were refused: {reasons}")
             self.strategy_on = True
+            self.rules_source = "strategy"  # until a fixed set is applied
             image = self.controller.image
             assert image is not None
             for i, rule in enumerate(image.ruleset.rules):  # a new budget, only where it trades

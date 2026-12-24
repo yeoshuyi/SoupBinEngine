@@ -47,7 +47,7 @@ verdict comes within a few cycles of the previous frame's could overwrite it.
 **The host** writes an entry's name, expected number and flags in the datapath clock. An entry
 can learn its expected number from its first packet. A write drops any change still pending for
 that entry, and clears its gap. A header compared in the same cycle as the write does not see
-that entry, and reports `UNKNOWN`.
+the entry written.
 
 **Tests.**
 - `tb/l4_proto/test_moldudp64_rx.py` sends 800 packets from the Python encoder

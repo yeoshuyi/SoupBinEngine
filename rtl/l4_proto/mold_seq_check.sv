@@ -19,7 +19,7 @@
 // change. A verdict must come before the next frame's header starts (pay_valid).
 // The host writes an entry (h_wr: name, expected, valid, learn: take expected from the first
 // packet) in this clock; a write drops a pending change to the same entry and clears its gap,
-// and a header compared in the cycle of a write does not see the entry written (UNKNOWN).
+// and a header compared in the cycle of a write does not see the entry written.
 // h_rd_idx reads an entry's expected number and flags a cycle later.
 // Parameters : S (session entries, 1..16)
 // Latency    : 2 cycles from hdr_valid to ev_valid
@@ -161,7 +161,7 @@ module mold_seq_check #(
             valid[h_idx]    <= h_valid;
             learn[h_idx]    <= h_learn;
             has_gap[h_idx]  <= 1'b0;
-            if (pend_idx == h_idx && !s1) pend <= 1'b0;  // (with s1, the event's own check)
+            if (pend_idx == h_idx && !s1) pend <= 1'b0;  // with s1, pend is gated where it is set
         end
         h_rd_expected <= expected[h_rd_idx];
         h_rd_valid    <= valid[h_rd_idx];

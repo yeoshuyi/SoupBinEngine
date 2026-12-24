@@ -1,0 +1,145 @@
+"""Tests of the console's telemetry: the view, latency from the log and the capture, sysfs, and
+the self-test."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from sw.apps.console import selftest
+from sw.apps.console.capture import Layer, Row
+from sw.apps.console.runtime import Config, GetTelemetry, Runtime, SetHeartbeat
+from sw.apps.console.server import Server
+from sw.apps.console.telemetry import Latency, Spread, ns, read_net_stat, read_pci
+from sw.apps.console.test_server import call, runtime, server
+from sw.hal.t2t import LogRecord, Reason
+
+__all__ = ["server"]  # the fixture
+
+
+def telemetry(rt: Runtime) -> dict[str, Any]:
+    ticket = rt.submit(GetTelemetry())
+    rt.step()
+    view = ticket.wait()
+    assert isinstance(view, dict)
+    return view
+
+
+def test_the_view_after_a_run_with_the_bots_and_rules() -> None:
+    rt = Runtime(Config(seed=3))
+    rt.run(5)
+    t = telemetry(rt)
+    assert t["mode"] == "mock" and t["modelled"]
+    assert t["card"]["ports"][0]["up"] and t["card"]["pll"]["qpll0_lock"]
+    assert t["card"]["sysmon"] is None and t["card"]["pcie"] is None
+    assert [f["session"] for f in t["flows"]] == ["CARD01", "CARD02"]
+    assert all(f["fpga"] for f in t["flows"])  # the card model owns both
+    committed = t["triggers"]["COMMITTED"]
+    assert committed > 0 and t["latency"]["fire_ns"]["count"] == committed
+    assert t["latency"]["wire_tick_to_trade_ns"]["count"] == committed  # every one matched
+    assert {c["rule"] for c in t["risk"]["credits"]} == {"lift-7", "lift-9"}
+    assert not t["risk"]["killed"] and t["risk"]["arm_all"]
+    assert t["risk"]["watchdog_age_ms"] < rt.config.heartbeat_ms + 2
+    ours = {p["name"]: p for p in t["exchange"]["participants"] if p["ours"]}
+    fills = sum(len(s.fills) for s in rt.sessions)
+    assert set(ours) == {"CARD01", "CARD02"} and sum(p["fills"] for p in ours.values()) == fills
+    orders = [o for s in t["sessions"] for o in s["orders"]]
+    assert orders and all(o["by_trigger"] for o in orders) and orders[0]["status"] == "done"
+    assert t["exchange"]["partner_rx_crc_errors"] == {"value": 0, "source": "the cable model"}
+
+
+def test_the_watchdog_age_grows_without_a_heartbeat() -> None:
+    rt = Runtime(Config(seed=3))
+    rt.run(0.5)
+    rt.submit(SetHeartbeat(False))
+    rt.run(0.3)
+    age = telemetry(rt)["risk"]["watchdog_age_ms"]
+    assert 300 <= age < 400
+
+
+def test_the_partner_crc_errors_are_the_cables() -> None:
+    rt = Runtime(Config(seed=3))
+    rt.run(0.2)
+    rt.lab.cable.stats.rx_crc_errors = 3  # as poisoned frames from the card would leave it
+    assert telemetry(rt)["exchange"]["partner_rx_crc_errors"]["value"] == 3
+
+
+def record(sequence: int, tcp_seq: int, reason: Reason = Reason.COMMITTED) -> LogRecord:
+    return LogRecord(reason, 0, 0, True, ord("A"), 7, sequence, 0, 15, 38, 3, 999, 1, tcp_seq, 0)
+
+
+def row(direction: str, layers: tuple[Layer, ...], t: int, bad: bool = False) -> Row:
+    return Row(1, t, "cable", direction, "x", "", "", (), layers, b"", bad)
+
+
+def feed(sequence: int, count: int, t: int) -> Row:
+    mold = Layer(
+        "MoldUDP64", (("session", "S"), ("sequence", str(sequence)), ("messages", str(count)))
+    )
+    return row("to_card", (mold,), t)
+
+
+def order(seq: int, t: int, payload: int = 60) -> Row:
+    return row("from_card", (Layer("TCP", (("seq", str(seq)), ("payload", str(payload)))),), t)
+
+
+def test_wire_latency_pairs_the_feed_packet_and_the_order_segment() -> None:
+    lat = Latency()
+    lat.on_records([record(12, 5000)])  # the log can be read before the rows come
+    lat.on_row(feed(10, 5, 1_000))  # carries 10 to 14
+    assert not lat.wire
+    lat.on_row(order(5000, 0, payload=0))  # a bare ACK is not the order
+    lat.on_row(order(5000, 4_000))
+    assert list(lat.wire) == [3_000]
+    assert list(lat.fire) == [ns(15)] and list(lat.order_out) == [ns(38)]
+    lat.on_records([record(13, 9000, Reason.RULE_MISS)])  # nothing went out
+    lat.on_row(order(9000, 5_000))
+    lat.on_records([record(20, 9500)])
+    lat.on_row(row("to_card", feed(20, 1, 6_000).layers, 6_000, bad=True))  # bad: not timed
+    lat.on_row(order(9500, 7_000))
+    assert list(lat.wire) == [3_000] and list(lat.fire) == [ns(15), ns(15)]  # timed in the card
+    view = lat.view(modelled=True)
+    assert view["modelled"] and view["wire_tick_to_trade_ns"] == {
+        "count": 1, "min": 3000, "p50": 3000, "p99": 3000, "max": 3000
+    }  # fmt: skip
+
+
+def test_spread() -> None:
+    assert Spread.of([]) is None
+    s = Spread.of(range(1000, 0, -1))
+    assert s == Spread(1000, 1, 501, 991, 1000)
+
+
+def test_sysfs_readers(tmp_path: Path) -> None:
+    card = tmp_path / "pci" / "0000:00:11.0"
+    card.mkdir(parents=True)
+    files = {"vendor": "0x10ee", "device": "0x9038", "current_link_speed": "8.0 GT/s PCIe",
+             "current_link_width": "4"}  # fmt: skip
+    for name, value in files.items():
+        (card / name).write_text(value + "\n")
+    (tmp_path / "drivers" / "vfio-pci").mkdir(parents=True)
+    (card / "driver").symlink_to(tmp_path / "drivers" / "vfio-pci")
+    pci = read_pci("0000:00:11.0", tmp_path / "pci")
+    assert pci is not None and pci["vendor"] == "0x10ee" and pci["current_link_width"] == "4"
+    assert pci["driver"] == "vfio-pci" and pci["max_link_speed"] is None
+    assert read_pci("0000:00:12.0", tmp_path / "pci") is None
+    stats = tmp_path / "net" / "ens16f0" / "statistics"
+    stats.mkdir(parents=True)
+    (stats / "rx_crc_errors").write_text("7\n")
+    assert read_net_stat("ens16f0", "rx_crc_errors", tmp_path / "net") == 7
+    assert read_net_stat("ens16f0", "rx_nothing", tmp_path / "net") is None
+
+
+def test_the_telemetry_endpoint(server: Server) -> None:
+    status, body = call(server, "GET", "/api/telemetry")
+    assert status == 200 and isinstance(body, dict) and body["modelled"]
+    assert call(server, "GET", "/api/telemetry", token=None)[0] == 403
+    runtime(server).stop()
+    try:
+        assert call(server, "GET", "/api/telemetry")[0] == 409
+    finally:
+        runtime(server).start(10)
+
+
+def test_the_self_test_passes() -> None:
+    assert selftest.run(seconds=3) == 0

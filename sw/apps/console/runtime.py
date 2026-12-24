@@ -27,6 +27,7 @@ from enum import Enum
 
 from sw.apps.console.capture import Capture
 from sw.apps.console.rules import Change, diff, problem_dict
+from sw.apps.console.telemetry import Latency, collect
 from sw.apps.t2tctl.control import CONTINUOUS, Controller, RuleStats
 from sw.apps.t2tctl.host import HostExecutor
 from sw.apps.t2tctl.image import Card, Problem, compile_image, validate
@@ -85,6 +86,8 @@ class Config:
     watchdog_ms: int = 500
     snapshot_every: int = 10  # steps
     depth: int = 5  # levels per side in a snapshot
+    pci_address: str = ""  # hw mode: the card's PCIe address, for its link in the telemetry
+    partner: str = "ens16f0"  # hw mode: the exchange's interface, for its receive errors
 
 
 # ---------------------------------------------------------------------------- commands
@@ -118,6 +121,11 @@ class ValidateRules:
     """Checks a rule set without applying it: the result is a `Proposal`."""
 
     rules: RuleSet
+
+
+@dataclass(frozen=True)
+class GetTelemetry:
+    """The telemetry view, as plain data."""
 
 
 @dataclass(frozen=True)
@@ -221,7 +229,8 @@ class SetHeartbeat:
 
 
 Command = (
-    Kill | Unkill | DisarmAll | ApplyRules | ValidateRules | GetRules | Rearm | TopUp | SetGlobals
+    Kill | Unkill | DisarmAll | ApplyRules | ValidateRules | GetRules | GetTelemetry | Rearm | TopUp
+    | SetGlobals
     | SetStrategy | SetBot | PlayerOrder | SessionOrder | SessionCancel | SetHeartbeat
 )  # fmt: skip
 
@@ -384,6 +393,7 @@ class Runtime:
         self._feed = ipaddress.IPv4Address(p.feed_group).packed + p.feed_udp_port.to_bytes(2, "big")
         self.capture = Capture(p.feed_udp_port)
         self.cable_frames = 0
+        self.latency = Latency()
         self._setting_up = True  # waits while setting up let the lab run
         self.shares: list[_Share] = []
         self.sessions: list[OrderSession] = []
@@ -437,6 +447,7 @@ class Runtime:
         self.rules_source = "strategy"  # until a fixed set is applied
         self.heartbeat_on = True
         self.heartbeats = 0
+        self.last_kick_ns = self.lab.t  # the runtime kicks the watchdog as it starts
         self.counters: Counter[Reason] = Counter()
         self.actions: deque[tuple[int, str]] = deque(maxlen=200)
         self.errors: deque[str] = deque(maxlen=50)
@@ -555,10 +566,13 @@ class Runtime:
             self._report_done(i, s)
         if self.heartbeat_on and self.lab.t >= self._next_beat:
             self.controller.t2t.kick()
+            self.last_kick_ns = self.lab.t
             self.heartbeats += 1
             self._next_beat = self.lab.t + self.config.heartbeat_ms * 1_000_000
-        for r in self.controller.drain():
+        records = self.controller.drain()
+        for r in records:
             self.counters[r.reason] += 1
+        self.latency.on_records(records)
         self._steps += 1
         if self._steps % self.config.snapshot_every == 0:
             self._publish()
@@ -581,7 +595,8 @@ class Runtime:
         card.cycles = max(card.cycles, self.cycles())  # the card's clock keeps up with time
         self.lab.step()
         for c in self.lab.captured:  # drained every step: the ring keeps the latest
-            self.capture.add(c.time_ns, "cable", c.direction.value, c.frame, c.bad_fcs)
+            row = self.capture.add(c.time_ns, "cable", c.direction.value, c.frame, c.bad_fcs)
+            self.latency.on_row(row)
         self.cable_frames += len(self.lab.captured)
         self.lab.captured.clear()
         while rx := self.lab.nic.receive(0):
@@ -675,6 +690,8 @@ class Runtime:
         elif isinstance(cmd, ValidateRules):
             rules, problems = self._checked(cmd.rules)
             return Proposal(tuple(problems), tuple(diff(self._live(), rules)))
+        elif isinstance(cmd, GetTelemetry):
+            return collect(self)
         elif isinstance(cmd, GetRules):
             source = "none" if self._live() is None else self.rules_source
             return RulesView(source, self._live(), tuple(self.controller.rule_stats()))

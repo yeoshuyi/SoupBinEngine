@@ -132,6 +132,9 @@ trades with itself however far the mid jumps. `enter` and `cancel` are orders ty
 under the owner `MANUAL`. A bot can't take that name, or the name of an account that logs in,
 since an owner name is one set of positions and replies.
 
+Each bot keeps `BotStats`: actions, orders, fills and the quantity traded. The console's
+telemetry shows them beside our own accounts, as the exchange's participants.
+
 Outside input (`set_mid`, manual orders, switching a bot) takes effect when it is called. To keep
 a run reproducible, call `step(now)` first, so the bot actions due before then have already run.
 

@@ -10,6 +10,7 @@ sessions, the books and the card's rules. `sw/apps/console/runtime.py` runs the 
 python -m sw.apps.console                         # mock mode, on this machine's Tailscale IPv4
 python -m sw.apps.console --host 127.0.0.1        # local only; reach it through an SSH tunnel
 python -m sw.apps.console --executor host --seed 7 --speed 2
+python -m sw.apps.console --mock --self-test      # check it all on localhost, then exit
 ```
 
 It prints the address to open, with an access token. The token is random unless the
@@ -46,8 +47,52 @@ shows:
 - the rules editor, described below;
 - an order form: as the other player at the exchange, or from our own session;
 - the bots, each with a switch and a rate, and a restart with a new seed or executor;
-- the capture, described below;
+- the telemetry and the capture, described below;
 - the exchange's checks, the console's log and the errors.
+
+## Telemetry
+
+`GET /api/telemetry` gathers one view in the runtime's thread, and the page polls it once a
+second while it is shown:
+- **Card:** the NIC's and the trigger's register map versions and geometry, the transceivers'
+  PLL, and each port's link (block lock, LOS, module, TX fault) and counters (receive drops,
+  oversize frames, bad transmits, preemptions), with the free and waiting ring slots. SYSMON
+  comes with the telemetry RTL (#117); in hw mode PCIe identity and link come from sysfs.
+- **Flows:** each order session's flow, and whether the card owns it.
+- **Our orders:** each session's latest orders, their status and whether the trigger sent them.
+- **Risk:** KILL, arm-all, the watchdog and the time since its last kick, the poison limiter,
+  each flow's token bucket and outstanding orders, each rule's credits, and the latest disarm
+  events from the trigger's log.
+- **Trigger outcomes:** the block's counters by reason.
+- **Latency:** from the trigger's log, the ingress frame's start to the fire and to the order
+  frame's last beat; and tick-to-trade on the wire, from the capture time of the feed packet
+  that carried the triggering message (by its MoldUDP64 sequence number) to that of the order
+  segment the card sent (by its TCP sequence number). Each shows min, median, p99 and max.
+- **Exchange:** its checks, each participant's orders, fills and traded quantity, ours marked,
+  and the partner's receive CRC errors.
+
+In mock mode the card and the timing are models, and the view says so (`"modelled": true`): the
+log's cycles come from the card model, and the lab steps a millisecond at a time, so the wire
+tick-to-trade is a whole number of steps. The partner's CRC errors there are the cable model's
+count of the poisoned frames it dropped. In hw mode they come from the partner interface's statistics.
+
+The card counts each committed order of a flow as outstanding until the host reports it done,
+and with `max_outstanding` set it stops firing at that count. The runtime reports each order
+the trigger sent as soon as it ends: done, rejected, or cut short on the line.
+
+## Self-test
+
+`--mock --self-test` runs a console of its own on 127.0.0.1 for 10 s of model time with the bots
+and the strategy's rules, then checks:
+- the page and the token;
+- the snapshot: sessions open, books matching, trades, no errors, clean exchange checks;
+- the stream's snapshot event;
+- the capture's rows and its pcap;
+- the rules: live, committing, and validating clean;
+- the telemetry: link up, commits, latency, our fills;
+- KILL set and cleared.
+
+It prints a line per check and exits 0 only if every one passes.
 
 ## Rules editor
 
@@ -131,6 +176,7 @@ GETs answer JSON. POSTs take a JSON object and answer `{"ok": true, "result": ..
 | `POST /api/player_order` | `{"order_book_id", "side", "quantity", "price", "time_in_force"?}` | An order from the other player |
 | `POST /api/order` | the same, with `"partition"` | An order of our own; the result is its token |
 | `POST /api/cancel` | `{"partition", "token"}` | Cancels one of ours |
+| `GET /api/telemetry` | | The telemetry view (above); 409 while the runtime is stopped |
 | `GET /api/rules` | | The live rule set: `{"source": "strategy" \| "fixed" \| "none", "rules", "stats"}`, with each rule's credits, triggers, committed and poisoned counts |
 | `PUT /api/rules` (or `POST`) | `{"rules": <rule set JSON>}` | Applies a fixed rule set ([format](t2tctl.md)); 409 with its `problems` if refused |
 | `POST /api/rules/validate` | `{"rules": ...}` | Checks a set without applying it: `{"problems", "changes"}` against the live set |
@@ -156,9 +202,10 @@ Errors:
 3. reads the port's receive ring once and routes each frame:
    - the feed goes to the host executor (if it runs the rules), then to the host's books;
    - each order session's segments go to its own TCP client, and ARP to all of them;
-4. polls the sessions and passes fills to the strategy;
+4. polls the sessions, passes fills to the strategy, and reports the trigger's ended orders
+   done;
 5. kicks the trigger's watchdog when a heartbeat is due;
-6. drains the trigger's log into the outcome counters.
+6. drains the trigger's log into the outcome counters and the latency samples.
 
 Only the owner thread touches the loop. Two sessions share port 0, and a client reading the ring
 would take the other's frames, so each client gets a share of the port (`PortIo`) that the
@@ -228,6 +275,10 @@ and checks the host's copies against the cable's. It also covers:
 - TCP reassembly: split packets, several in one segment, resent and overlapping segments, gaps
   and connections joined midway;
 - the ring, its numbering and filters, and the pcap file.
+
+`sw/apps/console/test_telemetry.py` checks the view after a run with the bots and rules (every
+commit timed on the wire too), the watchdog's age, the partner's CRC errors, the latency pairing,
+the sysfs readers, the endpoint, and the self-test.
 
 `sw/apps/console/test_rules_api.py` drives the rules editor's API: validation without a change,
 problems with their rule, the diff, applying and a refused apply, top-up and re-arm and their

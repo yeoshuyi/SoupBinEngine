@@ -95,6 +95,25 @@ class TapBridge:
         return moved
 
 
+class TapEnd:
+    """A TAP device as the far end of a `Cable`: the frames the card sends go to the kernel behind
+    the TAP (usually in another network namespace), and the kernel's frames come back."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+
+    def receive(self, frame: bytes) -> None:
+        os.write(self.fd, frame)
+
+    def take_frames(self) -> list[bytes]:
+        frames = []
+        while True:
+            try:
+                frames.append(os.read(self.fd, READ_BYTES))
+            except BlockingIOError:
+                return frames
+
+
 def serve(bridges: Sequence[TapBridge], stop: threading.Event, idle: float = 0.001) -> None:
     """Pump the bridges until `stop` is set, waiting on the host side when nothing moves."""
     fds = [b.fd for b in bridges]

@@ -6,6 +6,9 @@ Run it inside the namespace that holds the exchange's interface (`scripts/exch_n
 
 It binds the profile's exchange address, listens on a session port per partition, sends the feed
 to the profile's multicast group, runs the standard bots, and serves the control channel.
+`--capture IFACE` records every frame on the interface for the console's capture panel; `--tap
+NAME` hands the TAP device NAME (`exch_netns.sh up NAME --tap`) to the console that asks, which
+cables the card model to it.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from tools.mock_titan.control import ControlError, ControlServer
 from tools.mock_titan.engine import InstrumentSpec
 from tools.mock_titan.exchange import Account, Exchange
 from tools.mock_titan.kernel import KernelExchange
+from tools.mock_titan.wire import WireCapture
 
 SPECS = [InstrumentSpec(7, "SIMA", partition=0), InstrumentSpec(9, "SIMB", partition=1)]
 ACCOUNTS = [Account("CARD01", "pw", 0), Account("CARD02", "pw", 1)]  # the console's defaults
@@ -46,7 +50,8 @@ def serve(args: argparse.Namespace) -> int:
         kx.players.bots[name].enabled = False
     # the socket is 0600: its directory only needs to let its owner through
     os.makedirs(os.path.dirname(os.path.abspath(args.control)), mode=0o755, exist_ok=True)
-    control = ControlServer(kx, args.control, _owner())
+    capture = WireCapture(args.capture) if args.capture else None
+    control = ControlServer(kx, args.control, _owner(), capture, args.tap)
     stopping = False
 
     def stop(signum: int, frame: FrameType | None) -> None:
@@ -63,6 +68,8 @@ def serve(args: argparse.Namespace) -> int:
     finally:
         control.close()
         kx.close()
+        if capture is not None:
+            capture.close()
     return 0
 
 
@@ -75,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--seed", type=int, default=1)
     s.add_argument("--bots-off", nargs="*", default=[], choices=["MM", "TAKER", "NOISE", "SELLER"],
                    help="bots to start switched off")  # fmt: skip
+    s.add_argument("--capture", metavar="IFACE", help="record the frames on this interface")
+    s.add_argument("--tap", metavar="NAME", help="hand this TAP device to the console")
     args = parser.parse_args(argv)
     try:
         return serve(args)

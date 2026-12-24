@@ -45,19 +45,17 @@ def test_segments_match_scapy_and_parse_back() -> None:
 
 
 @pytest.mark.parametrize(
-    "fault", ["ip-options", "tcp-options", "ip-sum", "tcp-sum", "fragment", "udp", "short"]
+    "fault", ["ip-options", "ip-sum", "tcp-sum", "fragment", "udp", "short", "tcp-offset"]
 )
 def test_parse_refuses(fault: str) -> None:
     pkt = Ether(scapy_frame())
     if fault == "ip-options":
         pkt[IP].options = b"\x01\x01\x01\x00"
-    elif fault == "tcp-options":
-        pkt[TCP].options = [("NOP", None), ("NOP", None), ("NOP", None), ("NOP", None)]
     elif fault == "fragment":
         pkt[IP].flags, pkt[IP].frag = "MF", 0
     elif fault == "udp":
         pkt[IP].proto = 17
-    if fault in ("ip-options", "tcp-options", "fragment", "udp"):
+    if fault in ("ip-options", "fragment", "udp"):
         del pkt[IP].ihl, pkt[IP].len, pkt[IP].chksum, pkt[TCP].chksum, pkt[TCP].dataofs
     frame = bytearray(bytes(pkt))
     if fault == "ip-sum":
@@ -66,8 +64,21 @@ def test_parse_refuses(fault: str) -> None:
         frame[60] ^= 1
     if fault == "short":
         frame = frame[:40]
+    if fault == "tcp-offset":  # a header longer than the segment
+        short = Ether(scapy_frame(b""))
+        short[TCP].dataofs = 15
+        del short[TCP].chksum
+        frame = bytearray(bytes(short))
     with pytest.raises(FrameError):
         parse_segment(bytes(frame))
+
+
+def test_a_segment_with_tcp_options_parses_past_them() -> None:
+    # a kernel's SYN-ACK always carries the MSS option
+    pkt = Ether(scapy_frame())
+    pkt[TCP].options = [("MSS", 1460), ("NOP", None), ("NOP", None)]
+    del pkt[IP].len, pkt[IP].chksum, pkt[TCP].chksum, pkt[TCP].dataofs
+    assert parse_segment(bytes(pkt)) == SEG
 
 
 def test_arp_matches_scapy_and_parses_back() -> None:

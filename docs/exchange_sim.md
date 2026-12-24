@@ -192,6 +192,11 @@ kernel's TCP/UDP stack, which is a more realistic counterparty than the lab's us
 - `bot`, `order`, `cancel` and `mid` drive the players. Rates, quantities and prices are held
   to the ranges the console takes, and checked before the engine books an order, so the feed
   can always carry what is booked;
+- `poll`: the exchange's ladders, the bots, every fill and the wire frames, each list from a
+  cursor the caller keeps, with the cursors for the next call. It is what a console attached to
+  the daemon reads every few milliseconds. A cursor that fell out of the ring says how many items
+  it missed;
+- `tap`: the TAP device's file descriptor, passed with the answer (`SCM_RIGHTS`), see below;
 - `stop` ends the daemon.
 
 A Unix socket crosses network namespaces, so a console outside the daemon's namespace reaches it.
@@ -199,9 +204,9 @@ The socket is mode 0600, and the daemon hands it to the user who ran sudo.
 
 ### The namespace
 
-`scripts/exch_netns.sh up IFACE` moves the exchange's interface (`ens16f0`, a TAP, or a veth end)
-into network namespace `exch`, so the kernel cannot short-circuit the lab's traffic and nothing
-else on the host (NetworkManager, Docker, Tailscale) touches the interface:
+`scripts/exch_netns.sh up IFACE` moves the exchange's interface (`ens16f0` or a veth end) into
+network namespace `exch`, or with `--tap` creates IFACE in there as a TAP device. In the
+namespace the kernel cannot short-circuit the lab's traffic, and nothing else on the host (NetworkManager, Docker, Tailscale) touches the interface:
 - the address is 10.10.0.1/24, with a route for the feed's group;
 - IPv6 is off, so nothing but the lab's traffic goes out;
 - `rx-all` must be off. A kernel that took bad-FCS frames would execute an order the card
@@ -220,6 +225,31 @@ sudo scripts/exch_netns.sh up ens16f0
 sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve --control /run/soupbin/exch.sock
 ```
 
+### The TAP cable and the wire capture
+
+With no card, the card model's port 0 is cabled to the daemon through a TAP device. `up sbe0
+--tap` makes the TAP inside the namespace, and `serve --tap sbe0` hands it to whoever asks on the
+control channel (`ControlClient.take_tap`). A process outside the namespace cannot open a TAP
+inside it, but a descriptor opened in there works from anywhere. The daemon closes its own copy,
+so the TAP is unplugged when the console exits, and the next console can take it. It is busy
+while one holds it.
+
+The console side is the lab's `Cable` with `tap.TapEnd` as its far end. Frames the card model
+sends are written to the TAP, and the kernel behind it answers ARP, TCP and the feed. A frame the
+card poisoned is counted as the partner's `rx_crc_errors` and never written: the partner NIC
+would drop it for its FCS.
+
+`serve --capture IFACE` records every frame on the interface, both ways, from an AF_PACKET
+socket (`wire.WireCapture`). The kernel stamps each one, so the times are the exchange's: a frame
+from the card as it arrived, one to the card as it left. The latest 8192 frames are kept, and
+`poll` hands them out by cursor, at most 128 KiB of frames per answer.
+
+```
+sudo scripts/exch_netns.sh up sbe0 --tap
+sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve --control /run/soupbin/exch.sock \
+    --tap sbe0 --capture sbe0
+```
+
 `tools/mock_titan/test_kernel.py` tests the daemon on loopback without privileges:
 - sessions, trading and token checks over kernel TCP;
 - the feed in sequence, and the bots on the wall clock;
@@ -232,3 +262,11 @@ namespace logs in, trades, and receives the multicast feed. Then the namespace a
 gone. It also checks that a failed `up` leaves no namespace, and that `down` refuses while a
 process runs inside. With `SOUPBIN_NETNS=1` set, a failed setup fails the test rather than
 skipping it.
+
+Two more tests run only with `SOUPBIN_NETNS=1`:
+- `sw/pktio/test_tap_cable.py` cables the card model to a bare kernel through a TAP. The host's
+  TCP client resolves, connects and echoes 3000 bytes. The feed's group reaches the card. A
+  poisoned datagram never reaches the kernel, and the good one after it does.
+- `tools/mock_titan/test_netns.py` runs the daemon with `--tap` and `--capture`, takes the TAP
+  over the control channel, logs the card model in through it, and receives the feed. The
+  daemon's capture holds the card's SYN as it arrived and the SYN-ACK as it left.

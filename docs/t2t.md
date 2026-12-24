@@ -60,6 +60,14 @@ the shadow, so it still holds the image from before. Host software writes a whol
 each swap. A row written alone goes live with the other rows of the image two swaps back.
 Credits, counters and the log are live, not banked.
 
+In RTL each banked table is a `lut_banked` (`rtl/l3_infra`): one `ram_sdp` per bank, both in the
+datapath clock, so a table may sit in UltraRAM, which has a single clock. Host commands (write a
+shadow word, read either bank, swap) cross from the host clock one at a time through `cdc_cmd`.
+Writes land in the shadow bank's own RAM, so they never take a cycle from the hot path. A host
+read of the active bank waits for a cycle in which the hot path does not read, and a swap waits
+for `swap_ok`, which the trigger raises between feed frames. Each hot read carries the bank it was
+issued to, so a read in flight across a swap still returns the bank it asked for.
+
 ## The order frame
 
 An order is the flow's header row (frame bytes 0 to 47: Ethernet, IPv4 and TCP up to its flags)

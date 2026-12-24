@@ -108,7 +108,8 @@ def test_set_problems() -> None:
     assert problems(RuleSet((LIFT, elsewhere))) == []
     book = LIFT.order_book_id  # the card fires the first rule for the book that takes the type
     assert problems(RuleSet((LIFT, replace(other, flow=1, types="AE")))) == [
-        f"other: rule lift-sima takes type A on book {book} first: this never fires on it"
+        f"other: rule lift-sima comes first on book {book} for type A,"
+        " so this rule never fires on A"
     ]
     assert problems(RuleSet((LIFT, replace(other, flow=1, types="E")))) == []
     too_many = RuleSet(
@@ -321,6 +322,12 @@ def test_the_image_must_fit_the_block() -> None:
     with pytest.raises(T2tError, match="beyond this block's 2 flows"):
         ctl.apply(compile_image(beyond, {2: framers(session)[0]}))
     assert ctl.t2t.credit(0) == 0  # nothing of it was written
+    ctl.apply(compile_image(RuleSet((LIFT,)), framers(session)))
+    armed = ctl.t2t.credit(0)
+    clash = compile_image(RuleSet((LIFT, replace(LIFT, name="b"))), framers(session))
+    with pytest.raises(T2tError, match="take the same type"):
+        ctl.apply(clash)
+    assert ctl.t2t.credit(0) == armed > 0  # refused before the live rules were disarmed
     assert problems(RuleSet((replace(LIFT, order_book_id=1 << 32),))) == [
         "lift-sima: order_book_id must be 32-bit"
     ]

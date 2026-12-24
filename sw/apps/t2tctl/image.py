@@ -171,7 +171,10 @@ def validate(rules: RuleSet, card: Card) -> list[Problem]:
             {t for t in r.types if taken.setdefault((r.order_book_id, t), r.name) != r.name}
         ):
             first, book = taken[(r.order_book_id, t)], r.order_book_id
-            bad(f"rule {first} takes type {t} on book {book} first: this never fires on it")
+            bad(
+                f"rule {first} comes first on book {book} for type {t},"
+                f" so this rule never fires on {t}"
+            )
         if r.flow not in card.flows_up:
             bad(f"flow {r.flow} is not up on the card")
         o = r.order

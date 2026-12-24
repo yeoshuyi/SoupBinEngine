@@ -478,8 +478,8 @@ def test_write_cam_loads_every_row_and_refuses_an_entry_that_could_never_fire() 
     assert t.read_row(Table.CAM, 1) == [0, 0]
     assert all(t.read_row(Table.CAM, r) == [0, 0] for r in range(5, t.cam_entries))
     t.write_row(Table.CAM, 1, CamEntry(5, 0, 0).words())
-    with pytest.raises(T2tError, match="Order Book ID 9: rows 0 and 2 take the same types"):
-        t.write_cam([CamEntry(9, 0, 0), None, CamEntry(9, 1, 1)], [a | e, 0, e])
+    with pytest.raises(T2tError, match="Order Book ID 9: rows 1 and 2 take the same type"):
+        t.write_cam([CamEntry(9, 0, 0), CamEntry(9, 0, 1), CamEntry(9, 1, 1)], [a, e, e])
     assert CamEntry.from_words(t.read_row(Table.CAM, 1)).order_book_id == 5  # nothing written
     with pytest.raises(T2tError, match="64 rows"):
         t.write_cam([None] * 65, [0] * 65)

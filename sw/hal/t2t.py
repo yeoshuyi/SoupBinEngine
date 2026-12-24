@@ -222,6 +222,25 @@ def word(register: str, **fields: int) -> int:
     return out
 
 
+def cam_conflicts(entries: Sequence[CamEntry | None], type_masks: Sequence[int], rows: int) -> None:
+    """Raise T2tError if the image does not fit `rows`, or if a later valid entry for a book
+    takes a message type an earlier one takes: the card fires the first, so it never would."""
+    if len(entries) > rows or len(type_masks) != len(entries):
+        raise T2tError(f"the CAM has {rows} rows, each with a type mask")
+    first: dict[tuple[int, int], int] = {}  # (book, type bit): the row that takes it
+    for row, (e, types) in enumerate(zip(entries, type_masks, strict=True)):
+        if e is None or not e.valid:
+            continue
+        for bit in range(types.bit_length()):
+            if types >> bit & 1:
+                earlier = first.setdefault((e.order_book_id, bit), row)
+                if earlier != row:
+                    raise T2tError(
+                        f"Order Book ID {e.order_book_id}: rows {earlier} and {row}"
+                        " take the same type"
+                    )
+
+
 class T2t:
     """The block over any CsrBus: the card over PCIe or JTAG, or MockNic(t2t=True)."""
 
@@ -260,18 +279,7 @@ class T2t:
         valid entry for a book whose rule takes the message's type, so a later entry for the same
         book that takes one of the same types could never fire on it: such an image is refused
         before any row is written."""
-        if len(entries) > self.cam_entries or len(type_masks) != len(entries):
-            raise T2tError(f"the CAM has {self.cam_entries} rows, each with a type mask")
-        taken: dict[int, tuple[int, int]] = {}  # book: the types taken so far, the first row
-        for row, (e, types) in enumerate(zip(entries, type_masks, strict=True)):
-            if e is None or not e.valid:
-                continue
-            before, first = taken.get(e.order_book_id, (0, row))
-            if before & types:
-                raise T2tError(
-                    f"Order Book ID {e.order_book_id}: rows {first} and {row} take the same types"
-                )
-            taken[e.order_book_id] = (before | types, first)
+        cam_conflicts(entries, type_masks, self.cam_entries)
         for row in range(self.cam_entries):
             e = entries[row] if row < len(entries) else None
             self.write_row(Table.CAM, row, e.words() if e else [0, 0])

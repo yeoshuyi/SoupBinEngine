@@ -18,7 +18,7 @@
 //              cycles plus 3 to 4 h_clk cycles after the h_clk edge that takes h_go; a read of
 //              the live bank adds its wait for a free cycle, and a swap its wait for swap_ok
 // Back-press.: h_busy (h_go while busy is dropped and counted in h_lost)
-// Resources  : 2 x DEPTH x W bits of RAM, about 5W + 70 flip-flops (393 at W 64, DEPTH 64)
+// Resources  : 2 x DEPTH x W bits of RAM, about 4W + 65 flip-flops (321 at W 64, DEPTH 64)
 
 `default_nettype none
 

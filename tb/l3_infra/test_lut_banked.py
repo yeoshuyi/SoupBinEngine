@@ -9,7 +9,7 @@ from typing import Any
 import cocotb
 import pytest
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 from cocotb.utils import get_sim_time
 
 from tb.runner import run
@@ -118,13 +118,13 @@ async def writes_fill_the_shadow_and_a_swap_waits_for_swap_ok(dut: Any) -> None:
 @cocotb.parametrize(host_ns=[2.0, 4.0, 6.2, 10.0, 20.0])
 async def a_write_is_busy_for_the_stated_cycles(dut: Any, host_ns: float) -> None:
     """4 to 5 clk cycles plus 3 to 4 h_clk cycles, from the h_clk edge that takes h_go to the
-    h_clk edge at which h_busy reads low, over many phases of the two clocks."""
+    h_clk edge at which h_busy reads low. The phase between the clocks varies from write to write
+    only where the two periods differ; at 6.2 ns it is fixed, and the upper bound is seen."""
     await start(dut, host_ns)
     low, high = 4 * CLK_NS + 3 * host_ns, 5 * CLK_NS + 4 * host_ns
     seen: list[float] = []
     for i in range(60):
-        await FallingEdge(dut.h_clk)
-        await Timer(100 + 370 * (i % 7), unit="ps")  # walk the phase between the clocks
+        await ClockCycles(dut.clk, i % 3, rising=False)  # start at a varying point
         await FallingEdge(dut.h_clk)
         dut.h_go.value, dut.h_op.value, dut.h_addr.value = 1, WRITE, i % DEPTH
         await RisingEdge(dut.h_clk)

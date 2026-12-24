@@ -1,7 +1,8 @@
 """Ethernet II frames for a TCP connection: IPv4/TCP segments without options, and ARP over IPv4.
 
-Segments are built with both checksums; `parse_segment` checks them and refuses what the order
-port's stamper wouldn't take (IPv4 or TCP options, fragments).
+Segments are built with both checksums and no options, as the order port's stamper takes them.
+`parse_segment` checks both checksums and skips TCP options, which a peer's kernel sends (the MSS
+on its SYN-ACK); it refuses IPv4 options and fragments.
 """
 
 from __future__ import annotations
@@ -86,8 +87,9 @@ def parse_segment(frame: bytes) -> Segment:
         raise FrameError(f"IPv4 length {ip_len} does not fit the frame")
     tcp = frame[ETH_LEN + IPV4_LEN : ETH_LEN + ip_len]
     sport, dport, seq, ack, offset, flags, window, _, _ = struct.unpack_from("!HHIIBBHHH", tcp)
-    if offset >> 4 != 5:
-        raise FrameError("TCP options")
+    header_len = (offset >> 4) * 4
+    if not TCP_LEN <= header_len <= len(tcp):
+        raise FrameError(f"TCP header of {header_len} bytes in a {len(tcp)}-byte segment")
     pseudo = src + dst + struct.pack("!BBH", 0, IP_PROTO_TCP, len(tcp))
     if checksum(pseudo + tcp):
         raise FrameError("bad TCP checksum")
@@ -101,7 +103,7 @@ def parse_segment(frame: bytes) -> Segment:
         seq=seq,
         ack=ack,
         flags=flags,
-        payload=bytes(tcp[TCP_LEN:]),
+        payload=bytes(tcp[header_len:]),
         ip_id=ip_id,
         window=window,
         ttl=ttl,

@@ -114,8 +114,17 @@ What the bridge does with each frame:
 - While the transmit ring is full, up to 256 frames from the kernel wait in order; any beyond that
   are counted and dropped.
 
-Over JTAG, expect a few hundred KB/s: enough for ping, ARP and TCP session setup, not for line-rate
-traffic. That needs the PCIe host channel.
+Over JTAG, expect under 1 KB/s. The design's JTAG-to-AXI master is AXI-Lite, so every 32-bit word
+is its own transaction, about 5 ms on the board: a 200-byte frame takes about 0.2 s to read. That
+is enough for ping, ARP and TCP session setup, not for a market-data feed at full rate. A 64-slot
+receive ring fills in seconds under the market maker's 20 Hz quotes, and frames are dropped at the
+port until the host catches up. Line-rate traffic needs the PCIe host channel.
+
+`tests/hw/port0_duplex.py` (`make hw-port0-duplex`) runs the whole port 0 path at that rate:
+ARP and ping both ways, a SoupBinTCP login, the hand-off to a card flow and back, deliberate
+poisons, and the host book against the exchange's. The exchange daemon runs on the partner NIC in
+its namespace (see [exchange_sim.md](exchange_sim.md)). The log of the last board run is
+[evidence/port0_duplex_jtag.log](evidence/port0_duplex_jtag.log).
 
 ## Over PCIe
 

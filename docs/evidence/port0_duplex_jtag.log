@@ -1,0 +1,23 @@
+    8.97  card: register map 0x00010001, LinkStatus(qpll0_lock=True, tx_done=True, rx_done=True, block_lock=(True, False), power_good=(True, True), mod_abs=(False, True), los=(False, True), tx_fault=(False, True), cdc_overflow=(False, False), demux_overflow=(False, False))
+    9.01  card: Sysmon(temperature_c=27.47448582333982, vccint_v=0.850616455078125, vccaux_v=1.80926513671875, vccbram_v=0.8529052734375)
+    9.01  ok    block lock on port 0: block_lock=(True, False)
+    9.02  ok    order port: 16 flows on port 0
+    9.22  replayed the feed's first 2498 messages into the host book
+    9.43  ok    ARP card to partner: 10.10.0.1 is at b4:96:91:16:fd:a0 (207 ms)
+   10.02  ok    ping card to partner: 3/3 replies, round trips 189, 196, 201 ms
+   11.30  ok    ARP and ping partner to card: 3 packets transmitted, 3 received, 0% packet loss, time 1001ms; rtt min/avg/max/mdev = 264.654/273.961/281.203/6.912 ms (the host answered 3)
+   13.51  ok    SoupBinTCP login through the card: session 'SIM0000001', next sequence 16
+   14.85  ok    host order before the hand-off: token 00172906705000 live, order id 1166
+   15.51  ok    hand-off to card flow 0: next card token 172906705001
+   18.11  ok    card-stamped orders accepted by the kernel's TCP and the exchange: 00672906705000 live, 00672906705001 live, 00672906705002 live
+   20.48  ok    heartbeats through the stamp: 2 sent, the server still heard
+   21.66  ok    take-back, then a host order: token 00172906705001 live
+   23.92  ok    cancels: 5 live orders canceled
+   23.92  ok    the exchange saw the session: sessions ['CARD01']
+   24.74  ok    logout: TCP done
+   25.04  sent 4 poisoned datagrams to 10.10.0.1:9
+   68.05  ok    host book equals the exchange's: 29 feed datagrams in 40 s, 2 books, 13 levels, gaps 0, stale False, problems []
+   68.13  ok    only the deliberate poisons had a bad FCS: 4 sent; partner rx_crc_errors +4, card tx_fcs_errors +4
+   68.21  card port 0: Traffic(rx_frames=894, rx_bytes=141542, rx_fcs_errors=9, tx_frames=253, tx_bytes=17587, tx_fcs_errors=12)
+   68.22  saved 1124 captured frames to /tmp/claude-1001/s/624557668864/scratchpad/m86/run4.pcap
+   68.22  PASS: port 0 duplex over JTAG

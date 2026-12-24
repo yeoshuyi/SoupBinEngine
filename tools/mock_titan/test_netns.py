@@ -202,6 +202,7 @@ def test_the_console_loop_trades_the_daemon_over_kernel_tcp(exch: Exch) -> None:
         assert rt.counters[Reason.COMMITTED] == held
     finally:
         rt.close()
+    rt.close()  # again: nothing
     c = exch.control()
     sessions = c.call("status")["sessions"]
     assert all(s["state"] != "open" for s in sessions)  # logged out: a next console may log in
@@ -210,6 +211,9 @@ def test_the_console_loop_trades_the_daemon_over_kernel_tcp(exch: Exch) -> None:
         rt2.run(1)
         assert all(s.state == "open" for s in rt2.snapshot().sessions)
         assert rt2.market.instruments  # the directory, from the replayed feed
+        mine = {t for s in rt2.sessions for t in s.orders}  # none of the first run's fills
+        assert all(f.token in mine for f in rt2.exchange_fills)
+        assert rt2.venue.stats()["fills_lost"] == 0
     finally:
         rt2.close()
     c.close()

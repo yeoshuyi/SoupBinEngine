@@ -279,6 +279,26 @@ def test_a_poll_gives_the_books_the_bots_and_every_fill_from_its_cursor(daemon: 
     c.close()
 
 
+def test_the_feed_replays_what_was_sent_a_page_at_a_time(daemon: Daemon) -> None:
+    c = daemon.client()
+    for n in range(30):
+        c.call("order", order_book_id=7, side="S", quantity=1, price=1100 + n)
+    until(lambda: c.call("status")["feed"]["next_sequence"] > 30, "the orders on the feed")
+    sent = c.call("status")["feed"]["next_sequence"] - 1
+    pages, at = [], 1
+    while page := c.call("feed", **{"from": at, "max_bytes": 100})["messages"]:
+        assert sum(len(m) // 2 for m in page) <= 100 or len(page) == 1
+        pages.append(page)
+        at += len(page)
+    assert len(pages) > 1 and at == sent + 1  # every message sent, once, in order
+    publisher = daemon.kx.exchange.publisher
+    assert [bytes.fromhex(m) for p in pages for m in p] == publisher.history[:sent]
+    for bad in ({"from": 0}, {"from": 1, "max_bytes": 0}, {"from": 1, "max_bytes": 1 << 30}):
+        with pytest.raises(ControlError):
+            c.call("feed", **bad)
+    c.close()
+
+
 def test_the_fill_log_says_what_it_no_longer_holds() -> None:
     log = FillLog()
     fill = Fill(1, "A", "t", 7, "B", 1, 1, 1, True)

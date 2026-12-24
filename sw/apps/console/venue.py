@@ -171,11 +171,17 @@ class DaemonVenue:
         clock: Callable[[], int] = time.time_ns,
     ) -> None:
         self.control = ControlClient(path)
+        self.fd = -1
         try:
             self.fd = self.control.take_tap()
-        except Exception:
-            self.control.close()
+            self._set_up(profile, card, depth, clock)
+        except BaseException:  # the TAP must not stay held: the next console could not take it
+            self.close()
             raise
+
+    def _set_up(
+        self, profile: Profile, card: MockNic, depth: int, clock: Callable[[], int]
+    ) -> None:
         self.clock = clock
         self.profile, self.card = profile, card
         self.nic = Nic(card)
@@ -190,6 +196,9 @@ class DaemonVenue:
         self._fills: list[Fill] = []
         self._wire: list[WireFrame] = []
         self._next_poll = 0
+        # the daemon kept the fills and frames of earlier runs: start from where it is now
+        heads = self.control.call("poll", depth=0)
+        self._cursors = {"fills": heads["fills_head"], "frames": heads.get("frames_head", 0)}
         self.poll()
 
     @property
@@ -205,12 +214,13 @@ class DaemonVenue:
             WireFrame(s, t, out, bytes.fromhex(h)) for s, t, out, h in r.get("frames", [])
         )
         self.fills_lost += r["fills_lost"]
-        self.frames_lost += r.get("frames_lost", 0)
+        self.frames_lost += r.get("frames_lost", 0)  # out of its ring before a poll took them
         self._cursors = {"fills": r["fills_next"], "frames": r.get("frames_next", 0)}
         self._next_poll = self._t + int(POLL_S * 1e9)
 
     def step(self) -> list[Fill]:
-        select.select([self.fd], [], [], WAIT_S)
+        # wait for the kernel only when the card has nothing to send itself
+        select.select([self.fd], [], [], 0 if self.card.wire[0] else WAIT_S)
         self._t = max(self._t, self.clock())
         self.cable.pump()
         if self._t >= self._next_poll:
@@ -243,7 +253,8 @@ class DaemonVenue:
         return [(p, q, n) for p, q, n in self._last["books"][str(order_book_id)][side]]
 
     def stats(self) -> dict[str, int]:
-        return {**self._last["stats"], "fills_lost": self.fills_lost}
+        return {**self._last["stats"], "fills_lost": self.fills_lost,
+                "frames_lost": self.frames_lost}  # fmt: skip
 
     def replay(self) -> Iterator[Packet]:
         at = 1
@@ -256,5 +267,8 @@ class DaemonVenue:
             at += len(messages)
 
     def close(self) -> None:
-        os.close(self.fd)
+        """Let go of the TAP and the control channel; again is a no-op."""
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
         self.control.close()

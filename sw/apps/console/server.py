@@ -380,7 +380,7 @@ def make_server(
                 self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             except (BadRequest, json.JSONDecodeError) as e:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
-            except (ConsoleError, SessionError, TcpError, T2tError) as e:  # refused
+            except (ConsoleError, SessionError, TcpError, T2tError, ControlError) as e:  # refused
                 self._json(HTTPStatus.CONFLICT, {"error": str(e)})
             except Exception as e:
                 traceback.print_exc()

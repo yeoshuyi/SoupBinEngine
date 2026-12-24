@@ -308,12 +308,14 @@ class ControlServer:
             "fills": [asdict(f) for f in taken_fills],
             "fills_next": fills_next,
             "fills_lost": fills_lost,
+            "fills_head": self.fill_log.next_seq,  # where a poller that joins now starts
         }
         if self.capture is not None:
             taken, cursor, lost = self.capture.ring.since(frames, FRAME_BYTES)
             out["frames"] = [[f.seq, f.time_ns, f.outgoing, f.frame.hex()] for f in taken]
             out["frames_next"] = cursor
             out["frames_lost"] = lost
+            out["frames_head"] = self.capture.ring.next_seq
             out["capture_errors"] = self.capture.errors
             out["capture_truncated"] = self.capture.truncated
         return out
@@ -322,7 +324,9 @@ class ControlServer:
         """As a retransmission server answers: the messages sent from `first` on, up to
         `max_bytes` of them (at least one), for a host that joins after the start."""
         publisher = self.kx.exchange.publisher
-        sent = publisher.history[first - 1 : publisher.next_sequence - 1]
+        # every message is a byte at least: no more than max_bytes of them can fit
+        end = min(publisher.next_sequence - 1, first - 1 + max_bytes)
+        sent = publisher.history[first - 1 : end]
         out: list[str] = []
         size = 0
         for m in sent:

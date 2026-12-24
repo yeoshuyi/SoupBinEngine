@@ -302,7 +302,9 @@ The daemon's exchange outlives a console, which shapes three things:
   whole before it logs in.
 - **Tokens and ports.** The exchange refuses a token it has seen today, and its kernel keeps
   the last run's connections in TIME_WAIT for a minute. So a run's token base moves on by 5000
-  per millisecond of the day, and its local ports by two per second of the day (mod 10000).
+  per millisecond of the day, and its local ports by two every 100 ms (through 10000 steps).
+- **Earlier runs' fills and frames.** The venue starts its cursors where the daemon is when it
+  attaches, so an earlier console's fills are not taken for this run's.
 - **Closing.** A console logs its sessions out when it closes or restarts, and lets go of the
   TAP, so the next one can log in and take it. A restart stops the old runtime first. If the
   new one cannot start, the page shows the old one stopped, with the reason.

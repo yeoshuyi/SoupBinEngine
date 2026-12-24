@@ -62,7 +62,7 @@ SPECS = (InstrumentSpec(7, "SIMA", partition=0), InstrumentSpec(9, "SIMB", parti
 ACCOUNTS = (Account("CARD01", "pw", 0), Account("CARD02", "pw", 1))
 NS_PER_DAY = 86_400 * 10**9
 TOKENS_PER_MS = 5000  # netns mode: a run's tokens start this far on per millisecond of the day
-PORT_RUNS = 10_000  # netns mode: a run's local ports move on by the second, through this many
+PORT_RUNS = 10_000  # netns mode: a run's local ports move on every 100 ms, through this many
 
 
 class ConsoleError(RuntimeError):
@@ -390,9 +390,14 @@ class Runtime:
                 self.venue = DaemonVenue(c.exchange, Profile(), card, c.depth)
             except (OSError, ValueError, ControlError) as e:
                 raise ConsoleError(f"the exchange daemon at {c.exchange}: {e}") from e
+        self.sessions: list[OrderSession] = []
+        self._closed = False
+        self.actions: deque[tuple[int, str]] = deque(maxlen=200)
+        self.errors: deque[str] = deque(maxlen=50)
         try:
             self._set_up(c, specs)
-        except BaseException:  # the daemon's TAP must not stay held by a runtime that never ran
+        except BaseException:  # a runtime that never ran must not hold the TAP or a login
+            self._log_out(timeout=1.0)
             self.venue.close()
             raise
 
@@ -407,13 +412,12 @@ class Runtime:
         self.latency = Latency()
         self._setting_up = True  # waits while setting up let the lab run
         self.shares: list[_Share] = []
-        self.sessions: list[OrderSession] = []
         # the lab's exchange is new, but the daemon's has seen the tokens of earlier runs today
         run_ms = 0 if self.venue.modelled else self.venue.t % NS_PER_DAY // 10**6
         run = run_ms * TOKENS_PER_MS
         # and its kernel holds the last run's connections in TIME_WAIT for a minute, where a SYN
         # from the same port is refused unless its sequence number happens to be higher
-        ports = run_ms // 1000 % PORT_RUNS * len(c.accounts)
+        ports = run_ms // 100 % PORT_RUNS * len(c.accounts)  # a start takes longer than 100 ms
         for i, account in enumerate(c.accounts):
             share = _Share(self.venue.nic)
             client = TcpClient(
@@ -466,8 +470,6 @@ class Runtime:
         self.heartbeats = 0
         self.last_kick_ns = self.venue.t  # the runtime kicks the watchdog as it starts
         self.counters: Counter[Reason] = Counter()
-        self.actions: deque[tuple[int, str]] = deque(maxlen=200)
-        self.errors: deque[str] = deque(maxlen=50)
         self._fills_seen = [0] * len(self.sessions)
         self._orders_seen = [0] * len(self.sessions)
         self._open_fires: list[set[str]] = [set() for _ in self.sessions]  # by flow
@@ -482,11 +484,12 @@ class Runtime:
         self._stop = threading.Event()
         self._failed = False  # the owner thread died: commands are refused until a new start
 
-        t2t = self.controller.t2t
-        t2t.regs.write("hb_timeout", self.watchdog)
-        t2t.kick()
         for packet in self.venue.replay():  # the feed so far, if the exchange started earlier
             self.market.on_packet(packet)
+        t2t = self.controller.t2t  # kicked after the replay, which takes wall time in netns mode
+        t2t.regs.write("hb_timeout", self.watchdog)
+        t2t.kick()
+        self.last_kick_ns = self.venue.t
         for s in self.sessions:
             s.login()
         if c.executor is ExecutorKind.MODEL:
@@ -539,20 +542,27 @@ class Runtime:
 
     def close(self, timeout: float = 1.0) -> None:
         """Stop, log the sessions out and let go of the venue. The daemon's exchange outlives this
-        runtime: a session left open there would refuse the next login of its account."""
+        runtime: a session left open there would refuse the next login of its account. Closing
+        again does nothing."""
         self.stop()
-        self._setting_up = True  # the logouts wait on the clock: let the venue run meanwhile
+        if self._closed:
+            return
+        self._closed = True
         try:
-            for s in self.sessions:
-                try:
-                    if s.on_card:
-                        s.take_back()
-                    if s.state is SessionState.OPEN:
-                        s.logout(timeout)
-                except Exception as e:  # the rest still log out, and the venue still closes
-                    self._error(f"{s.username}: logout: {e}")
+            self._log_out(timeout)
         finally:
             self.venue.close()
+
+    def _log_out(self, timeout: float) -> None:
+        self._setting_up = True  # the logouts wait on the clock: let the venue run meanwhile
+        for s in self.sessions:
+            try:
+                if s.on_card:
+                    s.take_back()
+                if s.state is SessionState.OPEN:
+                    s.logout(timeout)
+            except Exception as e:  # the rest still log out, and the venue still closes
+                self._error(f"{s.username}: logout: {e}")
 
     def _refuse_waiting(self) -> None:
         """Nothing runs the commands still queued, or any that come: fail them now."""
@@ -568,6 +578,8 @@ class Runtime:
         try:
             while not self._stop.is_set():
                 self.step()
+                if not self.venue.modelled:  # the wall clock: the venue's step waits on the TAP
+                    continue
                 ahead = (self.venue.t - t0) / 1e9 / speed - (time.monotonic() - wall0)
                 if ahead > 0:
                     time.sleep(ahead)

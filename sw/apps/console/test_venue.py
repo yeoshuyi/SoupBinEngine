@@ -83,3 +83,44 @@ def test_a_second_venue_is_refused_while_the_first_holds_the_tap(
         DaemonVenue(daemon.path, PROFILE, MockNic(flows=2), depth=3)
     assert calls == 1
     first.close()
+
+
+def test_a_late_venue_starts_from_the_daemon_now(pair: tuple[Daemon, socket.socket]) -> None:
+    daemon, _ = pair
+    early = DaemonVenue(daemon.path, PROFILE, MockNic(flows=2), depth=3)
+    early.enter(7, "S", 1, 1005, 0)
+    early.enter(7, "B", 1, 1005, 0)  # a trade of an earlier run
+    early.close()
+    early.close()  # again: nothing, and no other descriptor closed
+    late = DaemonVenue(daemon.path, PROFILE, MockNic(flows=2), depth=3)
+    try:
+        late.poll()
+        assert late.step() == [] and late.stats()["fills_lost"] == 0
+        late.enter(7, "S", 1, 1006, 0)
+        late.enter(7, "B", 1, 1006, 0)
+        late.poll()
+        assert [f.price for f in late.step()] == [1006, 1006]  # only its own time's
+    finally:
+        late.close()
+
+
+def test_a_venue_that_fails_to_start_lets_go_of_the_tap(
+    pair: tuple[Daemon, socket.socket], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    daemon, _ = pair
+    taken: list[int] = []
+    take = control.ControlClient.take_tap
+
+    def spy(self: control.ControlClient) -> int:
+        taken.append(take(self))
+        return taken[-1]
+
+    def no_poll(self: control.ControlServer, *args: object) -> None:
+        raise control.ControlError("not now")
+
+    monkeypatch.setattr(control.ControlClient, "take_tap", spy)
+    monkeypatch.setattr(control.ControlServer, "poll", no_poll)
+    with pytest.raises(control.ControlError, match="not now"):
+        DaemonVenue(daemon.path, PROFILE, MockNic(flows=2), depth=3)
+    with pytest.raises(OSError):
+        os.fstat(taken[0])  # closed

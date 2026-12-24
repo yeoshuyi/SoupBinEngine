@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar, cast
 
 import pytest
 
@@ -433,3 +433,74 @@ def test_a_restart_numbers_capture_rows_on(server: Server) -> None:
     wait_frames(server, before + 1)
     rows = capture(server, "after=0&limit=5")["rows"]
     assert rows and rows[0]["index"] > before
+
+
+class FakeRuntime:
+    """Stands in for a netns runtime: what a restart does to it, without a daemon."""
+
+    made: ClassVar[list[FakeRuntime]] = []
+    fail_next = False
+
+    def __init__(self, config: Config) -> None:
+        if FakeRuntime.fail_next:
+            FakeRuntime.fail_next = False
+            raise ConsoleError("the exchange daemon at /x: gone")
+        self.config = config
+        self.calls: list[str] = []
+        self.errors: list[str] = []
+        self.killed = False
+        self.controller = type("C", (), {"t2t": self})()
+        self.capture = type("Cap", (), {"total": 0, "follow": lambda _self, n: None})()
+        FakeRuntime.made.append(self)
+
+    def start(self, speed: float) -> None:
+        self.calls.append("start")
+
+    def stop(self) -> None:
+        self.calls.append("stop")
+
+    def close(self) -> None:
+        self.calls.append("close")
+
+    def snapshot(self) -> Any:
+        return type("S", (), {"version": 5})()
+
+    def follow(self, version: int) -> None:
+        self.calls.append(f"follow {version}")
+
+    def _error(self, text: str) -> None:
+        self.errors.append(text)
+
+    def _publish(self) -> None:
+        pass
+
+
+def test_a_netns_restart_lets_go_before_it_builds_and_survives_a_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sw.apps.console import server as server_module
+    from sw.apps.console.runtime import ExecutorKind, Mode
+
+    FakeRuntime.made = []
+    monkeypatch.setattr(server_module, "Runtime", FakeRuntime)
+    console = Console(Config(mode=Mode.NETNS, exchange="/x"), 1.0, "/x")
+    first = FakeRuntime.made[0]
+
+    first.killed = True  # KILL holds: the old one carries on, nothing new is built
+    with pytest.raises(ConsoleError, match="clear KILL"):
+        console.reset(2, ExecutorKind.HOST)
+    assert first.calls == ["start", "stop", "start"] and len(FakeRuntime.made) == 1
+    first.killed = False
+
+    FakeRuntime.fail_next = True  # the daemon is gone: the old one is closed, and says why
+    with pytest.raises(ConsoleError, match="restart failed"):
+        console.reset(2, ExecutorKind.HOST)
+    assert first.calls[-2:] == ["stop", "close"] and "gone" in first.errors[0]
+    assert console.runtime is cast(Runtime, first)
+
+    console.reset(3, ExecutorKind.HOST)  # back again: the TAP was let go, so this one starts
+    second = FakeRuntime.made[1]
+    assert second.config.exchange == "/x" and second.config.seed == 3
+    assert second.calls == ["follow 5", "start"] and console.runtime is cast(Runtime, second)
+    console.close()
+    assert second.calls[-1] == "close"

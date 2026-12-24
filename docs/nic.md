@@ -28,8 +28,9 @@ classifier and the transmit mux are already in place.
 ## Host channels
 
 `nic_core` has one 32-bit AXI-Lite host port and does not depend on what drives it.
-- **JTAG (`top_nic`):** a JTAG-to-AXI master in the 100 MHz system clock. It gives a few hundred
-  KB/s, enough for bring-up, registers, ping and session control.
+- **JTAG (`top_nic`):** a JTAG-to-AXI master in the 100 MHz system clock. It is AXI-Lite, so each
+  32-bit word is its own transaction of about 5 ms: under 1 KB/s, enough for bring-up, registers,
+  ping and session control.
 - **PCIe (`top_nic_pcie`):** an XDMA endpoint (Gen3 x8, AXI4 memory-mapped), with the host clock its
   250 MHz AXI clock. The host reaches the same address map two ways:
   - **BAR 0** (2 MB, the XDMA's AXI-Lite master), for registers and small accesses;

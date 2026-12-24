@@ -10,8 +10,7 @@ daemon serving in its namespace with a capture on that NIC:
 
 The host drives port 0 through its rings over JTAG, so everything is slow (a register access is
 about 5 ms, a frame about 0.2 s), and the market maker and the noise trader run at a fraction of
-a hertz for the book check. The
-checks, in order:
+a hertz for the book check. The checks, in order:
 - ARP both ways, and ping both ways (the host answers the partner's echo requests);
 - a SoupBinTCP login through the card, a host order, the hand-off to card flow 0, orders the card
   stamps (the kernel's TCP accepts them and the exchange answers), the take-back, and a host order
@@ -26,6 +25,7 @@ The log ends in PASS or FAIL. `--pcap` saves the daemon's capture of the wire, b
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 import time
@@ -33,7 +33,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from sw.apps.console.runtime import TOKENS_PER_MS
-from sw.apps.t2tsession.session import OrderSession, OrderStatus
+from sw.apps.t2tsession.session import OrderSession, OrderStatus, token_text
 from sw.book.market import MarketBook
 from sw.flow.tcp import Endpoint, TcpClient
 from sw.hal.jtag import JtagBus
@@ -47,6 +47,7 @@ PROFILE = Profile()
 PORT = 0
 BOOK = 7  # SIMA, partition 0: CARD01's
 PINGS = 3
+ECHO_IDENT = 0x5342
 POISONS = 4
 DISCARD_PORT = 9  # where the poisoned datagrams are addressed; they never arrive
 REPLAY_BYTES = 128 << 10
@@ -110,7 +111,9 @@ class Bringup:
             if echo.kind == icmp.ECHO_REQUEST and echo.dst_ip == PROFILE.card_ip:
                 self.client._send_frames([icmp.build(icmp.reply_to(echo, self.echo_answered))])
                 self.echo_answered += 1
-            elif echo.kind == icmp.ECHO_REPLY and echo.dst_ip == PROFILE.card_ip:
+            elif echo.kind == icmp.ECHO_REPLY and (echo.dst_ip, echo.ident) == (
+                PROFILE.card_ip, ECHO_IDENT,
+            ):  # fmt: skip
                 self.echo_replies.setdefault(echo.sequence, time.monotonic())
             return
         try:
@@ -158,28 +161,29 @@ class Bringup:
         nic = self.nic
         link = nic.link()
         self.log(f"card: register map {nic.version:#010x}, {link}")
-        if nic.sysmon() is not None:
-            self.log(f"card: {nic.sysmon()}")
+        sysmon = nic.sysmon()
+        if sysmon is not None:
+            self.log(f"card: {sysmon}")
         self.check("block lock on port 0", link.block_lock[PORT], f"block_lock={link.block_lock}")
         flows = nic.flows()
         self.check("order port", flows.count > 0, f"{flows.count} flows on port 0")
         status = self.control.call("status")
         bots = {b["name"]: b for b in status["bots"]}
-        for name in BOOK_BOTS:  # quiet while the rings are slow: the book check turns them on
-            self.bot(name, False)
-        apply_port_roles(nic, PROFILE)
-        while nic.receive(PORT):
-            pass
-        crc0, tx_fcs0 = self.partner_crc_errors(), self._tx_fcs_errors()
-        self.replay()
         try:
+            for name in bots:  # quiet while the rings are slow: the book check turns some on
+                self.bot(name, False)
+            apply_port_roles(nic, PROFILE)
+            while nic.receive(PORT):
+                pass
+            crc0, tx_fcs0 = self.partner_crc_errors(), self._tx_fcs_errors()
+            self.replay()
             self.arp_and_ping()
             self.session_checks()
             self.poisons()
             self.book_check()
         finally:
-            for name in BOOK_BOTS:
-                self.bot(name, bots[name]["enabled"], bots[name]["rate_hz"])
+            for name, b in bots.items():
+                self.bot(name, b["enabled"], b["rate_hz"])
         crc = self.partner_crc_errors() - crc0
         tx_fcs = self._tx_fcs_errors() - tx_fcs0
         self.check(
@@ -209,7 +213,7 @@ class Bringup:
         for seq in range(PINGS):
             data = b"port0-duplex-%d" % seq
             echo = icmp.Echo(PROFILE.card_mac, mac, PROFILE.card_ip, PROFILE.exchange_ip,
-                             icmp.ECHO_REQUEST, 0x5342, seq, data, ip_id=seq)  # fmt: skip
+                             icmp.ECHO_REQUEST, ECHO_IDENT, seq, data, ip_id=seq)  # fmt: skip
             sent[seq] = time.monotonic()
             self.client._send_frames([icmp.build(echo)])
             self.wait(lambda n=seq: n in self.echo_replies, 3.0)  # type: ignore[misc]
@@ -218,17 +222,23 @@ class Bringup:
         ]
         self.check("ping card to partner", len(rtts) == PINGS,
                    f"{len(rtts)}/{PINGS} replies, round trips {', '.join(rtts)} ms")  # fmt: skip
+        # the card's ARP request taught the partner its address: forget it, so that the ping
+        # works only if the host answers the partner's own ARP request through the card
+        self.in_ns("ip", "neigh", "flush", "dev", self.args.iface)
         ping = subprocess.Popen(
             ["sudo", "-n", "ip", "netns", "exec", self.args.ns, "ping", "-c", str(PINGS), "-i",
-             "0.5", "-W", "3", PROFILE.card_ip],
+             "0.5", "-w", "15", PROFILE.card_ip],
             stdout=subprocess.PIPE, text=True,
         )  # fmt: skip
         while ping.poll() is None:
             self.service()
         out = (ping.stdout.read() if ping.stdout else "").strip().splitlines()
         summary = "; ".join(out[-2:])
-        ok = ping.returncode == 0 and self.echo_answered >= PINGS
-        detail = f"{summary} (the host answered {self.echo_answered})"
+        received = re.search(r"(\d+) received", summary)
+        neigh = self.in_ns("ip", "neigh", "show", PROFILE.card_ip, "dev", self.args.iface)
+        learnt = PROFILE.card_mac.hex(":") in neigh.lower()
+        ok = received is not None and int(received.group(1)) == PINGS and learnt
+        detail = f"{summary}; partner learnt {neigh.strip() or 'nothing'}"
         self.check("ARP and ping partner to card", ok, detail)
 
     def session_checks(self) -> None:
@@ -262,9 +272,10 @@ class Bringup:
                    f"{s.heartbeats_sent - beats} sent, the server still heard")  # fmt: skip
 
         s.take_back()
+        follows = token_text(s.next_token)  # the card's counter after the take-back
         after = s.enter(BOOK, "B", 5, price - 10)
         self.wait(lambda: after.status is not OrderStatus.SENT, 10)
-        ok = not s.on_card and after.status is OrderStatus.LIVE
+        ok = not s.on_card and after.status is OrderStatus.LIVE and after.token == follows
         self.check("take-back, then a host order", ok, f"token {after.token} {after.status.value}")
         live = s.live()
         for o in live:
@@ -295,8 +306,10 @@ class Bringup:
             )
             for i in range(POISONS)
         ]
-        sent = 0
+        sent, deadline = 0, time.monotonic() + 5.0
         while sent < len(frames):
+            if time.monotonic() > deadline:
+                raise RuntimeError(f"the transmit ring took only {sent} of {POISONS} poisons")
             sent += self.nic.send(PORT, frames[sent:], poison=True)
         self.log(f"sent {POISONS} poisoned datagrams to {PROFILE.exchange_ip}:{DISCARD_PORT}")
 
@@ -334,7 +347,8 @@ class Bringup:
                 mine = (
                     [(lv.price, lv.quantity, lv.orders) for lv in ours.depth(side)] if ours else []
                 )
-                same.append(mine[:DEPTH] == theirs)
+                # the daemon reports at most DEPTH levels: fewer means it reported them all
+                same.append(mine == theirs and len(theirs) < DEPTH)
                 if mine[:DEPTH] != theirs:
                     self.log(f"book {book_id} {side}: host {mine[:5]} exchange {theirs[:5]}")
         levels = sum(len(s["B"]) + len(s["S"]) for s in books.values())
@@ -348,16 +362,18 @@ class Bringup:
 
     def save_capture(self, path: Path) -> None:
         records: list[pcap.Record] = []
-        cursor = 0
+        cursor, lost, truncated = 0, 0, 0
         while True:
             r = self.control.call("poll", frames=cursor, depth=0)
             frames = r.get("frames", [])
             records += [pcap.Record(t, bytes.fromhex(h)) for _, t, _, h in frames]
+            lost += r.get("frames_lost", 0)
+            truncated = r.get("capture_truncated", 0)
             if not frames or r["frames_next"] >= r["frames_head"]:
                 break
             cursor = r["frames_next"]
         n = pcap.write(path, records)
-        self.log(f"saved {n} captured frames to {path}")
+        self.log(f"saved {n} captured frames to {path} ({lost} lost, {truncated} truncated)")
 
 
 def main(argv: list[str] | None = None) -> int:

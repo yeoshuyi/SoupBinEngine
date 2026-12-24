@@ -167,7 +167,7 @@ class Soak:
                    f"wire rows per minute: min {min(windows, default=0)}, "
                    f"total {rt.capture.total}")  # fmt: skip
         disarms = Counter(e.reason.name for e in rt.controller.events)
-        self.check("no disarm before KILL (feed gap, watchdog, poison limit)",
+        self.check("no disarm before KILL (feed gap, watchdog, book state, link, session)",
                    self.kill_disarms == 0,
                    f"{self.kill_disarms} before KILL; all events {dict(disarms)}")  # fmt: skip
         late = (

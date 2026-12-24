@@ -258,7 +258,7 @@ refused ones too.
 | `ValidateRules(rules)` | The checks `ApplyRules` runs, without applying: a `Proposal` of problems and changes against the live set. |
 | `GetRules` | The live set, where it came from, and each rule's counts. |
 | `Rearm(names)`, `TopUp(name, credits)`, `SetGlobals(globals)` | Credits and globals of a fixed set; refused while the strategy owns the rules. |
-| `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. Off disarms every rule, so nothing trades at a limit the strategy no longer moves. On puts its rules back at once, from the current books and with a new budget, in place of any fixed set; a book not in continuous trading stays disarmed until it is. The budget (20 orders per book) also comes back every `--budget-period` seconds (60 by default; 0 keeps it to one per trading phase), so the card keeps trading a book that never leaves continuous trading at no more than that rate. A disarm, by the card (watchdog, feed gap, poison limit) or by `DisarmAll`, holds the refills until the strategy is switched off and on again. If the rules are refused (a flow down, no two-sided book), the strategy stays off, the rules on the block stay as they were, and the command fails with the reasons. |
+| `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. Off disarms every rule, so nothing trades at a limit the strategy no longer moves. On puts its rules back at once, from the current books and with a new budget, in place of any fixed set; a book not in continuous trading stays disarmed until it is. The budget (20 orders per book) also comes back every `--budget-period` seconds (60 by default; 0 keeps it to one per trading phase), so the card keeps trading a book that never leaves continuous trading at no more than that rate. A disarm, by the card (watchdog, feed gap, book state, link or session) or by `DisarmAll`, holds the refills until the strategy is switched off and on again. If the rules are refused (a flow down, no two-sided book), the strategy stays off, the rules on the block stay as they were, and the command fails with the reasons. |
 | `SetBot(name, enabled, rate_hz)` | Switches a bot, or changes its rate. A refused command changes nothing. |
 | `PlayerOrder(...)` | A manual order from the other player, entered at the exchange. |
 | `SessionOrder(partition, ...)`, `SessionCancel` | An order of our own through a partition's session, through the card when it owns the connection. |
@@ -348,13 +348,13 @@ that long disarms every rule; the console logs any step past a quarter of the wa
 where its time went. Keep heavy jobs (synthesis, parallel test builds) off the machine during a
 soak: the one stall seen, about 16 minutes into an earlier run, came while they ran.
 
-`--pci` is optional: without it the first card is opened. The runtime sends and receives through
-the card's rings over PCIe, and polls the daemon every 20 ms as in netns mode; the console runs
-on the wall clock and sleeps up to 1 ms per step when idle. There is no cable model, so the cable
-rows of the capture are absent and the daemon's `wire` rows are the record of the fibre. The
-partner's receive CRC errors come from the daemon, which reads its capture interface's
-statistics. The executor is `host` until the card's trigger exists: `card` and `model` are
-refused in this mode.
+`--pci` is optional: without it the first card is opened. The runtime sends and receives through the
+card's rings over PCIe, and polls the daemon every 20 ms as in netns mode; the console runs on the
+wall clock and sleeps up to 1 ms in a step when no frame waits in the card's ring. There is no cable
+model, so the cable rows of the capture are absent and the daemon's `wire` rows are the record of
+the fibre. The partner's receive CRC errors come from the daemon, which reads its capture
+interface's statistics. The executor is `host` until the card's trigger exists: `card` and `model`
+are refused in this mode.
 
 The daemon's exchange outlives a console, which shapes three things:
 - **The feed so far.** A console that starts after the daemon replays the feed from its first

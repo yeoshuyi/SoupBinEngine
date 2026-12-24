@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from sw.apps.console.capture import MAX_PARTS, MAX_STREAMS, Capture, Decoder, Filter
+from sw.apps.console.capture import MAX_PARTS, MAX_STREAMS, PASSWORD, Capture, Decoder, Filter
 from sw.apps.console.runtime import Config, Runtime
 from sw.flow.packet import ACK, FIN, PSH, RST, SYN, Segment, build_segment
 from sw.pktio import pcap
@@ -48,7 +48,9 @@ def test_the_lab_traffic_decodes_down_to_its_messages() -> None:
     assert {"itch", "ouch", "soupbintcp", "tcp"} <= protocols
     assert {r.direction for r in rows} == {"to_card", "from_card", "to_host"}
     assert not rt.lab.captured and rt.cable_frames == len([r for r in rows if r.source == "cable"])
-    secret = rt.config.accounts[0].password
+    password = rt.config.accounts[0].password
+    width = PASSWORD.stop - PASSWORD.start
+    secret = password.ljust(width)  # as on the wire: two bytes alone turn up by chance
     logins = [r for r in rows if "login_request" in r.summary]
     assert logins and all(dict(f for la in r.layers for f in la.fields)["password"] == "*****"
                           for r in logins)  # fmt: skip

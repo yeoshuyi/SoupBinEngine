@@ -326,9 +326,27 @@ sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m sw.apps.console --hw \
 
 The console runs as root here. A guest without a virtual IOMMU binds the card in vfio no-IOMMU
 mode, and the kernel opens a no-IOMMU group only for a process with `CAP_SYS_RAWIO`. Pass the
-token through the environment (`sudo` drops it otherwise); on the command line `ps` would show it. The card's receive ring fills while nothing
-reads it, so `rx_drops` counts every frame received between the image load and the console's
-start. `tests/hw/console_soak.py` checks the drops after the runtime starts draining.
+token through the environment (`sudo` drops it otherwise); on the command line `ps` would show
+it. The card's receive ring fills while nothing reads it, so `rx_drops` counts every frame
+received between the image load and the console's start. `tests/hw/console_soak.py` checks the
+drops after the runtime starts draining.
+
+The soak serves the console in hw mode with the host executor and checks it over a run:
+
+```bash
+sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m tests.hw.console_soak \
+    --exchange /run/soupbin/exch.sock --pci 0000:00:11.0 --seconds 3600 \
+    --log docs/evidence/console_hw_host_rules.log -- --port 8410
+```
+
+It passes when the rules still fire at the end, nothing disarmed before its closing KILL, the
+host's books equal the exchange's at the same feed message, no frame dropped at the card after
+the start, tokens are unique with every fill matched and the throttle never exceeded, the
+capture stayed live, and KILL stops the orders. `docs/evidence/console_hw_host_rules.log` is an
+hour of it. The runtime kicks the card's 500 ms watchdog between steps, so a step that stalls
+that long disarms every rule; the console logs any step past a quarter of the watchdog with
+where its time went. Keep heavy jobs (synthesis, parallel test builds) off the machine during a
+soak: the one stall seen, about 16 minutes into an earlier run, came while they ran.
 
 `--pci` is optional: without it the first card is opened. The runtime sends and receives through
 the card's rings over PCIe, and polls the daemon every 20 ms as in netns mode; the console runs

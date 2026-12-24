@@ -30,8 +30,8 @@ tick-to-trade engine for the SGX Titan derivatives platform:
 - **Hot path:** an order frame starts leaving the moment an armed Order Book ID is seen. Rule checks
   run while the frame is on the wire, and a failed check poisons it with a bad FCS, so the exchange
   drops it. Sequence numbers, order tokens and arming credits only advance on frames that commit.
-- **Host:** owns TCP setup, login and table contents, and drains a fixed-format event log. During
-  bring-up it talks to the card over JTAG; PCIe (XDMA) comes later.
+- **Host:** owns TCP setup, login and table contents, and drains a fixed-format event log. It
+  talks to the card over PCIe (XDMA), or over JTAG on the bench.
 
 The design is built bottom-up from small, generic SystemVerilog modules, each with its own cocotb
 test that also asserts its latency in cycles. The Ethernet layer is our own low-latency 10GBASE-R
@@ -58,30 +58,23 @@ Dashed stages are still to be built.
 
 ## Status
 
-| Feature | Status | Checked by |
-|---------|:------:|------------|
-| Low-latency RX MAC/PCS: gearbox, block lock, descrambler, 66-bit clock crossing, deframer with an early lane view, side-band FCS verdict | ✅ | simulation, board |
-| Low-latency TX MAC/PCS: start block on demand, cut-through, padding, poisoning with a bad FCS | ✅ | simulation, board |
-| BSP MAC/PCS latency baseline, stage by stage | ✅ | simulation |
-| Tick-to-trade latency harness at the fabric, trigger and wire boundaries | ✅ | simulation (bounds asserted in CI) |
-| Bring-up bitstream: line-rate link test on both cages, 60–9000-byte frames, no loss | ✅ | board, transceiver loopback |
-| Transceiver buffer bypass and one-flop receive synchroniser (MTBF signed off) | ✅ | board |
-| Register generator: YAML to AXI4-Lite block, Python map and cocotb test | ✅ | simulation, board |
-| On-board latency meters, histograms and frame injector | ✅ | board |
-| Wire-to-wire latency on a cable self-loop | 🚧 | waiting for a DAC cable ([#11](https://github.com/yeoshuyi/SoupBinEngine/issues/11)) |
-| Protocol layouts (MoldUDP64, ITCH, SoupBinTCP, OUCH) generated into RTL offsets and Python tables | 🚧 | unit tests; layouts still to be checked against the SGX specifications |
-| Protocol codecs and a synthetic SGX market-data feed (gaps, duplicates, reordering) | ✅ | unit tests, cross-checked with scapy |
-| Host order book (market by order, every level, sequencing, snapshots), built from the copy of the feed the card forwards | 🚧 | unit tests against a reference on the synthetic feed; live feed needs the card on PCIe |
-| Strategy rules: host logic arms the FPGA with instruments, limits and credits | 📋 | |
-| Two-port NIC: receive classifier, transmit mux with hot-path pre-emption, host frame rings over AXI-Lite | 🚧 | simulation (pcap round trip on both cages); builds in Vivado; board test needs the card in a slot |
-| PCIe host channel: XDMA Gen3 x8, BAR for registers, DMA bursts for the rings | 🚧 | simulation (pcap round trip with ring runs over DMA); builds in Vivado; needs the card in a slot |
-| Hot-path packet helpers: L2–L4 header parser, message framer, field taps at run-time offset sets, streaming and incremental checksums, ASCII token counter, field stamper, template emitter | ✅ | simulation (vs scapy and Python models, mutation-checked); timing met out of context in Vivado |
-| TCP flow hand-off between the host and the card | 📋 | |
-| Feed handler: MoldUDP64 sequencing, ITCH field taps, Order Book ID CAM | 📋 | |
-| Order path: risk gate, order templates, speculative fire and poison | 📋 | |
+On the board, port 0 runs full duplex against an Intel X520 acting as the exchange
+([log](docs/evidence/port0_duplex_jtag.log)): ARP and ping both ways, a SoupBinTCP login, OUCH
+orders whose sequence numbers, acknowledgements and checksums the card stamps, the session handed
+back to the host, and four poisoned frames that the X520 drops as CRC errors. The host's order book,
+built from the copy of the feed the card forwards, matches the exchange's level for level. Over
+PCIe, the web console trades the same exchange through the card's rings for an hour
+([log](docs/evidence/console_hw_host_rules.log)).
 
-✅ done · 🚧 in progress · 📋 planned.
-Work in progress is tracked in the [issues](https://github.com/yeoshuyi/SoupBinEngine/issues).
+Not built yet:
+
+- The trigger and risk gate in RTL. The rules run in the host executor, a model of the block behind
+  the same register map, so orders leave from the host instead of the hot path.
+- The wire-to-wire measurement on a cable self-loop
+  ([#11](https://github.com/yeoshuyi/SoupBinEngine/issues/11)).
+- A check of the protocol layouts against the SGX specifications.
+
+Open work is tracked in the [issues](https://github.com/yeoshuyi/SoupBinEngine/issues).
 
 ## Latency
 
@@ -144,18 +137,20 @@ make hw-eth-ll-latency       # measure the loop latency through the transceivers
 make nic-bit                 # the two-port NIC, host over JTAG
 make nic-pcie-bit            # the same with PCIe as the host channel
 make nic-tap                 # load it and bridge its ports to Linux interfaces (docs/host.md)
+make hw-port0-duplex         # port 0 against the partner NIC running the exchange, over JTAG
 ```
 
 The default build bypasses the transceiver buffers and uses the one-flop synchroniser.
 `GT_BYPASS=0` and `SYNC_STAGES=2` select the other variants; pass the same settings to every target.
 Logs from the board are kept in [`docs/evidence/`](docs/evidence).
 
-**4. Watch the loop in a browser.** The console runs the exchange simulator, the order
-sessions, the books and the card model's rules, and serves them over Tailscale
-([docs/console.md](docs/console.md)).
+**4. Watch the loop in a browser.** The console shows the books, the sessions, the rules, the
+capture and the card's telemetry, and serves them over Tailscale
+([docs/console.md](docs/console.md)). By default it runs the exchange and the card model in one
+process. With `--hw` it drives the card over PCIe against the exchange daemon on the partner NIC.
 
 ```bash
-.venv/bin/python -m sw.apps.console          # prints http://<tailscale ip>:8410/?token=...
+.venv/bin/python -m sw.apps.console          # mock mode; prints http://<tailscale ip>:8410/?token=...
 ```
 
 **5. Change a register map or a protocol layout.** Edit `csr/<block>.yaml` or
@@ -184,12 +179,13 @@ proto/           protocol layouts (YAML), the source of rtl/proto/ and sw/proto/
 constraints/     timing constraints on top of the BSP board files
 ip/              transceiver wizard configurations
 scripts/         Vivado build and timing scripts
-tests/hw/        board tests, run over JTAG
-sw/hal/          the NIC driver, register access, bus backends (JTAG, simulation, mock card)
+tests/hw/        board tests, over JTAG and PCIe
+sw/hal/          the NIC driver, register access, bus backends (PCIe, JTAG, simulation, mock card)
 sw/proto/        protocol field model, generated field tables, MoldUDP64/ITCH/SoupBinTCP/OUCH codecs
 sw/pktio/        raw frames per port, the TAP bridge, pcap files, Ethernet/IPv4/UDP framing
 sw/flow/         userspace TCP client that hands its connection to the card and takes it back
-sw/apps/         host programs: the order session (SoupBinTCP/OUCH, handed to the card)
+sw/apps/         host programs: the web console, rule sets, the order session (SoupBinTCP/OUCH)
+sw/strategy/     the strategy API and the example BBO lifter
 sw/book/         host order book built from the ITCH feed
 tools/           register and protocol generators, synthetic SGX feed, lab exchange, SystemVerilog lint, test map
 docs/            design notes, latency budget, registers, hardware evidence

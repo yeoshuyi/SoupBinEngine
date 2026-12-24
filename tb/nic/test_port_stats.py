@@ -32,6 +32,7 @@ async def start(dut: Any) -> None:
         getattr(dut, name).value = 0
     for name in ("tx_tvalid", "tx_tready", "tx_tkeep", "tx_tlast", "tx_tuser", "tx_aborted"):
         getattr(dut, name).value = 0
+    dut.frame_rst.value = 0
     dut.rst.value = 1
     await ClockCycles(dut.clk, 3)
     dut.rst.value = 0
@@ -121,6 +122,23 @@ async def a_cut_frame_counts_only_the_bytes_before_the_cut(dut: Any) -> None:
     await FallingEdge(dut.clk)
     dut.tx_tvalid.value = 0
     assert counts(dut)["tx_bytes"] == 18
+
+
+@cocotb.test()
+async def a_line_reset_abandons_a_cut_frame(dut: Any) -> None:
+    await start(dut)
+    dut.tx_tready.value = 1
+    await FallingEdge(dut.clk)
+    dut.tx_aborted.value = 1  # the MAC cuts a frame, then the line resets before its last beat
+    await FallingEdge(dut.clk)
+    dut.tx_aborted.value = 0
+    dut.frame_rst.value = 1
+    await FallingEdge(dut.clk)
+    dut.frame_rst.value = 0
+    dut.tx_tvalid.value, dut.tx_tkeep.value, dut.tx_tlast.value, dut.tx_tuser.value = 1, 0xF, 1, 0
+    await FallingEdge(dut.clk)
+    dut.tx_tvalid.value = 0
+    assert counts(dut)["tx_bytes"] == 4, "the next frame counts in full"
 
 
 def test_port_stats() -> None:

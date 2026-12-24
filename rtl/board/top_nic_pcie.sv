@@ -235,8 +235,8 @@ module top_nic_pcie #(
 
     // ------------------------------------------------------------------ SYSMON
     // Continuous sequence of calibration, temperature, VCCINT, VCCAUX and VCCBRAM (UG580), read
-    // through nic_core's DRP window. INIT_42 divides DCLK (250 MHz) by 50): the ADC clock must stay at or
-    // below 5.2 MHz.
+    // through nic_core's DRP window. INIT_42 divides DCLK (250 MHz) by 50: the ADC clock must stay
+    // at or below 5.2 MHz.
     SYSMONE4 #(
         .INIT_41(16'h2000),
         .INIT_42(16'h3200),

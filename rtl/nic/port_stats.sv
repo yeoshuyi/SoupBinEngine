@@ -5,7 +5,8 @@
 // counts the stream into the MAC: tx_fcs_errors counts the frames sent with tuser on their last
 // beat, which the MAC ends with a bad FCS (a poisoned frame) or an error block (a cut frame:
 // tx_aborted, then beats that the MAC drops up to the frame's last, which tx_bytes skips). Every
-// frame is in its direction's frame count, the bad ones included. The counters wrap.
+// frame is in its direction's frame count, the bad ones included. The counters wrap. rst clears
+// them; frame_rst (a reset of the MAC alone) only abandons a cut frame in progress.
 // Parameters : none
 // Latency    : a beat is counted 1 cycle after it passes
 // Back-press.: none (taps only)
@@ -16,6 +17,7 @@
 module port_stats (
     input  wire         clk,
     input  wire         rst,
+    input  wire         frame_rst,
 
     input  wire  [7:0]  rx_tkeep,
     input  wire         rx_tvalid,
@@ -59,8 +61,8 @@ module port_stats (
             if (tx_tlast) tx_frames <= tx_frames + 1'b1;
             if (tx_tlast && tx_tuser) tx_fcs_errors <= tx_fcs_errors + 1'b1;
         end
+        if (rst || frame_rst) tx_dropping <= 1'b0;
         if (rst) begin
-            tx_dropping   <= 1'b0;
             rx_frames     <= '0;
             rx_bytes      <= '0;
             rx_fcs_errors <= '0;

@@ -6,11 +6,32 @@ from typing import Any
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer, ValueChange
+from cocotb.utils import get_sim_time
 
 from tb.runner import run
 
 W = 40
+STAGES = 2
+
+
+async def hold_is_still_when_taken(dut: Any, dst_period: int, taken: list[int]) -> None:
+    """Every capture of hold into snap comes at least STAGES - 1 destination periods after hold
+    last changed: what lets the bits arrive with skew and still be taken together."""
+    changed = 0.0
+
+    async def watch_hold() -> None:
+        nonlocal changed
+        while True:
+            await ValueChange(dut.hold)
+            changed = get_sim_time("ns")
+
+    cocotb.start_soon(watch_hold())
+    while True:
+        await ValueChange(dut.snap)
+        quiet = get_sim_time("ns") - changed
+        assert quiet >= (STAGES - 1) * dst_period, f"hold changed {quiet} ns before it was taken"
+        taken.append(int(dut.snap.value))
 
 
 async def count(dut: Any, step: int, seen: list[int], cycles: int) -> None:
@@ -28,9 +49,9 @@ async def check(dut: Any, src_period: int, dst_period: int) -> None:
     await Timer(1.7, unit="ns")  # unrelated phases
     Clock(dut.dst_clk, dst_period, unit="ns").start()
     dut.d.value = 0
-    dut.src_rst.value = 1
+    taken: list[int] = []
+    cocotb.start_soon(hold_is_still_when_taken(dut, dst_period, taken))
     await ClockCycles(dut.src_clk, 3)
-    dut.src_rst.value = 0
     # a step that changes most bits at once, so a torn sample would show
     seen: list[int] = [0]
     counter = cocotb.start_soon(count(dut, 0x0F0F0F0F1, seen, 2000))
@@ -51,6 +72,10 @@ async def check(dut: Any, src_period: int, dst_period: int) -> None:
     assert lag <= (2 * 2 + 4) * slow + 2 * src_period, f"lag {lag} ns"
     await ClockCycles(dut.dst_clk, 20)
     assert int(dut.q.value) == seen[-1], "and settles on the last value"
+    assert len(taken) >= len(shown) - 1
+    dut.d.value = 0  # a cleared counter: the next snapshot carries it
+    await ClockCycles(dut.dst_clk, 20)
+    assert int(dut.q.value) == 0
 
 
 @cocotb.test()
@@ -64,4 +89,4 @@ async def a_slow_source_into_a_fast_destination(dut: Any) -> None:
 
 
 def test_cdc_snapshot() -> None:
-    run("cdc_snapshot", __file__, {"W": W})
+    run("cdc_snapshot", __file__, {"W": W, "STAGES": STAGES})

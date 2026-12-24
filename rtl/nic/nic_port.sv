@@ -344,7 +344,7 @@ module nic_port
     logic [63:0] l_rx_bytes, l_tx_bytes;
 
     port_stats stats_i (
-        .clk(clk), .rst(ring_rst),
+        .clk(clk), .rst(ring_rst), .frame_rst(rst),
         .rx_tkeep(rx_tkeep), .rx_tvalid(rx_tvalid), .rx_tlast(rx_tlast), .rx_tuser(rx_tuser),
         .tx_tkeep(tx_tkeep), .tx_tvalid(tx_tvalid), .tx_tready(tx_tready), .tx_tlast(tx_tlast),
         .tx_tuser(tx_tuser), .tx_aborted(tx_aborted),
@@ -353,7 +353,7 @@ module nic_port
     );
 
     cdc_snapshot #(.W(5 * 32 + 2 * 64)) stats_cdc_i (
-        .src_clk(clk), .src_rst(ring_rst),
+        .src_clk(clk),
         .d({line_preemptions, l_rx_frames, l_rx_bytes, l_rx_fcs_errors, l_tx_frames, l_tx_bytes,
             l_tx_fcs_errors}),
         .dst_clk(host_clk),

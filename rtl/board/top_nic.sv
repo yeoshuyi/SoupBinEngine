@@ -143,8 +143,8 @@ module top_nic #(
 
     // ------------------------------------------------------------------ SYSMON
     // Continuous sequence of calibration, temperature, VCCINT, VCCAUX and VCCBRAM (UG580), read
-    // through nic_core's DRP window. INIT_42 divides DCLK (100 MHz) by 32): the ADC clock must stay at or
-    // below 5.2 MHz.
+    // through nic_core's DRP window. INIT_42 divides DCLK (100 MHz) by 32: the ADC clock must stay
+    // at or below 5.2 MHz.
     SYSMONE4 #(
         .INIT_41(16'h2000),
         .INIT_42(16'h2000),

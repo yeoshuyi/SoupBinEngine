@@ -5,12 +5,16 @@
 // through a synchroniser, copies hold into q (hold is still, since the source waits), and flips ack
 // back; the source sees ack through its own synchroniser and takes the next snapshot. A Gray
 // crossing (bsp_cdc_gray_count) is cheaper, but needs a value that steps by at most one.
+// There is no reset: the handshake starts from its power-up values, and a reset of either side
+// would add a toggle to the loop, after which hold could change as the destination samples it.
+// To clear the value, clear d; the next snapshot carries it.
 // Parameters : W (width), STAGES (synchroniser flops, 2 or more)
 // Latency    : q is at most about 2 x STAGES + 2 cycles of the slower clock behind d
 // Back-press.: none
 // Resources  : 2 x W flip-flops, and 2 x STAGES + 4 for the handshake
-// Constraints: hold -> q: set_max_delay -datapath_only of one dst_clk period (hold is still when q
-//              takes it); req and ack are single bits through synchronisers
+// Constraints: hold -> snap: set_bus_skew of one dst_clk period (hold is still for at least
+//              STAGES - 1 dst_clk cycles before snap takes it); req and ack cross through
+//              ASYNC_REG synchronisers
 
 `default_nettype none
 
@@ -19,7 +23,6 @@ module cdc_snapshot #(
     parameter int unsigned STAGES = 2
 ) (
     input  wire          src_clk,
-    input  wire          src_rst,
     input  wire  [W-1:0] d,
     input  wire          dst_clk,
     output logic [W-1:0] q
@@ -38,10 +41,6 @@ module cdc_snapshot #(
         if (ack_sync[STAGES-1] == req) begin  // the last snapshot was taken: take the next
             hold <= d;
             req  <= !req;
-        end
-        if (src_rst) begin
-            hold <= '0;
-            req  <= ack_sync[STAGES-1];  // as if taken: a new snapshot follows at once
         end
     end
 

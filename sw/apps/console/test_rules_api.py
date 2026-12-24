@@ -65,6 +65,7 @@ def test_the_strategy_owns_the_rules_at_first(server: Server) -> None:
 
 
 def test_validate_shows_problems_and_changes_and_applies_nothing(server: Server) -> None:
+    assert post(server, "/api/strategy", {"on": False})[0] == 200  # it would move its limits
     before = live(server)
     status, answer = post(server, "/api/rules/validate", {"rules": rules_of(QUIET)})
     assert status == 200 and answer["ok"]

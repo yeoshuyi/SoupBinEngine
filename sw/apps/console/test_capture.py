@@ -47,7 +47,9 @@ def test_the_lab_traffic_decodes_down_to_its_messages() -> None:
     protocols = {r.protocol for r in rows}
     assert {"itch", "ouch", "soupbintcp", "tcp"} <= protocols
     assert {r.direction for r in rows} == {"to_card", "from_card", "to_host"}
-    assert not rt.lab.captured and rt.cable_frames == len([r for r in rows if r.source == "cable"])
+    assert not rt.venue.captured and rt.cable_frames == len(
+        [r for r in rows if r.source == "cable"]
+    )
     password = rt.config.accounts[0].password
     width = PASSWORD.stop - PASSWORD.start
     secret = password.ljust(width)  # as on the wire: two bytes alone turn up by chance

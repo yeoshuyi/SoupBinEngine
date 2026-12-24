@@ -7,8 +7,9 @@ Latency comes two ways:
 - tick-to-trade as the wire sees it: the capture time of the feed packet that carried the
   triggering message, to the capture time of the order segment the card sent for it.
 
-In mock mode both come from models (the card model, and a lab that steps a millisecond at a
-time), so the view labels them "modelled".
+Until the card itself runs (hw mode) both come from the card model, and in mock mode from a lab
+that steps a millisecond at a time too, so the view labels them "modelled". In netns mode the
+wire times are the cable's, as the host steps it on the wall clock.
 """
 
 from __future__ import annotations
@@ -152,8 +153,8 @@ def read_net_stat(netdev: str, name: str, sysfs: Path = NET_SYSFS) -> int | None
 
 def collect(rt: Runtime) -> dict[str, object]:
     """The whole view, read in the runtime's thread."""
-    modelled = rt.config.mode.value == "mock"
-    nic, t2t = rt.lab.nic, rt.controller.t2t
+    modelled = rt.config.mode.value != "hw"  # the card is the model, whatever the exchange
+    nic, t2t = rt.venue.nic, rt.controller.t2t
     link = nic.link()
     ports = [
         {
@@ -210,7 +211,7 @@ def collect(rt: Runtime) -> dict[str, object]:
             "killed": t2t.killed,
             "arm_all": bool(t2t.regs.read_field("ctrl", "arm_all")),
             "watchdog_expired": t2t.watchdog_expired,
-            "watchdog_age_ms": (rt.lab.t - rt.last_kick_ns) / 1e6,
+            "watchdog_age_ms": (rt.venue.t - rt.last_kick_ns) / 1e6,
             "hb_timeout_ms": ns(hb) / 1e6,
             "poison_limited": bool(t2t.regs.read_field("risk_status", "poison_limited")),
             "flows": [
@@ -226,10 +227,10 @@ def collect(rt: Runtime) -> dict[str, object]:
         "triggers": {r.name: v for r, v in t2t.counters().items() if v},
         "latency": rt.latency.view(modelled),
         "exchange": {
-            "stats": asdict(rt.lab.exchange.stats),
+            "stats": rt.venue.stats(),
             "participants": participants(rt),
             "partner_rx_crc_errors": {
-                "value": rt.lab.cable.stats.rx_crc_errors
+                "value": rt.venue.cable.stats.rx_crc_errors
                 if modelled
                 else read_net_stat(rt.config.partner, "rx_crc_errors"),
                 "source": "the cable model" if modelled else f"{rt.config.partner} statistics",
@@ -241,9 +242,8 @@ def collect(rt: Runtime) -> dict[str, object]:
 def participants(rt: Runtime) -> list[dict[str, object]]:
     """Each player at the exchange: the bots, and our own accounts."""
     out: list[dict[str, object]] = [
-        {"name": b.name, "ours": False, "orders": b.stats.orders, "fills": b.stats.fills,
-         "traded": b.stats.traded}
-        for b in rt.players.bots.values()
+        {"name": b.name, "ours": False, "orders": b.orders, "fills": b.fills, "traded": b.traded}
+        for b in rt.venue.bots()
     ]  # fmt: skip
     for s in rt.sessions:
         out.append(

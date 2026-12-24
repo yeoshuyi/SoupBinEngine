@@ -12,6 +12,7 @@ python -m sw.apps.console --host 127.0.0.1        # local only; reach it through
 python -m sw.apps.console --executor host --seed 7 --speed 2
 python -m sw.apps.console --mock --self-test      # check it all on localhost, then exit
 python -m sw.apps.console --exchange unix:/run/soupbin/exch.sock  # show a daemon's status
+python -m sw.apps.console --netns --exchange unix:/run/soupbin/exch.sock  # trade the daemon
 ```
 
 It prints the address to open, with an access token. The token is random unless the
@@ -74,9 +75,8 @@ second while it is shown:
 
 With `--exchange unix:PATH` the exchange part also carries the status of an exchange daemon
 (`docs/exchange_sim.md`), read from its control socket outside the runtime's thread, or why it
-could not be read. The console's card still trades its in-process lab, and the bot and order
-controls drive that lab, not the daemon. The daemon becomes the counterparty once the card's
-port reaches it through a TAP in the daemon's namespace.
+could not be read. In mock mode the console's card still trades its in-process lab, and the bot
+and order controls drive that lab. With `--netns` the daemon is the counterparty (see Modes).
 
 In mock mode the card and the timing are models, and the view says so (`"modelled": true`): the
 log's cycles come from the card model, and the lab steps a millisecond at a time, so the wire
@@ -133,9 +133,11 @@ set only: while the strategy owns the rules, it sets their credits itself.
 
 ## Capture
 
-`capture.py` decodes every frame the runtime sees, from two sources:
+`capture.py` decodes every frame the runtime sees, from up to three sources:
 - `cable`: both directions on the virtual cable between the card and the exchange;
-- `host`: what the card passed up to the host through its receive ring.
+- `host`: what the card passed up to the host through its receive ring;
+- `wire` (netns mode, with the daemon's `--capture`): the exchange's own copy from its AF_PACKET
+  socket, stamped by its kernel as each frame arrived or left.
 
 Each frame becomes a row with a one-line summary, its layers and its bytes. The layers go as
 deep as the frame does: Ethernet, ARP or IPv4, UDP or TCP, then MoldUDP64 and its ITCH messages,
@@ -267,14 +269,47 @@ refused ones too.
 | Mode | Exchange | Card |
 |---|---|---|
 | `mock` | The lab exchange, in process | The NIC model; the rules run on its trigger (`model`) or on the host executor (`host`) |
-| `netns` | The exchange behind a TAP cable in a network namespace (#116) | As in mock |
+| `netns` | The exchange daemon in its network namespace, through its TAP | As in mock |
 | `hw` | The exchange on the X520 | The card over PCIe: its trigger (`card`) or the host executor (#118) |
 
 The runtime is the host heartbeat: it kicks the watchdog every `heartbeat_ms` (100 ms) and sets
 it to `watchdog_ms` (500 ms). A runtime that stalls stops the triggers.
 
-The card model's clock follows the model time, so its watchdog and token buckets run in model
-time.
+The card model's clock follows the venue's time (`venue.py`), so its watchdog and token
+buckets run in model time in mock mode and on the wall clock in netns mode.
+
+### Netns mode
+
+`--netns --exchange unix:PATH` runs the card model against the exchange daemon
+(`docs/exchange_sim.md`), started with `--tap` (and `--capture` for the wire rows):
+
+```bash
+sudo scripts/exch_netns.sh up sbe0 --tap
+sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve \
+    --control /run/soupbin/exch.sock --tap sbe0 --capture sbe0
+python -m sw.apps.console --netns --exchange unix:/run/soupbin/exch.sock
+```
+
+The runtime takes the daemon's TAP over the control socket and cables the card model's port 0
+to it, so the sessions and the feed run over the kernel's TCP/UDP stack in the namespace. The
+runtime steps on the wall clock (`--speed` is refused), waiting up to 1 ms on the TAP per step.
+Every 20 ms it polls the daemon for its ladders, bots, stats, every fill and the wire frames.
+The bot and order controls drive the daemon's players.
+
+The daemon's exchange outlives a console, which shapes three things:
+- **The feed so far.** A console that starts after the daemon replays the feed from its first
+  message (`feed`, as a retransmission server answers), so its books and the directory are
+  whole before it logs in.
+- **Tokens and ports.** The exchange refuses a token it has seen today, and its kernel keeps
+  the last run's connections in TIME_WAIT for a minute. So a run's token base moves on by 5000
+  per millisecond of the day, and its local ports by two per second of the day (mod 10000).
+- **Closing.** A console logs its sessions out when it closes or restarts, and lets go of the
+  TAP, so the next one can log in and take it. A restart stops the old runtime first. If the
+  new one cannot start, the page shows the old one stopped, with the reason.
+
+The daemon's ladders come in 5 levels a side, so the book match flag compares that deep. They
+are up to 20 ms old, so a busy book can show a mismatch for a moment; with the bots quiet, the
+books match.
 
 The strategy trades in `confirmed` mode. In a busy book, a speculative fire that fails its rule
 is poisoned, and the poison limiter then holds the fires that would match.
@@ -318,3 +353,12 @@ under the strategy's limit, and check that such offers are lifted before they ch
 is.
 
 The 60 s test also checks that the books match in every snapshot, not only the last.
+
+`sw/apps/console/test_venue.py` runs the netns venue against the daemon on loopback, with a
+datagram socket pair for the TAP: polling, each fill once, the ladders, bots, manual orders,
+frames both ways through the cable, the feed replay, and a second venue refused while the first
+holds the TAP. With `SOUPBIN_NETNS=1`, `tools/mock_titan/test_netns.py` reruns the loop above in
+netns mode, with the daemon in a namespace of its own and a real TAP. It runs 30 s with the bots
+on, then quiet, and checks tokens, the throttle, fills against commits, matched books and wire
+rows both ways. KILL then stops the fires. After a close, a second console logs in at once and
+has the directory from the replay.

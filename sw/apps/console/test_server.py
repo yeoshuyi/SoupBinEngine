@@ -115,7 +115,7 @@ def test_kill_and_its_typed_confirmation(server: Server) -> None:
 
 def test_simulator_controls(server: Server) -> None:
     assert call(server, "POST", "/api/bot", {"name": "NOISE", "enabled": False})[0] == 200
-    assert not runtime(server).players.bots["NOISE"].enabled
+    assert not {b.name: b for b in runtime(server).venue.bots()}["NOISE"].enabled
     assert call(server, "POST", "/api/bot", {"name": "NOISE", "rate_hz": 0})[0] == 400
     assert call(server, "POST", "/api/bot", {"name": "NOBODY", "enabled": True})[0] == 409
     order = {"order_book_id": 7, "side": "S", "quantity": 1, "price": 1100}
@@ -217,6 +217,18 @@ def test_it_listens_where_it_is_told_and_nowhere_wider() -> None:
     finally:
         server.server_close()
         server.console.close()
+
+
+def test_netns_mode_needs_a_daemon_and_the_wall_clock(tmp_path: Path) -> None:
+    local = ["--host", "127.0.0.1", "--port", "0"]
+    for extra, why in (
+        ([], "--exchange"),
+        (["--mock", "--exchange", "unix:/x"], "not --mock"),
+        (["--exchange", "unix:/x", "--speed", "2"], "wall clock"),
+        (["--exchange", f"unix:{tmp_path / 'none.sock'}"], "exchange daemon at"),  # none there
+    ):
+        with pytest.raises(ConsoleError, match=why):
+            prepare([*local, "--netns", *extra])
 
 
 def test_the_token_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -408,7 +420,7 @@ def test_the_pcap_download_holds_the_filtered_frames(server: Server, tmp_path: P
     path.write_bytes(data)
     records = list(pcap.read(path))
     assert records
-    port = runtime(server).lab.profile.feed_udp_port
+    port = runtime(server).venue.profile.feed_udp_port
     assert all(int.from_bytes(r.frame[36:38], "big") == port for r in records)  # all feed
     assert len(records) < runtime(server).capture.total  # and not everything
     assert raw(server, "/api/capture.pcap?protocol=nope")[0] == 400

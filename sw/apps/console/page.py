@@ -96,7 +96,7 @@ PAGE = """<!DOCTYPE html>
 <section><h2>Capture</h2>
   <p><select id="c_protocol"><option value="">any protocol</option><option>itch</option><option>ouch</option><option>soupbintcp</option><option>mold</option><option>tcp</option><option>udp</option><option>arp</option><option>other</option></select>
   <select id="c_direction"><option value="">any direction</option><option value="to_card">to card</option><option value="from_card">from card</option><option value="to_host">to host</option></select>
-  <select id="c_source"><option value="">cable and host</option><option value="cable">cable</option><option value="host">host</option></select>
+  <select id="c_source"><option value="">every source</option><option value="cable">cable</option><option value="host">host</option><option value="wire">exchange wire</option></select>
   flow <input id="c_flow" size="14" placeholder="e.g. :4000"> book <input id="c_book" type="number" min="0">
   <button id="c_pause">Pause</button> <button id="c_pcap">Download pcap</button> <span id="cap_status" class="muted"></span></p>
   <div class="grid"><div class="scroll"><table id="cap_rows"></table></div><div id="cap_detail" class="scroll"></div></div>

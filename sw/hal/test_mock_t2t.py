@@ -458,3 +458,28 @@ def test_a_heartbeat_first_sets_the_sequence_without_a_gap() -> None:
     card = Card()
     card.feed(sequence=5)
     assert card.t2t.mold_next() == 5 and card.t2t.counters()[Reason.MOLD_GAP] == 0
+
+
+def test_write_cam_loads_every_row_and_refuses_an_entry_that_could_never_fire() -> None:
+    """The card fires the first entry for a book whose rule takes the message's type: a later
+    entry for the book that takes the same type would never fire on it."""
+    t = Card().t2t
+    a, e = 1 << TAPS[ord("A")].bit, 1 << TAPS[ord("E")].bit
+    entries = [
+        CamEntry(7, 0, 1),
+        None,
+        CamEntry(9, 1, 2),
+        CamEntry(7, 1, 3),
+        CamEntry(7, 0, 4, False),
+    ]
+    t.write_cam(entries, [a, 0, a, e, a])  # book 7: A then E; an invalid row never matches
+    got = [CamEntry.from_words(t.read_row(Table.CAM, r)) for r in (0, 2, 3, 4)]
+    assert got == [entries[0], entries[2], entries[3], entries[4]]
+    assert t.read_row(Table.CAM, 1) == [0, 0]
+    assert all(t.read_row(Table.CAM, r) == [0, 0] for r in range(5, t.cam_entries))
+    t.write_row(Table.CAM, 1, CamEntry(5, 0, 0).words())
+    with pytest.raises(T2tError, match="Order Book ID 9: rows 0 and 2 take the same types"):
+        t.write_cam([CamEntry(9, 0, 0), None, CamEntry(9, 1, 1)], [a | e, 0, e])
+    assert CamEntry.from_words(t.read_row(Table.CAM, 1)).order_book_id == 5  # nothing written
+    with pytest.raises(T2tError, match="64 rows"):
+        t.write_cam([None] * 65, [0] * 65)

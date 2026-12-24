@@ -254,6 +254,28 @@ class T2t:
             self._clear_range_error()
             raise T2tError(f"table {table.name} row {row}: the card refused the write")
 
+    def write_cam(self, entries: Sequence[CamEntry | None], type_masks: Sequence[int]) -> None:
+        """The whole CAM into the shadow bank: entries[i] in row i (None, or past the end, an
+        empty row), its rule taking the message types in type_masks[i]. The card fires the first
+        valid entry for a book whose rule takes the message's type, so a later entry for the same
+        book that takes one of the same types could never fire on it: such an image is refused
+        before any row is written."""
+        if len(entries) > self.cam_entries or len(type_masks) != len(entries):
+            raise T2tError(f"the CAM has {self.cam_entries} rows, each with a type mask")
+        taken: dict[int, tuple[int, int]] = {}  # book: the types taken so far, the first row
+        for row, (e, types) in enumerate(zip(entries, type_masks, strict=True)):
+            if e is None or not e.valid:
+                continue
+            before, first = taken.get(e.order_book_id, (0, row))
+            if before & types:
+                raise T2tError(
+                    f"Order Book ID {e.order_book_id}: rows {first} and {row} take the same types"
+                )
+            taken[e.order_book_id] = (before | types, first)
+        for row in range(self.cam_entries):
+            e = entries[row] if row < len(entries) else None
+            self.write_row(Table.CAM, row, e.words() if e else [0, 0])
+
     def _check_row(self, table: Table, row: int) -> None:
         if not 0 <= row < self.rows(table):
             raise T2tError(f"table {table.name} has {self.rows(table)} rows")

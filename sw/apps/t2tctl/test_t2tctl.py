@@ -104,8 +104,16 @@ def test_set_problems() -> None:
     found = problems(RuleSet((LIFT, LIFT, other)))
     assert "lift-sima: the name is used twice" in found
     assert "other: flow 0 is speculative: one mode per flow" in found
-    assert problems(RuleSet((LIFT, replace(other, flow=1)))) == []
-    too_many = RuleSet(tuple(replace(LIFT, name=str(i)) for i in range(3)))
+    elsewhere = replace(other, flow=1, order_book_id=LIFT.order_book_id + 1)
+    assert problems(RuleSet((LIFT, elsewhere))) == []
+    book = LIFT.order_book_id  # the card fires the first rule for the book that takes the type
+    assert problems(RuleSet((LIFT, replace(other, flow=1, types="AE")))) == [
+        f"other: rule lift-sima takes type A on book {book} first: this never fires on it"
+    ]
+    assert problems(RuleSet((LIFT, replace(other, flow=1, types="E")))) == []
+    too_many = RuleSet(
+        tuple(replace(LIFT, name=str(i), order_book_id=LIFT.order_book_id + i) for i in range(3))
+    )
     assert problems(too_many, replace(UP, cam_entries=2)) == ["3 rules; the card holds 2"]
 
 
@@ -213,7 +221,8 @@ def test_apply_swaps_whole_images_and_keeps_unchanged_credits() -> None:
 
 def test_kill_and_rearm_after_the_book_returns_to_continuous() -> None:
     lab, players, session, ctl = lab_with_card()
-    rules = RuleSet((replace(LIFT, name="once"), replace(LIFT, rearm=True)), RULES.globals)
+    once = replace(LIFT, name="once", order_book_id=8)  # its book returns too, but it stays off
+    rules = RuleSet((once, replace(LIFT, rearm=True)), RULES.globals)
     ctl.apply(compile_image(rules, framers(session)))
     ctl.kill()
     sell_three(lab, players)
@@ -223,16 +232,22 @@ def test_kill_and_rearm_after_the_book_returns_to_continuous() -> None:
     ctl.disarm_all()
     market = MarketBook()
     for state, credits in (("HALTED", [0, 0]), ("CONTINUOUS", [0, 2])):
-        values: dict[str, Value] = {"timestamp_ns": 1, "order_book_id": 7, "state_name": state}
-        for update in market.apply(itch.encode("order_book_state", values)):
-            ctl.on_update(update, market)
+        for book in (8, 7):
+            values: dict[str, Value] = {
+                "timestamp_ns": 1, "order_book_id": book, "state_name": state
+            }  # fmt: skip
+            for update in market.apply(itch.encode("order_book_state", values)):
+                ctl.on_update(update, market)
         assert [ctl.t2t.credit(0), ctl.t2t.credit(1)] == credits, state
 
 
 def test_rearm_by_name() -> None:
     _, _, session, ctl = lab_with_card()
     rules = RuleSet(
-        tuple(replace(LIFT, name=n, credits=c) for n, c in (("a", 1), ("b", 2), ("c", 3)))
+        tuple(
+            replace(LIFT, name=n, credits=c, order_book_id=7 + i)
+            for i, (n, c) in enumerate((("a", 1), ("b", 2), ("c", 3)))
+        )
     )
     ctl.apply(compile_image(rules, framers(session)))
     ctl.disarm_all()
@@ -298,7 +313,7 @@ def test_the_image_must_fit_the_block() -> None:
     _, _, session, ctl = lab_with_card()
     card = Card.of(ctl.t2t, frozenset({0}), None)
     assert (card.cam_entries, card.slots) == (64, 64)
-    too_many = RuleSet(tuple(replace(LIFT, name=str(i)) for i in range(65)))
+    too_many = RuleSet(tuple(replace(LIFT, name=str(i), order_book_id=i) for i in range(65)))
     assert problems(too_many, card) == ["65 rules; the card holds 64"]
     with pytest.raises(T2tError, match="65 rules"):
         ctl.apply(compile_image(too_many, framers(session)))

@@ -16,7 +16,7 @@ SIM_DIRS := $(wildcard tb)
 SW_DIRS := $(wildcard sw tools)
 
 .PHONY: help venv lint lint-py lint-sh lint-sv tb-map gen gen-check sim test-sw hw-scan ooc \
-	eth-ll-bit hw-eth-ll hw-eth-ll-latency nic-bit nic-pcie-bit nic-tap as02dma
+	eth-ll-bit hw-eth-ll hw-eth-ll-latency nic-bit nic-pcie-bit nic-tap as02dma hw-port0-duplex
 
 help:
 	@echo "make venv          create .venv with the simulation and dev tools (uv sync)"
@@ -34,6 +34,7 @@ help:
 	@echo "                   FLOWS=16 makes port 0 an order port with 16 TCP flows)"
 	@echo "make nic-pcie-bit  the NIC with PCIe (XDMA) as the host channel"
 	@echo "make nic-tap       load the NIC over JTAG and bridge its ports to TAP devices sbe0/1"
+	@echo "make hw-port0-duplex  port 0 against the exchange daemon on the partner NIC (JTAG, ~1 min)"
 	@echo "make as02dma       build the BSP's PCIe driver library (for the PCIe host backend)"
 	@echo "Variables: JTAG_SERIAL=$(or $(JTAG_SERIAL),<auto>)  SYNC_STAGES=$(SYNC_STAGES)  GT_BYPASS=$(GT_BYPASS)"
 	@echo "           VIVADO_SETTINGS=$(VIVADO_SETTINGS)"
@@ -117,6 +118,10 @@ as02dma:
 
 nic-tap:
 	$(PYTHON) -m sw.pktio.tap --serial "$(JTAG_SERIAL)" --bitstream $(NIC_OUT)/top_nic.bit
+
+hw-port0-duplex:
+	$(PYTHON) -m tests.hw.port0_duplex --serial "$(JTAG_SERIAL)" --log docs/evidence/port0_duplex_jtag.log \
+		--pcap build/port0_duplex.pcap
 
 hw-eth-ll:
 	@$(VIVADO_BATCH) -source $(CURDIR)/tests/hw/eth_ll.tcl -tclargs $(ETH_LL_OUT)/top_eth_ll.bit 2>&1 \

@@ -1,8 +1,10 @@
 """`CsrBus` on the board through its JTAG-to-AXI master, in one persistent Vivado hardware session.
 
 Each access is a Tcl command that Vivado runs with the BSP's AXI helper
-(`bsp/scripts/tcl/as02mc04_axi.tcl`); a run of words goes in one command. Expect a few hundred KB/s:
-enough for registers, ping and session control, not for line-rate traffic.
+(`bsp/scripts/tcl/as02mc04_axi.tcl`); a run of words goes in one command. The design's JTAG-to-AXI
+master is AXI-Lite, so the helper still makes one transaction per word: about 5 ms each, under
+1 KB/s. A 200-byte frame takes about 0.2 s. That is enough for registers, ping and session
+control, not for a feed at full rate.
 
 `JtagBus.open` opens only the JTAG cable it is given (`serial`, or `$JTAG_SERIAL`). It never
 auto-detects, which would open every cable on the server. A bitstream is loaded over JTAG only,

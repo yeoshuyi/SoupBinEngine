@@ -147,7 +147,8 @@ module nic_pcie_path (
         .s_axil_rvalid(axil_rvalid), .s_axil_rready(axil_rready),
         .gt_reset(), .sfp0_loopback(), .sfp1_loopback(), .tx_polarity(), .rx_polarity(),
         .qpll0_lock(1'b1), .tx_done(1'b1), .rx_done(1'b1), .power_good(2'b11), .mod_abs(2'b00),
-        .los(2'b00), .tx_fault(2'b00)
+        .los(2'b00), .tx_fault(2'b00),
+        .drp_en(), .drp_we(), .drp_addr(), .drp_di(), .drp_do('0), .drp_rdy(1'b0)
     );
 
 endmodule

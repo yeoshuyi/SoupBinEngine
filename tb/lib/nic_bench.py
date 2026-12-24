@@ -8,9 +8,10 @@ from typing import Any
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, RisingEdge, Timer
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 from cocotbext.axi import AxiLiteBus, AxiLiteMaster
 
+from sw.hal.mock_nic import SYSMON_CODES
 from sw.hal.sim import SimBus
 from sw.pktio import pcap
 from tb.lib.frames import mixed
@@ -25,6 +26,29 @@ async def both_rx_clocks(dut: Any) -> None:
         await Timer(3103, unit="ps")
         dut.rx_clk.value = 0b00
         await Timer(3103, unit="ps")
+
+
+DRP_LATENCY = 3
+
+
+async def sysmon_drp(dut: Any, regs: dict[int, int]) -> None:
+    """A SYSMONE4's DRP on host_clk: DRDY a few cycles after DEN, with DO on a read; a write
+    stores DI. It starts with the mock card's readings (MockNic.drp)."""
+    dut.drp_rdy.value = 0
+    dut.drp_do.value = 0
+    while True:
+        await RisingEdge(dut.host_clk)
+        if not int(dut.drp_en.value):
+            continue
+        addr = int(dut.drp_addr.value)
+        if int(dut.drp_we.value):
+            regs[addr] = int(dut.drp_di.value)
+        await ClockCycles(dut.host_clk, DRP_LATENCY)
+        await FallingEdge(dut.host_clk)
+        dut.drp_do.value = regs.get(addr, 0)
+        dut.drp_rdy.value = 1
+        await FallingEdge(dut.host_clk)
+        dut.drp_rdy.value = 0
 
 
 def feed_and_mixed_frames(rng: random.Random) -> tuple[list[bytes], list[bytes]]:
@@ -45,7 +69,8 @@ def feed_and_mixed_frames(rng: random.Random) -> tuple[list[bytes], list[bytes]]
 
 
 async def start_nic_core(dut: Any) -> SimBus:
-    """Clocks, reset and a cable between nic_core's cages; returns once both have block lock."""
+    """Clocks, reset, a cable between nic_core's cages and a SYSMON on the DRP; returns once both
+    cages have block lock."""
     Clock(dut.clk, 6206, unit="ps").start()
     cocotb.start_soon(both_rx_clocks(dut))
     Clock(dut.host_clk, 10, unit="ns").start()
@@ -68,6 +93,7 @@ async def start_nic_core(dut: Any) -> SimBus:
     dut.rx_rst.value = 0b11
     master = AxiLiteMaster(AxiLiteBus.from_prefix(dut, "s_axil"), dut.host_clk, dut.host_rst)
     cocotb.start_soon(cable(dut.clk, dut.serdes_tx_data, dut.serdes_rx_data, (13, 41)))
+    cocotb.start_soon(sysmon_drp(dut, dict(SYSMON_CODES)))
     await ClockCycles(dut.host_clk, 4)
     dut.rst.value = dut.host_rst.value = 0
     dut.rx_rst.value = 0

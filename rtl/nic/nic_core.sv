@@ -3,7 +3,9 @@
 // and JTAG-to-AXI; simulation drives the serial data and AXI-Lite directly.
 //
 // Host address map (128 KB windows, host_clk):
-//   0x00000 registers (nic_csr; the block repeats every 1 KB in its window)
+//   0x00000 registers (nic_csr; the block repeats every 1 KB up to 0x10000)
+//   0x10000 DRP (bsp_axil_drp): DRP register n at 0x10000 + 4 n, for the top's SYSMONE4 (repeats
+//           every 1 KB up to 0x20000)
 //   0x20000 + p x 0x80000: port p receive data   (slot s word k at 8 x (256 s + k), read-only)
 //   0x40000 + p x 0x80000: port p receive headers (slot s at 16 s, host_pkt_pkg::pkt_hdr_t)
 //   0x60000 + p x 0x80000: port p transmit data  (write-only)
@@ -11,14 +13,14 @@
 // A 64-bit data word or 128-bit header is written lane by lane, its top 32-bit lane last
 // (axil_ring_port). The match table and preempt_en cross into clk through per-bit synchronisers:
 // change table entries while the traffic they match is quiet, or a frame may be routed by a
-// half-written entry. Status crosses the other way.
+// half-written entry. Status crosses the other way; the traffic counters cross as snapshots.
 // With FLOWS > 0, port 0 is an order port: its flow table (FLOWS flows) takes host commands
 // through the flow_* registers, and its transmit stamper stamps the frames of the flows the card
 // owns (see nic_port); hot frames name their flow with hot_tx_flow and hot_tx_ctr.
 // Parameters : SYNC_STAGES (receive clock crossing), FLOWS (port 0's flows: 0, or 1..16)
 // Latency    : see nic_port
 // Back-press.: hot_tx_tready per port
-// Resources  : two nic_port, nic_csr, nine AXI-Lite windows, about 4000 synchroniser flip-flops
+// Resources  : two nic_port, nic_csr, nine AXI-Lite windows, about 4600 synchroniser flip-flops
 
 `default_nettype none
 
@@ -88,11 +90,19 @@ module nic_core
     input  wire  [1:0]          power_good,
     input  wire  [1:0]          mod_abs,
     input  wire  [1:0]          los,
-    input  wire  [1:0]          tx_fault
+    input  wire  [1:0]          tx_fault,
+
+    // DRP of the top's SYSMONE4 (host_clk is its DCLK)
+    output logic                drp_en,
+    output logic                drp_we,
+    output logic [7:0]          drp_addr,
+    output logic [15:0]         drp_di,
+    input  wire  [15:0]         drp_do,
+    input  wire                 drp_rdy
 );
 
     localparam int unsigned SLOTS = 64, SLOT_WORDS = 256, ENTRIES = 4;
-    localparam int unsigned WINDOWS = 9, WINDOW_W = 17;
+    localparam int unsigned WINDOWS = 9, WINDOW_W = 17, HALF_W = 16;
 
     // ------------------------------------------------------------------ address map
     logic [WINDOWS*WINDOW_W-1:0] w_awaddr, w_araddr;
@@ -121,9 +131,36 @@ module nic_core
         .m_axil_rvalid(w_rvalid), .m_axil_rready(w_rready)
     );
 
+    // The register window's halves: the registers, then the DRP.
+    logic [2*HALF_W-1:0] r_awaddr, r_araddr;
+    logic [1:0]          r_awvalid, r_awready, r_wvalid, r_wready, r_bvalid, r_bready;
+    logic [1:0]          r_arvalid, r_arready, r_rvalid, r_rready;
+    logic [63:0]         r_wdata, r_rdata;
+    logic [7:0]          r_wstrb;
+    logic [3:0]          r_bresp, r_rresp;
+
+    bsp_axil_demux #(.SLAVES(2), .ADDR_W(WINDOW_W), .WINDOW_W(HALF_W)) reg_demux_i (
+        .clk(host_clk), .rst(host_rst),
+        .s_axil_awaddr(w_awaddr[0 +: WINDOW_W]), .s_axil_awvalid(w_awvalid[0]),
+        .s_axil_awready(w_awready[0]), .s_axil_wdata(w_wdata[0 +: 32]),
+        .s_axil_wstrb(w_wstrb[0 +: 4]), .s_axil_wvalid(w_wvalid[0]), .s_axil_wready(w_wready[0]),
+        .s_axil_bresp(w_bresp[0 +: 2]), .s_axil_bvalid(w_bvalid[0]), .s_axil_bready(w_bready[0]),
+        .s_axil_araddr(w_araddr[0 +: WINDOW_W]), .s_axil_arvalid(w_arvalid[0]),
+        .s_axil_arready(w_arready[0]), .s_axil_rdata(w_rdata[0 +: 32]),
+        .s_axil_rresp(w_rresp[0 +: 2]), .s_axil_rvalid(w_rvalid[0]), .s_axil_rready(w_rready[0]),
+        .m_axil_awaddr(r_awaddr), .m_axil_awvalid(r_awvalid), .m_axil_awready(r_awready),
+        .m_axil_wdata(r_wdata), .m_axil_wstrb(r_wstrb), .m_axil_wvalid(r_wvalid),
+        .m_axil_wready(r_wready), .m_axil_bresp(r_bresp), .m_axil_bvalid(r_bvalid),
+        .m_axil_bready(r_bready), .m_axil_araddr(r_araddr), .m_axil_arvalid(r_arvalid),
+        .m_axil_arready(r_arready), .m_axil_rdata(r_rdata), .m_axil_rresp(r_rresp),
+        .m_axil_rvalid(r_rvalid), .m_axil_rready(r_rready)
+    );
+
     // ------------------------------------------------------------------ registers
     logic [1:0][6:0]  rx_head, rx_tail, tx_head, tx_tail;
     logic [1:0][31:0] rx_drops, rx_oversize, tx_bad, preemptions;
+    logic [1:0][31:0] rx_frames, rx_fcs_errors, tx_frames, tx_fcs_errors;
+    logic [1:0][63:0] rx_bytes, tx_bytes;
     logic [7:0]       m_enable, m_mirror;
     logic [7:0][1:0]  m_sinks;
     logic [7:0][31:0] m_mac_lo, k_mac_lo, m_ip, k_ip;
@@ -151,13 +188,13 @@ module nic_core
 
     nic_csr regs_i (
         .clk(host_clk), .rst(host_rst),
-        .s_axil_awaddr(w_awaddr[0 +: 10]), .s_axil_awvalid(w_awvalid[0]),
-        .s_axil_awready(w_awready[0]), .s_axil_wdata(w_wdata[0 +: 32]),
-        .s_axil_wstrb(w_wstrb[0 +: 4]), .s_axil_wvalid(w_wvalid[0]), .s_axil_wready(w_wready[0]),
-        .s_axil_bresp(w_bresp[0 +: 2]), .s_axil_bvalid(w_bvalid[0]), .s_axil_bready(w_bready[0]),
-        .s_axil_araddr(w_araddr[0 +: 10]), .s_axil_arvalid(w_arvalid[0]),
-        .s_axil_arready(w_arready[0]), .s_axil_rdata(w_rdata[0 +: 32]),
-        .s_axil_rresp(w_rresp[0 +: 2]), .s_axil_rvalid(w_rvalid[0]), .s_axil_rready(w_rready[0]),
+        .s_axil_awaddr(r_awaddr[0 +: 10]), .s_axil_awvalid(r_awvalid[0]),
+        .s_axil_awready(r_awready[0]), .s_axil_wdata(r_wdata[0 +: 32]),
+        .s_axil_wstrb(r_wstrb[0 +: 4]), .s_axil_wvalid(r_wvalid[0]), .s_axil_wready(r_wready[0]),
+        .s_axil_bresp(r_bresp[0 +: 2]), .s_axil_bvalid(r_bvalid[0]), .s_axil_bready(r_bready[0]),
+        .s_axil_araddr(r_araddr[0 +: 10]), .s_axil_arvalid(r_arvalid[0]),
+        .s_axil_arready(r_arready[0]), .s_axil_rdata(r_rdata[0 +: 32]),
+        .s_axil_rresp(r_rresp[0 +: 2]), .s_axil_rvalid(r_rvalid[0]), .s_axil_rready(r_rready[0]),
         .scratch(),
         .ctrl_sfp0_loopback(sfp0_loopback), .ctrl_sfp1_loopback(sfp1_loopback),
         .ctrl_tx_polarity(tx_polarity), .ctrl_rx_polarity(rx_polarity),
@@ -180,7 +217,24 @@ module nic_core
         .flow_go_go(), .flow_go_wr(flow_go), .flow_status_busy(flow_busy[0]),
         .flow_status_refused(flow_refused[0]), .flow_status_flows(5'(FLOWS)),
         .flow_rd_lo(flow_rd_value[0][31:0]), .flow_rd_hi(flow_rd_value[0][63:32]),
-        .flow_lost(flow_lost[0])
+        .flow_lost(flow_lost[0]),
+        .rx_frames(rx_frames), .rx_bytes_lo({rx_bytes[1][31:0], rx_bytes[0][31:0]}),
+        .rx_bytes_hi({rx_bytes[1][63:32], rx_bytes[0][63:32]}), .rx_fcs_errors(rx_fcs_errors),
+        .tx_frames(tx_frames), .tx_bytes_lo({tx_bytes[1][31:0], tx_bytes[0][31:0]}),
+        .tx_bytes_hi({tx_bytes[1][63:32], tx_bytes[0][63:32]}), .tx_fcs_errors(tx_fcs_errors)
+    );
+
+    bsp_axil_drp #(.DRP_ADDR_W(8), .ADDR_W(10)) drp_i (
+        .clk(host_clk), .rst(host_rst),
+        .s_axil_awaddr(r_awaddr[HALF_W +: 10]), .s_axil_awvalid(r_awvalid[1]),
+        .s_axil_awready(r_awready[1]), .s_axil_wdata(r_wdata[32 +: 32]),
+        .s_axil_wstrb(r_wstrb[4 +: 4]), .s_axil_wvalid(r_wvalid[1]), .s_axil_wready(r_wready[1]),
+        .s_axil_bresp(r_bresp[2 +: 2]), .s_axil_bvalid(r_bvalid[1]), .s_axil_bready(r_bready[1]),
+        .s_axil_araddr(r_araddr[HALF_W +: 10]), .s_axil_arvalid(r_arvalid[1]),
+        .s_axil_arready(r_arready[1]), .s_axil_rdata(r_rdata[32 +: 32]),
+        .s_axil_rresp(r_rresp[2 +: 2]), .s_axil_rvalid(r_rvalid[1]), .s_axil_rready(r_rready[1]),
+        .drp_en(drp_en), .drp_we(drp_we), .drp_addr(drp_addr), .drp_di(drp_di), .drp_do(drp_do),
+        .drp_rdy(drp_rdy)
     );
 
     // The match table, as the classifier wants it, crossed into clk with preempt_en.
@@ -237,8 +291,10 @@ module nic_core
             .hot_tx_tstart(hot_tx_tstart[p]), .hot_tx_started(hot_tx_started[p]),
             .hot_tx_flow(hot_tx_flow[p]), .hot_tx_ctr(hot_tx_ctr[p]),
             .block_lock(block_lock[p]), .cdc_overflow(cdc_overflow_clk[p]),
-            .demux_overflow(demux_overflow_clk[p]), .preemptions(preemptions[p]),
-            .host_clk(host_clk), .host_rst(host_ring_rst),
+            .demux_overflow(demux_overflow_clk[p]),
+            .host_clk(host_clk), .host_rst(host_ring_rst), .preemptions(preemptions[p]),
+            .rx_frames(rx_frames[p]), .rx_bytes(rx_bytes[p]), .rx_fcs_errors(rx_fcs_errors[p]),
+            .tx_frames(tx_frames[p]), .tx_bytes(tx_bytes[p]), .tx_fcs_errors(tx_fcs_errors[p]),
             .rx_rd_en(rx_rd_en), .rx_rd_addr(rx_rd_addr), .rx_rd_data(rx_rd_data),
             .rx_hdr_rd_en(rx_hdr_rd_en), .rx_hdr_rd_addr(rx_hdr_rd_addr),
             .rx_hdr_rd_data(rx_hdr_rd_data), .rx_head(rx_head[p]), .rx_tail(rx_tail[p]),
@@ -318,8 +374,9 @@ module nic_core
                                   .q(demux_overflow_host[p]));
     end
 
-    // The register block decodes 1 KB and repeats through the rest of its window.
-    wire unused_ok = &{1'b0, w_awaddr[WINDOW_W-1:10], w_araddr[WINDOW_W-1:10], flow_busy[1],
+    // The registers and the DRP decode 1 KB each and repeat through the rest of their halves.
+    wire unused_ok = &{1'b0, r_awaddr[HALF_W-1:10], r_araddr[HALF_W-1:10],
+                       r_awaddr[2*HALF_W-1:HALF_W+10], r_araddr[2*HALF_W-1:HALF_W+10], flow_busy[1],
                        flow_refused[1], flow_rd_value[1], flow_lost[1], 1'b0};
 
 endmodule

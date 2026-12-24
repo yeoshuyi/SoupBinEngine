@@ -14,12 +14,15 @@ from sw.hal.nic import (
     NEAR_END_PMA,
     SLOT_BYTES,
     SLOTS,
+    SYSMON_BASE,
     FrameHeader,
     Nic,
     NicError,
     Ring,
+    Traffic,
     window,
 )
+from sw.hal.regmaps.nic import BLOCK
 from sw.pktio import udp
 
 FEED = udp.Datagram(
@@ -236,7 +239,8 @@ def test_bus_errors_match_the_address_map() -> None:
     for address in (0x3FC, window(0, Ring.RX_HEADER) + SLOTS * HEADER_BYTES, 9 * 0x20000, 0x2):
         with pytest.raises(BusError):
             card.read32(address)
-    assert card.read32(0x400) == card.read32(0), "the register block repeats through its window"
+    assert card.read32(0x400) == card.read32(0), "the register block repeats up to the DRP"
+    assert card.read32(SYSMON_BASE + 0x400) == card.read32(SYSMON_BASE), "the DRP repeats too"
     assert card.read32(window(0, Ring.TX_DATA)) == 0, "transmit rings read 0"
 
 
@@ -258,3 +262,72 @@ def test_a_tag_for_a_flow_the_card_lacks_is_refused() -> None:
     with pytest.raises(ValueError, match="one tag"):
         nic.send(0, [frame(1)], tags=[])
     assert nic.send(0, [frame(1)], tags=[None]) == 1
+
+
+def test_traffic_counts_frames_and_bytes_each_way() -> None:
+    card = MockNic()
+    card.cable = {0: 1, 1: 0}
+    nic = Nic(card)
+    nic.send(0, [frame(1, 100), frame(2, 64)])
+    nic.send(0, [frame(3, 80)], poison=True)
+    assert nic.traffic(0) == Traffic(0, 0, 0, 3, 244, 1)
+    assert nic.traffic(1) == Traffic(3, 244, 1, 0, 0, 0), "the bad frame counts, as an FCS error"
+
+
+def test_a_byte_counter_is_read_whole_across_a_carry() -> None:
+    class Carrying(MockNic):
+        """rx_bytes of port 0 carries into its high half between the first two reads."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.reads = 0
+
+        def read32(self, address: int) -> int:
+            if address == BLOCK.register("rx_bytes_hi").address(0):
+                self.reads += 1
+                return 0 if self.reads == 1 else 1
+            if address == BLOCK.register("rx_bytes_lo").address(0):
+                return 0xFFFFFFF0 if self.reads == 1 else 0x10
+            return super().read32(address)
+
+    traffic = Nic(Carrying()).traffic(0)
+    assert traffic is not None and traffic.rx_bytes == 1 << 32 | 0x10
+
+
+def test_a_counter_that_never_holds_still_is_an_error() -> None:
+    class Racing(MockNic):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reads = 0
+
+        def read32(self, address: int) -> int:
+            if address == BLOCK.register("tx_bytes_hi").address(1):
+                self.reads += 1
+                return self.reads
+            return super().read32(address)
+
+    with pytest.raises(NicError, match="tx_bytes of port 1"):
+        Nic(Racing()).traffic(1)
+
+
+def test_sysmon_readings_in_degrees_and_volts() -> None:
+    card = MockNic()
+    card.drp[0x00] = 0x8000
+    sysmon = Nic(card).sysmon()
+    assert sysmon is not None
+    assert round(sysmon.temperature_c, 2) == round(0x8000 * 509.3140064 / 65536 - 280.2308787, 2)
+    assert (round(sysmon.vccint_v, 3), round(sysmon.vccaux_v, 3)) == (0.85, 1.8)
+    card.write32(SYSMON_BASE + 4 * 0x41, 0x1_2000)
+    assert card.drp[0x41] == 0x2000, "DRP registers are 16 bits"
+
+
+def test_a_bitstream_without_telemetry_reads_none() -> None:
+    class Old(MockNic):
+        def read32(self, address: int) -> int:
+            if address == BLOCK.register("version").address():
+                return 0x00010000
+            return super().read32(address)
+
+    nic = Nic(Old())
+    assert not nic.has_telemetry
+    assert nic.traffic(0) is None and nic.sysmon() is None

@@ -6,13 +6,15 @@
 // and these registers hold the ring indices (frames, wrapping at twice the slot count). The match
 // table routes received frames: entry e (port e / 4, entry e % 4 of that port, lowest first) sends
 // a matching frame to its sinks (bit 0 the host ring, bit 1 the hot path), plus the host ring if
-// mirror is set; a frame no entry matches goes to the host ring. Counters run freely from reset.
+// mirror is set; a frame no entry matches goes to the host ring. Counters run freely from reset and
+// wrap; the port counters (0x380 + 0x20 p) and preemptions are snapshots a few cycles behind the
+// line.
 //
 // Registers (byte offset; access, bits, field = reset):
 //   0x000 id: Board family, "AS02".
 //        const [31:0]  value = 0x41533032
 //   0x004 version: Register map version, 0xMMMMmmmm.
-//        const [31:0]  value = 0x10000
+//        const [31:0]  value = 0x10001
 //   0x008 design: Design, "NIC1".
 //        const [31:0]  value = 0x4e494331
 //   0x00c scratch: Free for software, to check register access.
@@ -111,6 +113,24 @@
 //   0x318 flow_rd_hi: The last read's value, bits 63..32.
 //        ro    [31:0]  value
 //   0x31c flow_lost: Commands sent while busy, and so ignored.
+//        ro    [31:0]  value
+//   0x380 rx_frames x2 (stride 0x20): Frames received, the bad ones included.
+//        ro    [31:0]  value
+//   0x384 rx_bytes_lo x2 (stride 0x20): Bytes received, without the FCS, bits 31..0. Read
+//        rx_bytes_hi, this, then rx_bytes_hi again; if it changed, read again.
+//        ro    [31:0]  value
+//   0x388 rx_bytes_hi x2 (stride 0x20): Bytes received, bits 63..32.
+//        ro    [31:0]  value
+//   0x38c rx_fcs_errors x2 (stride 0x20): Frames received with a bad FCS, or cut short.
+//        ro    [31:0]  value
+//   0x390 tx_frames x2 (stride 0x20): Frames sent, the bad ones included.
+//        ro    [31:0]  value
+//   0x394 tx_bytes_lo x2 (stride 0x20): Bytes sent, without the FCS, bits 31..0 (read as
+//        rx_bytes_lo).
+//        ro    [31:0]  value
+//   0x398 tx_bytes_hi x2 (stride 0x20): Bytes sent, bits 63..32.
+//        ro    [31:0]  value
+//   0x39c tx_fcs_errors x2 (stride 0x20): Frames sent with a bad FCS on purpose: poisoned or cut.
 //        ro    [31:0]  value
 // Parameters : none
 // Latency    : read data 2 cycles after the AR handshake cycle; a write changes rw, w1c
@@ -225,7 +245,23 @@ module nic_csr (
 
     input  wire  [31:0]      flow_rd_hi,
 
-    input  wire  [31:0]      flow_lost
+    input  wire  [31:0]      flow_lost,
+
+    input  wire  [1:0][31:0] rx_frames,
+
+    input  wire  [1:0][31:0] rx_bytes_lo,
+
+    input  wire  [1:0][31:0] rx_bytes_hi,
+
+    input  wire  [1:0][31:0] rx_fcs_errors,
+
+    input  wire  [1:0][31:0] tx_frames,
+
+    input  wire  [1:0][31:0] tx_bytes_lo,
+
+    input  wire  [1:0][31:0] tx_bytes_hi,
+
+    input  wire  [1:0][31:0] tx_fcs_errors
 );
 
     logic        reg_wr, reg_rd, reg_werr, reg_rerr;
@@ -1382,7 +1418,7 @@ module nic_csr (
                 reg_rdata[31:0] = 32'h41533032;
             end
             10'h004: begin
-                reg_rdata[31:0] = 32'h00010000;
+                reg_rdata[31:0] = 32'h00010001;
             end
             10'h008: begin
                 reg_rdata[31:0] = 32'h4e494331;
@@ -1750,6 +1786,54 @@ module nic_csr (
             10'h31c: begin
                 reg_rdata[31:0] = flow_lost;
             end
+            10'h380: begin
+                reg_rdata[31:0] = rx_frames[0];
+            end
+            10'h3a0: begin
+                reg_rdata[31:0] = rx_frames[1];
+            end
+            10'h384: begin
+                reg_rdata[31:0] = rx_bytes_lo[0];
+            end
+            10'h3a4: begin
+                reg_rdata[31:0] = rx_bytes_lo[1];
+            end
+            10'h388: begin
+                reg_rdata[31:0] = rx_bytes_hi[0];
+            end
+            10'h3a8: begin
+                reg_rdata[31:0] = rx_bytes_hi[1];
+            end
+            10'h38c: begin
+                reg_rdata[31:0] = rx_fcs_errors[0];
+            end
+            10'h3ac: begin
+                reg_rdata[31:0] = rx_fcs_errors[1];
+            end
+            10'h390: begin
+                reg_rdata[31:0] = tx_frames[0];
+            end
+            10'h3b0: begin
+                reg_rdata[31:0] = tx_frames[1];
+            end
+            10'h394: begin
+                reg_rdata[31:0] = tx_bytes_lo[0];
+            end
+            10'h3b4: begin
+                reg_rdata[31:0] = tx_bytes_lo[1];
+            end
+            10'h398: begin
+                reg_rdata[31:0] = tx_bytes_hi[0];
+            end
+            10'h3b8: begin
+                reg_rdata[31:0] = tx_bytes_hi[1];
+            end
+            10'h39c: begin
+                reg_rdata[31:0] = tx_fcs_errors[0];
+            end
+            10'h3bc: begin
+                reg_rdata[31:0] = tx_fcs_errors[1];
+            end
             default: reg_rerr = 1'b1;
         endcase
     end
@@ -1772,7 +1856,10 @@ module nic_csr (
             10'h11c, 10'h15c, 10'h19c, 10'h1dc, 10'h21c, 10'h25c,
             10'h29c, 10'h2dc, 10'h120, 10'h160, 10'h1a0, 10'h1e0,
             10'h220, 10'h260, 10'h2a0, 10'h2e0, 10'h300, 10'h304,
-            10'h308, 10'h30c, 10'h310, 10'h314, 10'h318, 10'h31c: reg_werr = 1'b0;
+            10'h308, 10'h30c, 10'h310, 10'h314, 10'h318, 10'h31c,
+            10'h380, 10'h3a0, 10'h384, 10'h3a4, 10'h388, 10'h3a8,
+            10'h38c, 10'h3ac, 10'h390, 10'h3b0, 10'h394, 10'h3b4,
+            10'h398, 10'h3b8, 10'h39c, 10'h3bc: reg_werr = 1'b0;
             default: reg_werr = 1'b1;
         endcase
     end

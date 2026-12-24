@@ -35,6 +35,7 @@ from sw.hal.nic import (
     PORTS,
     SLOT_BYTES,
     SLOTS,
+    SYSMON_BASE,
     WINDOW_BYTES,
     FrameHeader,
     Ring,
@@ -49,6 +50,9 @@ from sw.hal.t2t import T2T_BASE
 WINDOWS = 1 + 4 * PORTS
 _HEADER_LANES = HEADER_BYTES // WORD_BYTES
 _PREAMBLE_FCS_GAP = 8 + 4 + 12  # bytes of line time around each frame
+_DRP_REGS = 256
+# The mock SYSMON's readings, as UG580 codes: 45.0 C, VCCINT 0.85 V, VCCAUX 1.80 V, VCCBRAM 0.85 V.
+SYSMON_CODES = {0x00: 0xA379, 0x01: 0x4889, 0x02: 0x9999, 0x06: 0x4889}
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,7 @@ class MockNic(WordBus):
         }
         self._stored = {a: r.reset for a, (r, _) in self._regs.items()}
         self._counts: dict[tuple[str, int], int] = {}
+        self.drp = dict(SYSMON_CODES)  # the SYSMON's DRP registers
         self._rx_head = [0] * PORTS
         self._tx_tail = [0] * PORTS
         self._rx_data = [bytearray(SLOTS * SLOT_BYTES) for _ in range(PORTS)]
@@ -109,6 +114,7 @@ class MockNic(WordBus):
             self.t2t.link_changed(stamp)  # in case the lock changed without set_lock
         if not self.block_lock[port]:
             return
+        self._traffic("rx", port, frame, bad)
         if self.t2t is not None and port == 0:  # the order port: the block watches its flows
             self.t2t.on_order_rx(frame, self.flow_table.inbound(frame), stamp)
         sinks, _ = route(read_match_table(self._block, port), frame, HOST_SINK)
@@ -145,6 +151,7 @@ class MockNic(WordBus):
         return poisoned, seq
 
     def _line_out(self, port: int, sent: SentFrame) -> None:
+        self._traffic("tx", port, sent.data, sent.poison)
         loopback = BLOCK.register("ctrl").field(f"sfp{port}_loopback")
         if loopback.get(self._reg("ctrl")) == NEAR_END_PMA:
             self.arrive(port, sent.data, bad=sent.poison)
@@ -186,8 +193,15 @@ class MockNic(WordBus):
     def _reg(self, name: str, index: int = 0) -> int:
         return self._stored[BLOCK.register(name).address(index)]
 
-    def _count(self, name: str, port: int) -> None:
-        self._counts[name, port] = (self._counts.get((name, port), 0) + 1) & 0xFFFFFFFF
+    def _count(self, name: str, port: int, by: int = 1, bits: int = 32) -> None:
+        self._counts[name, port] = (self._counts.get((name, port), 0) + by) % (1 << bits)
+
+    def _traffic(self, side: str, port: int, frame: bytes, bad: bool) -> None:
+        """The port counters, as port_stats counts the stream past the MAC."""
+        self._count(f"{side}_frames", port)
+        self._count(f"{side}_bytes", port, len(frame), 64)
+        if bad:
+            self._count(f"{side}_fcs_errors", port)
 
     def _status(self) -> int:
         lock = sum(int(b) << p for p, b in enumerate(self.block_lock))
@@ -209,6 +223,9 @@ class MockNic(WordBus):
             return self._flow_answer[1] & 0xFFFFFFFF
         if reg.name == "flow_rd_hi":
             return self._flow_answer[1] >> 32
+        for half, shift in (("_lo", 0), ("_hi", 32)):
+            if reg.name.endswith("_bytes" + half):
+                return self._counts.get((reg.name[: -len(half)], index), 0) >> shift & 0xFFFFFFFF
         if all(f.access is Access.RO for f in reg.fields):
             return self._counts.get((reg.name, index), 0)
         return self._stored[offset]
@@ -245,7 +262,7 @@ class MockNic(WordBus):
         if not 0 <= w < WINDOWS:
             raise BusError(f"address {address:#x}: DECERR")
         if w == 0:
-            return w, 0, None, offset % (1 << BLOCK.address_bits)
+            return w, 0, None, offset
         ring = Ring((w - 1) % 4 + 1)
         size = SLOTS * (HEADER_BYTES if ring in (Ring.RX_HEADER, Ring.TX_HEADER) else SLOT_BYTES)
         if offset >= size:
@@ -257,13 +274,20 @@ class MockNic(WordBus):
             return None
         return (address - T2T_BASE) % (1 << T2T_BLOCK.address_bits)  # repeats through its window
 
+    @staticmethod
+    def _drp_addr(offset: int) -> int:
+        """The DRP register at a register-window offset; the DRP repeats every 1 KB."""
+        return (offset - SYSMON_BASE) // WORD_BYTES % _DRP_REGS
+
     def read32(self, address: int) -> int:
         t2t = self._t2t_offset(address)
         if t2t is not None and self.t2t is not None:
             return self.t2t.read32(t2t)
         _, port, ring, offset = self._decode(address)
+        if ring is None and offset >= SYSMON_BASE:
+            return self.drp.get(self._drp_addr(offset), 0)
         if ring is None:
-            return self._csr_read(offset)
+            return self._csr_read(offset % (1 << BLOCK.address_bits))
         if ring is Ring.RX_DATA:
             return int.from_bytes(self._rx_data[port][offset : offset + 4], "little")
         if ring is Ring.RX_HEADER:
@@ -277,8 +301,10 @@ class MockNic(WordBus):
         if t2t is not None and self.t2t is not None:
             return self.t2t.write32(t2t, value)
         _, port, ring, offset = self._decode(address)
-        if ring is None:
-            self._csr_write(offset, value)
+        if ring is None and offset >= SYSMON_BASE:
+            self.drp[self._drp_addr(offset)] = value & 0xFFFF
+        elif ring is None:
+            self._csr_write(offset % (1 << BLOCK.address_bits), value)
         elif ring is Ring.TX_DATA:
             self._tx_data[port][offset : offset + 4] = value.to_bytes(4, "little")
         elif ring is Ring.TX_HEADER:

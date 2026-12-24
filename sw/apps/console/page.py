@@ -530,7 +530,8 @@ function drawOrderLatency(L, mode) {
     if (x.total_ns > max) { g.fillStyle = "#f2555a"; g.fillRect(left, top - 4, Math.max(1, bw - 0.5), 3); }
   });
   g.fillStyle = "#5d6976"; g.textAlign = "left"; g.textBaseline = "alphabetic";
-  if (o.length) g.fillText(new Date(o[0].at_ns / 1e6).toLocaleTimeString(), AXIS + 2 + (n - o.length) * bw, h - 5);
+  const first = AXIS + 2 + (n - o.length) * bw;  // under the oldest bar, if clear of "now"
+  if (o.length && first < w - 130) g.fillText(new Date(o[0].at_ns / 1e6).toLocaleTimeString(), first, h - 5);
   g.textAlign = "right"; g.fillText("now", w - 6, h - 5);
 
   [g, w, h] = sized("ol_hist");

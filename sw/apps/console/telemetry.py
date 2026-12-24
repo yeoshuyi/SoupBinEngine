@@ -163,9 +163,11 @@ def collect(rt: Runtime) -> dict[str, object]:
             "power_good": link.power_good[p], "cdc_overflow": link.cdc_overflow[p],
             "demux_overflow": link.demux_overflow[p], **asdict(nic.counters(p)),
             "tx_free": nic.tx_free(p), "rx_waiting": nic.rx_waiting(p),
+            "traffic": None if (traffic := nic.traffic(p)) is None else asdict(traffic),
         }
         for p in range(2)
     ]  # fmt: skip
+    sysmon = nic.sysmon()
     table = nic.flows()
     flows = []
     for i in range(len(rt.sessions)):
@@ -191,7 +193,9 @@ def collect(rt: Runtime) -> dict[str, object]:
                 "rx_done": link.rx_done,
             },
             "ports": ports,
-            "sysmon": None,  # the card's SYSMON comes with the telemetry RTL (#117)
+            "sysmon": None
+            if sysmon is None
+            else {k: round(v, 3) for k, v in asdict(sysmon).items()},
             "pcie": None if modelled else read_pci(rt.config.pci_address),
         },
         "flows": flows,

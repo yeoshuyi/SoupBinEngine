@@ -196,6 +196,8 @@ kernel's TCP/UDP stack, which is a more realistic counterparty than the lab's us
   cursor the caller keeps, with the cursors for the next call. It is what a console attached to
   the daemon reads every few milliseconds. A cursor that fell out of the ring says how many items
   it missed;
+- `feed`: the feed's messages already sent, from a sequence number, a page at a time: what a
+  console that starts after the daemon replays to build its books;
 - `tap`: the TAP device's file descriptor, passed with the answer (`SCM_RIGHTS`), see below;
 - `stop` ends the daemon.
 

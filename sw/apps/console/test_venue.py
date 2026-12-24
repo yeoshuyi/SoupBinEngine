@@ -1,0 +1,126 @@
+"""`DaemonVenue` against the exchange daemon on loopback, with no privileges: a datagram socket
+pair stands in for the TAP, so frames keep their edges as on a TAP. The namespace run with a
+real TAP is `tools/mock_titan/test_netns.py`."""
+
+from __future__ import annotations
+
+import os
+import socket
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from sw.apps.console.venue import DaemonVenue
+from sw.book.market import MarketBook
+from sw.hal.mock_nic import MockNic, SentFrame
+from sw.pktio.profile import Profile
+from tools.mock_titan import control
+from tools.mock_titan.test_kernel import Daemon
+
+PROFILE = Profile()
+
+
+@pytest.fixture
+def pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Daemon, socket.socket]]:
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    ours.setblocking(False)  # as open_tap opens a TAP
+    monkeypatch.setattr(control, "open_tap", lambda _name: os.dup(ours.fileno()))
+    d = Daemon(tmp_path, tap="lo")
+    yield d, theirs
+    d.stop()
+    ours.close()
+    theirs.close()
+
+
+def test_the_venue_reads_the_daemon_and_drives_it(pair: tuple[Daemon, socket.socket]) -> None:
+    daemon, kernel = pair
+    venue = DaemonVenue(daemon.path, PROFILE, MockNic(flows=2), depth=3)
+    try:
+        assert {b.name for b in venue.bots()} == {"MM", "TAKER", "NOISE", "SELLER"}
+        venue.enter(7, "S", 2, 1005, 0)
+        venue.enter(7, "B", 1, 1005, 0)
+        venue.poll()
+        fills = venue.step()
+        assert sorted((f.side, f.quantity, f.price) for f in fills) == [("B", 1, 1005),
+                                                                        ("S", 1, 1005)]  # fmt: skip
+        assert venue.step() == []  # each fill once
+        assert venue.depth(7, "S") == [(1005, 1, 1)] and venue.book_depth == 3
+        assert venue.stats()["fills_lost"] == 0
+        frame = bytes(range(60))  # the card's frame comes out of the TAP, at the kernel
+        venue.card.wire[0].append(SentFrame(frame, poison=False))
+        venue.step()
+        assert kernel.recv(100) == frame
+        kernel.send(b"\x01" * 70)  # and the kernel's goes into the card's port
+        venue.step()
+        assert venue.cable.stats.to_card == 1
+
+        market = MarketBook()
+        for packet in venue.replay():  # the feed from its first message, in pieces
+            market.on_packet(packet)
+        assert set(market.instruments) == {7, 9}
+        assert market.book(7).depth("S")[0].price == 1005
+        state = venue.set_bot("NOISE", True, 40.0)
+        assert (state.enabled, state.rate_hz) == (True, 40.0)
+    finally:
+        venue.close()
+
+
+def test_a_second_venue_is_refused_while_the_first_holds_the_tap(
+    pair: tuple[Daemon, socket.socket], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    daemon, _ = pair
+    first = DaemonVenue(daemon.path, PROFILE, MockNic(flows=2), depth=3)
+    calls = 0
+
+    def busy(_name: str) -> int:  # as the kernel answers a second open of an attached TAP
+        nonlocal calls
+        calls += 1
+        raise OSError(16, "Device or resource busy")
+
+    monkeypatch.setattr(control, "open_tap", busy)
+    with pytest.raises(control.ControlError, match="busy"):
+        DaemonVenue(daemon.path, PROFILE, MockNic(flows=2), depth=3)
+    assert calls == 1
+    first.close()
+
+
+def test_a_late_venue_starts_from_the_daemon_now(pair: tuple[Daemon, socket.socket]) -> None:
+    daemon, _ = pair
+    early = DaemonVenue(daemon.path, PROFILE, MockNic(flows=2), depth=3)
+    early.enter(7, "S", 1, 1005, 0)
+    early.enter(7, "B", 1, 1005, 0)  # a trade of an earlier run
+    early.close()
+    early.close()  # again: nothing, and no other descriptor closed
+    late = DaemonVenue(daemon.path, PROFILE, MockNic(flows=2), depth=3)
+    try:
+        late.poll()
+        assert late.step() == [] and late.stats()["fills_lost"] == 0
+        late.enter(7, "S", 1, 1006, 0)
+        late.enter(7, "B", 1, 1006, 0)
+        late.poll()
+        assert [f.price for f in late.step()] == [1006, 1006]  # only its own time's
+    finally:
+        late.close()
+
+
+def test_a_venue_that_fails_to_start_lets_go_of_the_tap(
+    pair: tuple[Daemon, socket.socket], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    daemon, _ = pair
+    taken: list[int] = []
+    take = control.ControlClient.take_tap
+
+    def spy(self: control.ControlClient) -> int:
+        taken.append(take(self))
+        return taken[-1]
+
+    def no_poll(self: control.ControlServer, *args: object) -> None:
+        raise control.ControlError("not now")
+
+    monkeypatch.setattr(control.ControlClient, "take_tap", spy)
+    monkeypatch.setattr(control.ControlServer, "poll", no_poll)
+    with pytest.raises(control.ControlError, match="not now"):
+        DaemonVenue(daemon.path, PROFILE, MockNic(flows=2), depth=3)
+    with pytest.raises(OSError):
+        os.fstat(taken[0])  # closed

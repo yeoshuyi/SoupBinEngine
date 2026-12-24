@@ -9,9 +9,13 @@ Only the owner thread touches any of it. Other threads `submit` commands, which 
 steps, and read `snapshot()`, an immutable view published every few steps. The runtime is also
 the host heartbeat: it kicks the trigger's watchdog, so a stalled runtime stops the triggers.
 
-Two executors run the rules in mock mode: the card model's trigger (`model`) or the host
-executor (`host`), with the sessions on the host. The other modes are separate milestones: the
-TAP cable in a network namespace (#116) and the card itself (#118).
+Two executors run the rules: the card model's trigger (`model`) or the host executor (`host`),
+with the sessions on the host. The exchange's side is a `Venue` (`venue.py`):
+- mock mode: the lab in this process, on model time;
+- netns mode: the exchange daemon in its network namespace, on the wall clock, with the card
+  model's port 0 cabled to the daemon's TAP. The sessions and the feed then run over the
+  kernel's TCP/UDP stack.
+The card itself (hw mode) is #118.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from itertools import islice
 from sw.apps.console.capture import Capture
 from sw.apps.console.rules import Change, diff, problem_dict
 from sw.apps.console.telemetry import Latency, collect
+from sw.apps.console.venue import DaemonVenue, LabVenue, Venue
 from sw.apps.t2tctl.control import CONTINUOUS, Controller, RuleStats
 from sw.apps.t2tctl.host import HostExecutor
 from sw.apps.t2tctl.image import Card, Problem, compile_image, validate
@@ -37,13 +42,16 @@ from sw.apps.t2tsession.session import TOKEN, OrderSession, OrderStatus, Session
 from sw.book.market import MarketBook, Update
 from sw.flow.tcp import Endpoint, TcpClient
 from sw.hal.flows import FlowTag
-from sw.hal.nic import RxFrame
+from sw.hal.mock_nic import MockNic
+from sw.hal.nic import Nic, RxFrame
 from sw.hal.t2t import CREDIT_MAX, Reason, T2t
+from sw.pktio.profile import Profile
 from sw.strategy.api import BboLifter, Book, Runner
 from tools.mock_titan.bots import Players, standard_bots
-from tools.mock_titan.engine import DAY, Event, Fill, InstrumentSpec
+from tools.mock_titan.control import ControlError
+from tools.mock_titan.engine import DAY, Fill, InstrumentSpec
 from tools.mock_titan.exchange import Account, Exchange
-from tools.mock_titan.lab import T0, Lab
+from tools.mock_titan.lab import Lab
 
 CARD_HZ = 161_130_000
 UDP_PAYLOAD_AT = 42
@@ -52,6 +60,9 @@ UNKILL_CONFIRM = "CLEAR KILL"  # typed to clear the kill switch
 ENDED = {OrderStatus.DONE, OrderStatus.REJECTED}  # a trigger order with nothing to come
 SPECS = (InstrumentSpec(7, "SIMA", partition=0), InstrumentSpec(9, "SIMB", partition=1))
 ACCOUNTS = (Account("CARD01", "pw", 0), Account("CARD02", "pw", 1))
+NS_PER_DAY = 86_400 * 10**9
+TOKENS_PER_MS = 5000  # netns mode: a run's tokens start this far on per millisecond of the day
+PORT_RUNS = 10_000  # netns mode: a run's local ports move on every 100 ms, through this many
 
 
 class ConsoleError(RuntimeError):
@@ -83,6 +94,7 @@ class Config:
     watchdog_ms: int = 500
     snapshot_every: int = 10  # steps
     depth: int = 5  # levels per side in a snapshot
+    exchange: str = ""  # netns mode: the exchange daemon's control socket
     pci_address: str = ""  # hw mode: the card's PCIe address, for its link in the telemetry
     partner: str = "ens16f0"  # hw mode: the exchange's interface, for its receive errors
 
@@ -336,14 +348,14 @@ class _Share:
     """One TCP client's share of the order port: it sends through the NIC and receives only
     what the runtime routed to it, since one client reading the ring would take all of it."""
 
-    def __init__(self, lab: Lab) -> None:
-        self.lab = lab
+    def __init__(self, nic: Nic) -> None:
+        self.nic = nic
         self.inbox: list[RxFrame] = []
 
     def send(
         self, port: int, frames: Sequence[bytes], *, tags: Sequence[FlowTag | None] | None = None
     ) -> int:
-        return self.lab.nic.send(port, frames, tags=tags)
+        return self.nic.send(port, frames, tags=tags)
 
     def receive(self, port: int) -> list[RxFrame]:
         out, self.inbox = self.inbox, []
@@ -353,8 +365,8 @@ class _Share:
 class Runtime:
     def __init__(self, config: Config | None = None) -> None:
         self.config = c = config or Config()
-        if c.mode is Mode.NETNS:
-            raise ConsoleError("netns mode runs the exchange behind a TAP cable (#116)")
+        if c.mode is Mode.NETNS and not c.exchange:
+            raise ConsoleError("netns mode needs the exchange daemon's control socket")
         if c.mode is Mode.HW:
             raise ConsoleError("hw mode drives the card over PCIe (#118)")
         if c.executor is ExecutorKind.CARD:
@@ -363,32 +375,53 @@ class Runtime:
             raise ConsoleError("one account per partition")
         if c.watchdog_ms <= c.heartbeat_ms:
             raise ConsoleError("the watchdog must be longer than the heartbeat period")
-        self.lab = Lab(
-            Exchange(list(c.instruments), list(c.accounts)),
-            flows=len(c.accounts),
-            t2t=c.executor is ExecutorKind.MODEL,
-        )
         specs = list(c.instruments)
-        self.players = Players(self.lab.exchange, standard_bots(specs, c.seed), self.lab.t)
-        for spec in specs:
-            self.players.set_mid(spec.order_book_id, c.mid)
-        self.lab.before_step.append(self.players.step)
+        t2t_on = c.executor is ExecutorKind.MODEL
+        self.venue: Venue
+        if c.mode is Mode.MOCK:
+            lab = Lab(Exchange(specs, list(c.accounts)), flows=len(c.accounts), t2t=t2t_on)
+            players = Players(lab.exchange, standard_bots(specs, c.seed), lab.t)
+            for spec in specs:
+                players.set_mid(spec.order_book_id, c.mid)
+            self.venue = LabVenue(lab, players)
+        else:  # the daemon has the same instruments and accounts as the defaults here
+            card = MockNic(flows=len(c.accounts), t2t=t2t_on)
+            try:
+                self.venue = DaemonVenue(c.exchange, Profile(), card, c.depth)
+            except (OSError, ValueError, ControlError) as e:
+                raise ConsoleError(f"the exchange daemon at {c.exchange}: {e}") from e
+        self.sessions: list[OrderSession] = []
+        self._closed = False
+        self.actions: deque[tuple[int, str]] = deque(maxlen=200)
+        self.errors: deque[str] = deque(maxlen=50)
+        try:
+            self._set_up(c, specs)
+        except BaseException:  # a runtime that never ran must not hold the TAP or a login
+            self._log_out(timeout=1.0)
+            self.venue.close()
+            raise
+
+    def _set_up(self, c: Config, specs: list[InstrumentSpec]) -> None:
         self.exchange_fills: list[Fill] = []  # ours, as the exchange matched them
         self.trades: deque[TradeView] = deque(maxlen=100)
         self._ours = {a.username for a in c.accounts}
-        self.lab.exchange.listeners.append(self._on_events)
-        p = self.lab.profile
+        p = self.venue.profile
         self._feed = ipaddress.IPv4Address(p.feed_group).packed + p.feed_udp_port.to_bytes(2, "big")
         self.capture = Capture(p.feed_udp_port)
         self.cable_frames = 0
         self.latency = Latency()
         self._setting_up = True  # waits while setting up let the lab run
         self.shares: list[_Share] = []
-        self.sessions: list[OrderSession] = []
+        # the lab's exchange is new, but the daemon's has seen the tokens of earlier runs today
+        run_ms = 0 if self.venue.modelled else self.venue.t % NS_PER_DAY // 10**6
+        run = run_ms * TOKENS_PER_MS
+        # and its kernel holds the last run's connections in TIME_WAIT for a minute, where a SYN
+        # from the same port is refused unless its sequence number happens to be higher
+        ports = run_ms // 100 % PORT_RUNS * len(c.accounts)  # a start takes longer than 100 ms
         for i, account in enumerate(c.accounts):
-            share = _Share(self.lab)
+            share = _Share(self.venue.nic)
             client = TcpClient(
-                share, 0, Endpoint(p.card_mac, p.card_ip, p.local_ports[i]), p.exchange_ip,
+                share, 0, Endpoint(p.card_mac, p.card_ip, p.local_ports[i] + ports), p.exchange_ip,
                 p.session_ports[i], now=self._clock, rto=0.05,
             )  # fmt: skip
             self.shares.append(share)
@@ -398,7 +431,7 @@ class Runtime:
                     account.username,
                     account.password,
                     self._clock,
-                    token_base=max(1, i * TOKEN_RANGE),
+                    token_base=max(1, i * TOKEN_RANGE + run),
                 )
             )
         self.market = MarketBook()
@@ -409,7 +442,7 @@ class Runtime:
             )
             self.controller = self.host.controller
         else:
-            self.controller = Controller(T2t(self.lab.card))
+            self.controller = Controller(T2t(self.venue.card))
         self.framers = {
             i: (lambda packet, s=s: s.client.stamped_frame(packet, TOKEN))
             for i, s in enumerate(self.sessions)
@@ -435,10 +468,8 @@ class Runtime:
         self.rules_source = "strategy"  # until a fixed set is applied
         self.heartbeat_on = True
         self.heartbeats = 0
-        self.last_kick_ns = self.lab.t  # the runtime kicks the watchdog as it starts
+        self.last_kick_ns = self.venue.t  # the runtime kicks the watchdog as it starts
         self.counters: Counter[Reason] = Counter()
-        self.actions: deque[tuple[int, str]] = deque(maxlen=200)
-        self.errors: deque[str] = deque(maxlen=50)
         self._fills_seen = [0] * len(self.sessions)
         self._orders_seen = [0] * len(self.sessions)
         self._open_fires: list[set[str]] = [set() for _ in self.sessions]  # by flow
@@ -448,19 +479,22 @@ class Runtime:
         self._snapshot: Snapshot | None = None
         self._version = 0
         self._steps = 0
-        self._next_beat = self.lab.t
+        self._next_beat = self.venue.t
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._failed = False  # the owner thread died: commands are refused until a new start
 
-        t2t = self.controller.t2t
+        for packet in self.venue.replay():  # the feed so far, if the exchange started earlier
+            self.market.on_packet(packet)
+        t2t = self.controller.t2t  # kicked after the replay, which takes wall time in netns mode
         t2t.regs.write("hb_timeout", self.watchdog)
         t2t.kick()
+        self.last_kick_ns = self.venue.t
         for s in self.sessions:
             s.login()
         if c.executor is ExecutorKind.MODEL:
             for i, s in enumerate(self.sessions):
-                s.hand_off(self.lab.nic.flows(), i)
+                s.hand_off(self.venue.nic.flows(), i)
         self._setting_up = False
         self.run(0.3)  # the directory, the states and the first quotes
         self._log("started")
@@ -469,13 +503,13 @@ class Runtime:
     # ------------------------------------------------------------------ time
 
     def cycles(self) -> int:
-        """The card's time base, from the model time."""
-        return (self.lab.t - T0) * CARD_HZ // 1_000_000_000
+        """The card's time base, from the venue's clock."""
+        return (self.venue.t - self.venue.start_ns) * CARD_HZ // 1_000_000_000
 
     def _clock(self) -> float:
-        if self._setting_up:  # a login waits on its clock: let the lab run meanwhile
+        if self._setting_up:  # a login waits on its clock: let the venue run meanwhile
             self._advance()
-        return self.lab.t / 1e9
+        return self.venue.t / 1e9
 
     # ------------------------------------------------------------------ the owner thread
 
@@ -506,6 +540,30 @@ class Runtime:
             self._thread = None
             self._refuse_waiting()
 
+    def close(self, timeout: float = 1.0) -> None:
+        """Stop, log the sessions out and let go of the venue. The daemon's exchange outlives this
+        runtime: a session left open there would refuse the next login of its account. Closing
+        again does nothing."""
+        self.stop()
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._log_out(timeout)
+        finally:
+            self.venue.close()
+
+    def _log_out(self, timeout: float) -> None:
+        self._setting_up = True  # the logouts wait on the clock: let the venue run meanwhile
+        for s in self.sessions:
+            try:
+                if s.on_card:
+                    s.take_back()
+                if s.state is SessionState.OPEN:
+                    s.logout(timeout)
+            except Exception as e:  # the rest still log out, and the venue still closes
+                self._error(f"{s.username}: logout: {e}")
+
     def _refuse_waiting(self) -> None:
         """Nothing runs the commands still queued, or any that come: fail them now."""
         with self._lock:
@@ -516,11 +574,13 @@ class Runtime:
             ticket.done.set()
 
     def _loop(self, speed: float) -> None:
-        wall0, t0 = time.monotonic(), self.lab.t
+        wall0, t0 = time.monotonic(), self.venue.t
         try:
             while not self._stop.is_set():
                 self.step()
-                ahead = (self.lab.t - t0) / 1e9 / speed - (time.monotonic() - wall0)
+                if not self.venue.modelled:  # the wall clock: the venue's step waits on the TAP
+                    continue
+                ahead = (self.venue.t - t0) / 1e9 / speed - (time.monotonic() - wall0)
                 if ahead > 0:
                     time.sleep(ahead)
         except Exception as e:  # the loop is dead: say so, and fail what is still waiting
@@ -530,15 +590,15 @@ class Runtime:
             self._publish()
 
     def run(self, seconds: float) -> None:
-        """Step for `seconds` of model time here, for a caller that owns the runtime."""
+        """Step for `seconds` of the venue's time here, for a caller that owns the runtime."""
         if self._thread is not None and threading.current_thread() is not self._thread:
             raise ConsoleError("the runtime is running in its own thread")
-        end = self.lab.t + int(seconds * 1e9)
-        while self.lab.t < end:
+        end = self.venue.t + int(seconds * 1e9)
+        while self.venue.t < end:
             self.step()
 
     def step(self) -> None:
-        """One step of the whole loop: commands, then a millisecond of the lab, then the host."""
+        """One step of the whole loop: commands, then the venue's step, then the host."""
         self._run_commands()
         self._advance()
         for i, s in enumerate(self.sessions):
@@ -552,11 +612,11 @@ class Runtime:
                     self.runner.on_fill(fill, order.order_book_id)
             self._fills_seen[i] = len(s.fills)
             self._report_done(i, s)
-        if self.heartbeat_on and self.lab.t >= self._next_beat:
+        if self.heartbeat_on and self.venue.t >= self._next_beat:
             self.controller.t2t.kick()
-            self.last_kick_ns = self.lab.t
+            self.last_kick_ns = self.venue.t
             self.heartbeats += 1
-            self._next_beat = self.lab.t + self.config.heartbeat_ms * 1_000_000
+            self._next_beat = self.venue.t + self.config.heartbeat_ms * 1_000_000
         records = self.controller.drain()
         for r in records:
             self.counters[r.reason] += 1
@@ -578,24 +638,25 @@ class Runtime:
             self.controller.t2t.report_done(flow, len(ended))
 
     def _advance(self) -> None:
-        """A millisecond of the lab, then the frames the port received go where they belong."""
-        card = self.lab.card
-        card.cycles = max(card.cycles, self.cycles())  # the card's clock keeps up with time
-        self.lab.step()
-        for c in self.lab.captured:  # drained every step: the ring keeps the latest
+        """A step of the venue, then the frames the port received go where they belong."""
+        v = self.venue
+        v.card.cycles = max(v.card.cycles, self.cycles())  # the card's clock keeps up with time
+        self._on_fills(v.step())
+        for c in v.captured:  # drained every step: the ring keeps the latest
             row = self.capture.add(c.time_ns, "cable", c.direction.value, c.frame, c.bad_fcs)
             self.latency.on_row(row)
-        self.cable_frames += len(self.lab.captured)
-        self.lab.captured.clear()
-        while rx := self.lab.nic.receive(0):
+        self.cable_frames += len(v.captured)
+        v.captured.clear()
+        for f in v.take_wire():  # the exchange's own copy, stamped by its kernel
+            self.capture.add(f.time_ns, "wire", "to_card" if f.outgoing else "from_card", f.frame)
+        while rx := v.nic.receive(0):
             for frame in rx:
-                self.capture.add(self.lab.t, "host", "to_host", frame.data, frame.bad)
+                self.capture.add(v.t, "host", "to_host", frame.data, frame.bad)
                 if not frame.bad:
                     self._route(frame)
 
-    def _on_events(self, events: list[Event]) -> None:
-        """Every event the exchange applies: our fills, and each trade once (from its two fills)."""
-        fills = [e for e in events if isinstance(e, Fill)]
+    def _on_fills(self, fills: list[Fill]) -> None:
+        """Every fill the exchange made: ours, and each trade once (from its two fills)."""
         self.exchange_fills.extend(f for f in fills if f.owner in self._ours)
         sides: dict[int, dict[str, Fill]] = {}
         for f in fills:
@@ -707,21 +768,16 @@ class Runtime:
         elif isinstance(cmd, SetStrategy):
             self._set_strategy(cmd.on)
         elif isinstance(cmd, SetBot):
-            bot = self.players.bots.get(cmd.name)
-            if bot is None:
+            if cmd.name not in {b.name for b in self.venue.bots()}:
                 raise ConsoleError(f"no bot {cmd.name!r}")
             if cmd.rate_hz is not None and cmd.rate_hz <= 0:
                 raise ConsoleError("a bot's rate must be positive")
-            if cmd.enabled is not None:
-                bot.enabled = cmd.enabled
-            if cmd.rate_hz is not None:
-                bot.rate_hz = cmd.rate_hz
+            bot = self.venue.set_bot(cmd.name, cmd.enabled, cmd.rate_hz)
             self._log(f"bot {bot.name}: {'on' if bot.enabled else 'off'} at {bot.rate_hz} Hz")
         elif isinstance(cmd, PlayerOrder):
-            self.players.enter(
-                self.lab.t, cmd.order_book_id, cmd.side, cmd.quantity, cmd.price,
-                cmd.time_in_force,
-            )  # fmt: skip
+            self.venue.enter(
+                cmd.order_book_id, cmd.side, cmd.quantity, cmd.price, cmd.time_in_force
+            )
             self._log(f"player {cmd.side} {cmd.quantity} @ {cmd.price} on {cmd.order_book_id}")
         elif isinstance(cmd, SessionOrder):
             order = self._session(cmd.partition).enter(
@@ -806,7 +862,7 @@ class Runtime:
         return self.sessions[partition]
 
     def _log(self, text: str) -> None:
-        self.actions.append((self.lab.t, text))
+        self.actions.append((self.venue.t, text))
 
     def _error(self, text: str) -> None:
         if not self.errors or self.errors[-1] != text:
@@ -847,7 +903,7 @@ class Runtime:
         c, t2t = self.config, self.controller.t2t
         return Snapshot(
             version=self._version,
-            t_ns=self.lab.t,
+            t_ns=self.venue.t,
             mode=c.mode.value,
             executor=c.executor.value,
             strategy=self.strategy_on,
@@ -862,18 +918,11 @@ class Runtime:
             counters=tuple((k.name, v) for k, v in sorted(self.counters.items())),
             bots=tuple(
                 BotView(
-                    b.name,
-                    type(b).__name__,
-                    b.enabled,
-                    b.rate_hz,
-                    b.stats.actions,
-                    b.stats.orders,
-                    b.stats.fills,
-                    b.stats.traded,
+                    b.name, b.kind, b.enabled, b.rate_hz, b.actions, b.orders, b.fills, b.traded
                 )
-                for b in self.players.bots.values()
+                for b in self.venue.bots()
             ),
-            exchange=tuple(asdict(self.lab.exchange.stats).items()),
+            exchange=tuple(self.venue.stats().items()),
             frames=self.cable_frames,
             actions=tuple(self.actions),
             errors=tuple(self.errors),
@@ -890,11 +939,11 @@ class Runtime:
         n = self.config.depth
         obid = spec.order_book_id
         host = self.market.book(obid)
-        engine = self.lab.exchange.engine.books[obid]
+        deep = self.venue.book_depth  # the daemon's ladders are cut: compare as deep
         sides = {
             side: (
-                [(lv.price, lv.quantity, lv.orders) for lv in host.depth(side)],
-                engine.depth(side),
+                [(lv.price, lv.quantity, lv.orders) for lv in host.depth(side)][:deep],
+                self.venue.depth(obid, side),
             )
             for side in "BS"
         }

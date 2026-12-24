@@ -64,7 +64,7 @@ def test_the_watchdog_age_grows_without_a_heartbeat() -> None:
 def test_the_partner_crc_errors_are_the_cables() -> None:
     rt = Runtime(Config(seed=3))
     rt.run(0.2)
-    rt.lab.cable.stats.rx_crc_errors = 3  # as poisoned frames from the card would leave it
+    rt.venue.cable.stats.rx_crc_errors = 3  # as poisoned frames from the card would leave it
     assert telemetry(rt)["exchange"]["partner_rx_crc_errors"]["value"] == 3
 
 

@@ -25,10 +25,16 @@ from sw.apps.console.runtime import (
     SetStrategy,
     Unkill,
 )
+from sw.apps.console.venue import LabVenue
 from sw.apps.t2tctl.image import Card
 from sw.apps.t2tctl.ruleset import Globals, Order, Rule, RuleSet
 from sw.hal.t2t import Reason
 from tools.mock_titan.engine import IOC
+
+
+def lab(rt: Runtime) -> LabVenue:
+    assert isinstance(rt.venue, LabVenue)
+    return rt.venue
 
 
 def committed(rt: Runtime) -> int:
@@ -46,8 +52,9 @@ def cheap_offers(rt: Runtime, n: int, book: int = 7) -> int:
         assert price > bid.price
         rt.submit(PlayerOrder(book, "S", 1, price))
         rt.run(0.1)
-        for o in rt.lab.exchange.engine.live_orders("MANUAL"):  # not lifted: out of the way
-            rt.players.cancel(rt.lab.t, o.token)
+        venue = lab(rt)
+        for o in venue.lab.exchange.engine.live_orders("MANUAL"):  # not lifted: out of the way
+            venue.players.cancel(venue.t, o.token)
         rt.run(0.01)
     return committed(rt) - before
 
@@ -64,7 +71,7 @@ def quiet(seed: int = 3, executor: ExecutorKind = ExecutorKind.MODEL) -> Runtime
 def check_the_loop(rt: Runtime) -> None:
     """Tokens unique, the throttle never exceeded, every fill matched to a commit, and the
     host's books equal to the exchange's."""
-    stats = rt.lab.exchange.stats
+    stats = lab(rt).lab.exchange.stats
     assert (stats.duplicate_tokens, stats.throttle_breaches, stats.malformed) == (0, 0, 0)
     tokens = [t for s in rt.sessions for t in s.orders]
     assert len(tokens) == len(set(tokens))
@@ -83,7 +90,7 @@ def check_the_loop(rt: Runtime) -> None:
     snap = rt.snapshot()
     assert all(b.match for b in snap.books)
     for spec in rt.config.instruments:
-        engine = rt.lab.exchange.engine.books[spec.order_book_id]
+        engine = lab(rt).lab.exchange.engine.books[spec.order_book_id]
         host = rt.market.book(spec.order_book_id)
         for side in "BS":
             levels = [(lv.price, lv.quantity, lv.orders) for lv in host.depth(side)]
@@ -211,7 +218,7 @@ def test_commands_from_another_thread_while_it_runs() -> None:
         bot = rt.submit(SetBot("NOISE", enabled=False, rate_hz=0))
         with pytest.raises(ConsoleError, match="positive"):
             bot.wait()
-        assert rt.players.bots["NOISE"].enabled  # a refused command changes nothing
+        assert lab(rt).players.bots["NOISE"].enabled  # a refused command changes nothing
         with pytest.raises(ConsoleError, match="no bot"):
             rt.submit(SetBot("NOBODY", enabled=False)).wait()
         with pytest.raises(ConsoleError, match="partition"):
@@ -262,7 +269,7 @@ def test_a_watchdog_shorter_than_the_heartbeat_is_refused() -> None:
 
 
 def test_modes_and_executors_it_cannot_run() -> None:
-    with pytest.raises(ConsoleError, match="#116"):
+    with pytest.raises(ConsoleError, match="control socket"):
         Runtime(Config(mode=Mode.NETNS))
     with pytest.raises(ConsoleError, match="#118"):
         Runtime(Config(mode=Mode.HW))

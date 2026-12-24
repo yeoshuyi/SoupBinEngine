@@ -2,6 +2,8 @@
 
     python -m sw.apps.console                       # mock mode, on this machine's Tailscale IPv4
     python -m sw.apps.console --host 127.0.0.1      # local only (use an SSH tunnel)
+    python -m sw.apps.console --netns --exchange unix:/run/soupbin/exch.sock
+                                                    # the card model trades the daemon
 
 Only the standard library. It prints the address to open, with a random token:
 - API calls and every POST carry the token in an `X-Token` header;
@@ -54,6 +56,7 @@ from .runtime import (
     GetRules,
     GetTelemetry,
     Kill,
+    Mode,
     PlayerOrder,
     Rearm,
     Runtime,
@@ -225,7 +228,8 @@ class Console:
 
     config: Config
     speed: float = 1.0
-    exchange: str = ""  # an exchange daemon's control socket, to show its status
+    exchange: str = ""  # an exchange daemon's control socket: its status, and in netns mode
+    # the counterparty
 
     def __post_init__(self) -> None:
         self.lock = threading.Lock()
@@ -240,7 +244,11 @@ class Console:
             config = Config(
                 mode=self.config.mode, executor=executor, seed=seed,
                 instruments=self.config.instruments, accounts=self.config.accounts,
+                exchange=self.config.exchange,
             )  # fmt: skip
+            if config.mode is Mode.NETNS:
+                self._reset_netns(old, config)
+                return
             new = Runtime(config)
             old.stop()  # from here on nothing changes the old runtime: its state is final
             if old.controller.t2t.killed:  # a KILL that ran a moment ago counts too
@@ -250,6 +258,26 @@ class Console:
             new.capture.follow(old.capture.total)
             self.config, self.runtime = config, new
             new.start(self.speed)
+
+    def _reset_netns(self, old: Runtime, config: Config) -> None:
+        """The daemon has one TAP and keeps each account to one session: the old runtime lets go
+        of both before the new one takes them. If the new one cannot start, nothing runs, and
+        the page shows the old one stopped with the reason."""
+        old.stop()
+        if old.controller.t2t.killed:
+            old.start(self.speed)
+            raise ConsoleError("clear KILL before a restart")
+        old.close()
+        try:
+            new = Runtime(config)
+        except Exception as e:
+            old._error(f"the restart failed: {type(e).__name__}: {e}")
+            old._publish()
+            raise ConsoleError(f"the restart failed: {e}") from e
+        new.follow(old.snapshot().version)
+        new.capture.follow(old.capture.total)
+        self.config, self.runtime = config, new
+        new.start(self.speed)
 
     def daemon(self) -> dict[str, object] | None:
         """The exchange daemon's status, or why it could not be read."""
@@ -265,7 +293,7 @@ class Console:
             return {"path": self.exchange, "error": str(e) or type(e).__name__}
 
     def close(self) -> None:
-        self.runtime.stop()
+        self.runtime.close()
 
 
 class Server(ThreadingHTTPServer):
@@ -352,7 +380,7 @@ def make_server(
                 self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             except (BadRequest, json.JSONDecodeError) as e:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(e)})
-            except (ConsoleError, SessionError, TcpError, T2tError) as e:  # refused
+            except (ConsoleError, SessionError, TcpError, T2tError, ControlError) as e:  # refused
                 self._json(HTTPStatus.CONFLICT, {"error": str(e)})
             except Exception as e:
                 traceback.print_exc()
@@ -487,7 +515,11 @@ def prepare(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--mock", action="store_true", help="mock mode (the only one so far)")
+    parser.add_argument("--mock", action="store_true", help="mock mode, the default")
+    parser.add_argument(
+        "--netns", action="store_true",
+        help="the card model trades the exchange daemon given by --exchange, through its TAP",
+    )  # fmt: skip
     parser.add_argument(
         "--self-test", action="store_true",
         help="run a console of its own on localhost for 10 s of model time, check every "
@@ -495,7 +527,8 @@ def prepare(
     )  # fmt: skip
     parser.add_argument(
         "--exchange", metavar="unix:PATH",
-        help="an exchange daemon's control socket: its status shows in the telemetry",
+        help="an exchange daemon's control socket: its status shows in the telemetry, and with "
+        "--netns it is the exchange",
     )  # fmt: skip
     parser.add_argument("--host", help="address to listen on (default: the Tailscale IPv4)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -527,9 +560,16 @@ def prepare(
         if not args.exchange.startswith("unix:") or len(args.exchange) == len("unix:"):
             raise ConsoleError("--exchange is unix:PATH, the daemon's control socket")
         exchange = args.exchange.removeprefix("unix:")
-    console = Console(
-        Config(executor=ExecutorKind(args.executor), seed=args.seed), args.speed, exchange
-    )
+    mode = Mode.MOCK
+    if args.netns:
+        if args.mock or not exchange:
+            raise ConsoleError("--netns trades the daemon: give --exchange unix:PATH, not --mock")
+        if args.speed != 1.0:
+            raise ConsoleError("--netns runs on the wall clock: --speed is for mock mode")
+        mode = Mode.NETNS
+    config = Config(mode=mode, executor=ExecutorKind(args.executor), seed=args.seed,
+                    exchange=exchange if mode is Mode.NETNS else "")  # fmt: skip
+    console = Console(config, args.speed, exchange)
     token = args.token or os.environ.get(TOKEN_ENV) or secrets.token_urlsafe(16)
     try:
         server = make_server(console, host, args.port, token, tuple(args.allow_host))

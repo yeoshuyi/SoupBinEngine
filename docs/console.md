@@ -13,6 +13,7 @@ python -m sw.apps.console --executor host --seed 7 --speed 2
 python -m sw.apps.console --mock --self-test      # check it all on localhost, then exit
 python -m sw.apps.console --exchange unix:/run/soupbin/exch.sock  # show a daemon's status
 python -m sw.apps.console --netns --exchange unix:/run/soupbin/exch.sock  # trade the daemon
+python -m sw.apps.console --hw --exchange unix:/run/soupbin/exch.sock --executor host  # the real card
 ```
 
 It prints the address to open, with an access token. The token is random unless the
@@ -272,13 +273,13 @@ refused ones too.
 |---|---|---|
 | `mock` | The lab exchange, in process | The NIC model; the rules run on its trigger (`model`) or on the host executor (`host`) |
 | `netns` | The exchange daemon in its network namespace, through its TAP | As in mock |
-| `hw` | The exchange on the X520 | The card over PCIe: its trigger (`card`) or the host executor (#118) |
+| `hw` | The exchange daemon on the partner NIC (X520), over the fibre | The card over PCIe, with the host executor (`host`); its own trigger (`card`) waits for the trigger RTL |
 
 The runtime is the host heartbeat: it kicks the watchdog every `heartbeat_ms` (100 ms) and sets
 it to `watchdog_ms` (500 ms). A runtime that stalls stops the triggers.
 
 The card model's clock follows the venue's time (`venue.py`), so its watchdog and token
-buckets run in model time in mock mode and on the wall clock in netns mode.
+buckets run in model time in mock mode and on the wall clock in netns and hw modes.
 
 ### Netns mode
 
@@ -297,6 +298,28 @@ to it, so the sessions and the feed run over the kernel's TCP/UDP stack in the n
 runtime steps on the wall clock (`--speed` is refused), waiting up to 1 ms on the TAP per step.
 Every 20 ms it polls the daemon for its ladders, bots, stats, every fill and the wire frames.
 The bot and order controls drive the daemon's players.
+
+### Hw mode
+
+`--hw --exchange unix:PATH --executor host` trades the same daemon with the real card. The card
+runs the PCIe image (`make nic-pcie-bit FLOWS=16`, loaded over JTAG) and is bound to `vfio-pci`;
+see "Over PCIe" in `docs/host.md`. Its port 0 is cabled by fibre to the partner NIC the daemon
+runs on, so the daemon needs no TAP, only the capture on that interface:
+
+```bash
+sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve \
+    --control /run/soupbin/exch.sock --capture ens16f0
+python -m sw.apps.console --hw --exchange unix:/run/soupbin/exch.sock \
+    --pci 0000:01:00.0 --executor host
+```
+
+`--pci` is optional: without it the first card is opened. The runtime sends and receives through
+the card's rings over PCIe, and polls the daemon every 20 ms as in netns mode; the console runs
+on the wall clock and sleeps up to 1 ms per step when idle. There is no cable model, so the cable
+rows of the capture are absent and the daemon's `wire` rows are the record of the fibre. The
+partner's receive CRC errors come from the daemon, which reads its capture interface's
+statistics. The executor is `host` until the card's trigger exists: `card` and `model` are
+refused in this mode.
 
 The daemon's exchange outlives a console, which shapes three things:
 - **The feed so far.** A console that starts after the daemon replays the feed from its first

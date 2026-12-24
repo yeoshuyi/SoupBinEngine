@@ -28,7 +28,9 @@ from sw.apps.console.runtime import (
 from sw.apps.console.venue import LabVenue
 from sw.apps.t2tctl.image import Card
 from sw.apps.t2tctl.ruleset import Globals, Order, Rule, RuleSet
+from sw.hal.csr import BusError
 from sw.hal.t2t import Reason
+from sw.hal.xdma import XdmaBus
 from tools.mock_titan.engine import IOC
 
 
@@ -271,8 +273,12 @@ def test_a_watchdog_shorter_than_the_heartbeat_is_refused() -> None:
 def test_modes_and_executors_it_cannot_run() -> None:
     with pytest.raises(ConsoleError, match="control socket"):
         Runtime(Config(mode=Mode.NETNS))
-    with pytest.raises(ConsoleError, match="#118"):
-        Runtime(Config(mode=Mode.HW))
+    with pytest.raises(ConsoleError, match="control socket"):
+        Runtime(Config(mode=Mode.HW, executor=ExecutorKind.HOST))
+    with pytest.raises(ConsoleError, match="trigger RTL"):
+        Runtime(Config(mode=Mode.HW, executor=ExecutorKind.CARD, exchange="/x"))
+    with pytest.raises(ConsoleError, match="card model"):
+        Runtime(Config(mode=Mode.HW, executor=ExecutorKind.MODEL, exchange="/x"))
     with pytest.raises(ConsoleError, match="hw mode"):
         Runtime(Config(executor=ExecutorKind.CARD))
 
@@ -373,3 +379,16 @@ def test_a_host_order_ending_is_not_reported_as_the_triggers() -> None:
     rt.submit(SessionOrder(0, 7, "B", 1, 1, IOC))  # ours, from the host: it ends at once
     rt.run(0.1)
     assert rt.controller.t2t.outstanding(0) == 1
+
+
+def test_hw_mode_wraps_a_card_that_will_not_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_: object, **__: object) -> XdmaBus:
+        raise BusError("no such card")
+
+    monkeypatch.setattr(XdmaBus, "open", refuse)
+    with pytest.raises(ConsoleError, match=r"the card at 0000:01:00\.0: no such card"):
+        Runtime(
+            Config(
+                mode=Mode.HW, executor=ExecutorKind.HOST, exchange="/x", pci_address="0000:01:00.0"
+            )
+        )

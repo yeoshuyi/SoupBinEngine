@@ -34,7 +34,6 @@ WAITING = 256  # log records kept while their capture times have not been seen y
 EVENTS = 50  # disarm events shown
 ORDERS = 30  # orders shown per session
 SYSFS = Path("/sys/bus/pci/devices")
-NET_SYSFS = Path("/sys/class/net")
 
 
 def ns(cycles: int) -> int:
@@ -145,12 +144,6 @@ def read_pci(address: str, sysfs: Path = SYSFS) -> dict[str, object] | None:
     return {"address": address, **values}
 
 
-def read_net_stat(netdev: str, name: str, sysfs: Path = NET_SYSFS) -> int | None:
-    """One of a network interface's statistics, such as rx_crc_errors; None if absent."""
-    text = _text(sysfs / netdev / "statistics" / name)
-    return int(text) if text is not None and text.isdigit() else None
-
-
 def collect(rt: Runtime) -> dict[str, object]:
     """The whole view, read in the runtime's thread."""
     modelled = rt.config.mode.value != "hw"  # the card is the model, whatever the exchange
@@ -233,12 +226,9 @@ def collect(rt: Runtime) -> dict[str, object]:
         "exchange": {
             "stats": rt.venue.stats(),
             "participants": participants(rt),
-            "partner_rx_crc_errors": {
-                "value": rt.venue.cable.stats.rx_crc_errors
-                if modelled
-                else read_net_stat(rt.config.partner, "rx_crc_errors"),
-                "source": "the cable model" if modelled else f"{rt.config.partner} statistics",
-            },
+            "partner_rx_crc_errors": dict(
+                zip(("value", "source"), rt.venue.partner_rx_crc_errors(), strict=True)
+            ),
         },
     }
 

@@ -244,10 +244,10 @@ class Console:
             config = Config(
                 mode=self.config.mode, executor=executor, seed=seed,
                 instruments=self.config.instruments, accounts=self.config.accounts,
-                exchange=self.config.exchange,
+                exchange=self.config.exchange, pci_address=self.config.pci_address,
             )  # fmt: skip
-            if config.mode is Mode.NETNS:
-                self._reset_netns(old, config)
+            if config.mode is not Mode.MOCK:
+                self._reset_daemon(old, config)
                 return
             new = Runtime(config)
             old.stop()  # from here on nothing changes the old runtime: its state is final
@@ -259,10 +259,10 @@ class Console:
             self.config, self.runtime = config, new
             new.start(self.speed)
 
-    def _reset_netns(self, old: Runtime, config: Config) -> None:
-        """The daemon has one TAP and keeps each account to one session: the old runtime lets go
-        of both before the new one takes them. If the new one cannot start, nothing runs, and
-        the page shows the old one stopped with the reason."""
+    def _reset_daemon(self, old: Runtime, config: Config) -> None:
+        """The daemon keeps each account to one session, and in netns mode has one TAP: the old
+        runtime lets go of them before the new one takes them. If the new one cannot start,
+        nothing runs, and the page shows the old one stopped with the reason."""
         old.stop()
         if old.controller.t2t.killed:
             old.start(self.speed)
@@ -521,6 +521,14 @@ def prepare(
         help="the card model trades the exchange daemon given by --exchange, through its TAP",
     )  # fmt: skip
     parser.add_argument(
+        "--hw", action="store_true",
+        help="the card over PCIe trades the exchange daemon given by --exchange, over the fibre",
+    )  # fmt: skip
+    parser.add_argument(
+        "--pci", metavar="BDF",
+        help="with --hw, the card's PCIe address (default: the first card)",
+    )  # fmt: skip
+    parser.add_argument(
         "--self-test", action="store_true",
         help="run a console of its own on localhost for 10 s of model time, check every "
         "endpoint, and exit 0 if all pass",
@@ -528,7 +536,7 @@ def prepare(
     parser.add_argument(
         "--exchange", metavar="unix:PATH",
         help="an exchange daemon's control socket: its status shows in the telemetry, and with "
-        "--netns it is the exchange",
+        "--netns or --hw it is the exchange",
     )  # fmt: skip
     parser.add_argument("--host", help="address to listen on (default: the Tailscale IPv4)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -567,8 +575,19 @@ def prepare(
         if args.speed != 1.0:
             raise ConsoleError("--netns runs on the wall clock: --speed is for mock mode")
         mode = Mode.NETNS
+    if args.hw:
+        if args.mock or args.netns or not exchange:
+            raise ConsoleError("--hw trades the daemon: give --exchange unix:PATH, not --mock")
+        if args.speed != 1.0:
+            raise ConsoleError("--hw runs on the wall clock: --speed is for mock mode")
+        if args.executor != "host":
+            raise ConsoleError("--hw needs --executor host: the card's trigger has no RTL yet")
+        mode = Mode.HW
+    elif args.pci:
+        raise ConsoleError("--pci is the card's address: it goes with --hw")
     config = Config(mode=mode, executor=ExecutorKind(args.executor), seed=args.seed,
-                    exchange=exchange if mode is Mode.NETNS else "")  # fmt: skip
+                    exchange=exchange if mode is not Mode.MOCK else "",
+                    pci_address=args.pci or "")  # fmt: skip
     console = Console(config, args.speed, exchange)
     token = args.token or os.environ.get(TOKEN_ENV) or secrets.token_urlsafe(16)
     try:

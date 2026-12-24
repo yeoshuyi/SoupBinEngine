@@ -231,6 +231,21 @@ def test_netns_mode_needs_a_daemon_and_the_wall_clock(tmp_path: Path) -> None:
             prepare([*local, "--netns", *extra])
 
 
+def test_hw_mode_needs_a_daemon_the_host_executor_and_the_wall_clock() -> None:
+    local = ["--host", "127.0.0.1", "--port", "0"]
+    for extra, why in (
+        (["--executor", "host"], "--exchange"),
+        (["--executor", "host", "--mock", "--exchange", "unix:/x"], "not --mock"),
+        (["--executor", "host", "--netns", "--exchange", "unix:/x"], "not --mock"),
+        (["--executor", "host", "--exchange", "unix:/x", "--speed", "2"], "wall clock"),
+        (["--exchange", "unix:/x"], "--executor host"),
+    ):
+        with pytest.raises(ConsoleError, match=why):
+            prepare([*local, "--hw", *extra])
+    with pytest.raises(ConsoleError, match="goes with --hw"):
+        prepare([*local, "--pci", "0000:01:00.0"])
+
+
 def test_the_token_can_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CONSOLE_TOKEN", "from-env")
     for argv, token in ((["--port", "0"], "from-env"), (["--port", "0", "--token", "arg"], "arg")):

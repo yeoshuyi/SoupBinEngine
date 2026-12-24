@@ -13,7 +13,7 @@ from sw.apps.console import selftest
 from sw.apps.console.capture import Layer, Row
 from sw.apps.console.runtime import Config, ConsoleError, GetTelemetry, Runtime, SetHeartbeat
 from sw.apps.console.server import Console, Server, make_server, prepare
-from sw.apps.console.telemetry import Latency, Spread, ns, read_net_stat, read_pci
+from sw.apps.console.telemetry import Latency, Spread, ns, read_pci
 from sw.apps.console.test_server import TOKEN, call, runtime, server
 from sw.hal.t2t import LogRecord, Reason
 from tools.mock_titan.test_kernel import Daemon
@@ -69,8 +69,24 @@ def test_the_watchdog_age_grows_without_a_heartbeat() -> None:
 def test_the_partner_crc_errors_are_the_cables() -> None:
     rt = Runtime(Config(seed=3))
     rt.run(0.2)
+    assert rt.venue.cable is not None
     rt.venue.cable.stats.rx_crc_errors = 3  # as poisoned frames from the card would leave it
-    assert telemetry(rt)["exchange"]["partner_rx_crc_errors"]["value"] == 3
+    assert telemetry(rt)["exchange"]["partner_rx_crc_errors"] == {
+        "value": 3,
+        "source": "the cable model",
+    }
+
+
+def test_the_partner_crc_errors_come_from_the_venue_in_hw_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rt = Runtime(Config(seed=3))
+    rt.run(0.2)
+    monkeypatch.setattr(rt.venue, "partner_rx_crc_errors", lambda: (9, "ens16f0 statistics"))
+    assert telemetry(rt)["exchange"]["partner_rx_crc_errors"] == {
+        "value": 9,
+        "source": "ens16f0 statistics",
+    }
 
 
 def record(sequence: int, tcp_seq: int, reason: Reason = Reason.COMMITTED) -> LogRecord:
@@ -145,11 +161,6 @@ def test_sysfs_readers(tmp_path: Path) -> None:
     assert pci is not None and pci["vendor"] == "0x10ee" and pci["current_link_width"] == "4"
     assert pci["driver"] == "vfio-pci" and pci["max_link_speed"] is None
     assert read_pci("0000:00:12.0", tmp_path / "pci") is None
-    stats = tmp_path / "net" / "ens16f0" / "statistics"
-    stats.mkdir(parents=True)
-    (stats / "rx_crc_errors").write_text("7\n")
-    assert read_net_stat("ens16f0", "rx_crc_errors", tmp_path / "net") == 7
-    assert read_net_stat("ens16f0", "rx_nothing", tmp_path / "net") is None
 
 
 def test_the_telemetry_endpoint(server: Server) -> None:

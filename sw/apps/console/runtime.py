@@ -15,7 +15,8 @@ with the sessions on the host. The exchange's side is a `Venue` (`venue.py`):
 - netns mode: the exchange daemon in its network namespace, on the wall clock, with the card
   model's port 0 cabled to the daemon's TAP. The sessions and the feed then run over the
   kernel's TCP/UDP stack.
-The card itself (hw mode) is #118.
+- hw mode: the same daemon, with the real card over PCIe cabled by fibre to its interface;
+  the executor is the host's until the card's trigger exists.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from itertools import islice
 from sw.apps.console.capture import Capture
 from sw.apps.console.rules import Change, diff, problem_dict
 from sw.apps.console.telemetry import Latency, collect
-from sw.apps.console.venue import DaemonVenue, LabVenue, Venue
+from sw.apps.console.venue import DaemonVenue, HwVenue, LabVenue, Venue
 from sw.apps.t2tctl.control import CONTINUOUS, Controller, RuleStats
 from sw.apps.t2tctl.host import HostExecutor
 from sw.apps.t2tctl.image import Card, Problem, compile_image, validate
@@ -41,10 +42,12 @@ from sw.apps.t2tctl.ruleset import Globals, RuleSet
 from sw.apps.t2tsession.session import TOKEN, OrderSession, OrderStatus, SessionState
 from sw.book.market import MarketBook, Update
 from sw.flow.tcp import Endpoint, TcpClient
+from sw.hal.csr import BusError
 from sw.hal.flows import FlowTag
 from sw.hal.mock_nic import MockNic
-from sw.hal.nic import Nic, RxFrame
+from sw.hal.nic import DMA_REGIONS, Nic, NicError, RxFrame
 from sw.hal.t2t import CREDIT_MAX, Reason, T2t
+from sw.hal.xdma import XdmaBus
 from sw.pktio.profile import Profile
 from sw.strategy.api import BboLifter, Book, Runner
 from tools.mock_titan.bots import Players, standard_bots
@@ -61,8 +64,8 @@ ENDED = {OrderStatus.DONE, OrderStatus.REJECTED}  # a trigger order with nothing
 SPECS = (InstrumentSpec(7, "SIMA", partition=0), InstrumentSpec(9, "SIMB", partition=1))
 ACCOUNTS = (Account("CARD01", "pw", 0), Account("CARD02", "pw", 1))
 NS_PER_DAY = 86_400 * 10**9
-TOKENS_PER_MS = 5000  # netns mode: a run's tokens start this far on per millisecond of the day
-PORT_RUNS = 10_000  # netns mode: a run's local ports move on every 100 ms, through this many
+TOKENS_PER_MS = 5000  # daemon modes: a run's tokens start this far on per millisecond of the day
+PORT_RUNS = 10_000  # daemon modes: a run's local ports move on every 100 ms, through this many
 
 
 class ConsoleError(RuntimeError):
@@ -94,9 +97,8 @@ class Config:
     watchdog_ms: int = 500
     snapshot_every: int = 10  # steps
     depth: int = 5  # levels per side in a snapshot
-    exchange: str = ""  # netns mode: the exchange daemon's control socket
+    exchange: str = ""  # netns and hw modes: the exchange daemon's control socket
     pci_address: str = ""  # hw mode: the card's PCIe address, for its link in the telemetry
-    partner: str = "ens16f0"  # hw mode: the exchange's interface, for its receive errors
 
 
 # ---------------------------------------------------------------------------- commands
@@ -365,11 +367,14 @@ class _Share:
 class Runtime:
     def __init__(self, config: Config | None = None) -> None:
         self.config = c = config or Config()
-        if c.mode is Mode.NETNS and not c.exchange:
-            raise ConsoleError("netns mode needs the exchange daemon's control socket")
+        if c.mode is not Mode.MOCK and not c.exchange:
+            raise ConsoleError(f"{c.mode.value} mode needs the exchange daemon's control socket")
         if c.mode is Mode.HW:
-            raise ConsoleError("hw mode drives the card over PCIe (#118)")
-        if c.executor is ExecutorKind.CARD:
+            if c.executor is ExecutorKind.CARD:
+                raise ConsoleError("the card executor needs the trigger RTL")
+            if c.executor is ExecutorKind.MODEL:
+                raise ConsoleError("the model executor needs the card model: use host in hw mode")
+        elif c.executor is ExecutorKind.CARD:
             raise ConsoleError("the card executor needs hw mode")
         if len(c.accounts) != len({s.partition for s in c.instruments}):
             raise ConsoleError("one account per partition")
@@ -384,6 +389,12 @@ class Runtime:
             for spec in specs:
                 players.set_mid(spec.order_book_id, c.mid)
             self.venue = LabVenue(lab, players)
+        elif c.mode is Mode.HW:  # the same daemon, with the card on the far end of a fibre
+            try:
+                nic = Nic(XdmaBus.open(c.pci_address or None, dma_regions=DMA_REGIONS))
+                self.venue = HwVenue(c.exchange, Profile(), nic, c.depth)
+            except (OSError, ValueError, ControlError, BusError, NicError) as e:
+                raise ConsoleError(f"the card at {c.pci_address or 'the first slot'}: {e}") from e
         else:  # the daemon has the same instruments and accounts as the defaults here
             card = MockNic(flows=len(c.accounts), t2t=t2t_on)
             try:
@@ -442,6 +453,7 @@ class Runtime:
             )
             self.controller = self.host.controller
         else:
+            assert self.venue.card is not None  # hw mode takes the host executor only
             self.controller = Controller(T2t(self.venue.card))
         self.framers = {
             i: (lambda packet, s=s: s.client.stamped_frame(packet, TOKEN))
@@ -486,7 +498,8 @@ class Runtime:
 
         for packet in self.venue.replay():  # the feed so far, if the exchange started earlier
             self.market.on_packet(packet)
-        t2t = self.controller.t2t  # kicked after the replay, which takes wall time in netns mode
+        # kicked after the replay, which takes wall time against the daemon
+        t2t = self.controller.t2t
         t2t.regs.write("hb_timeout", self.watchdog)
         t2t.kick()
         self.last_kick_ns = self.venue.t
@@ -640,7 +653,8 @@ class Runtime:
     def _advance(self) -> None:
         """A step of the venue, then the frames the port received go where they belong."""
         v = self.venue
-        v.card.cycles = max(v.card.cycles, self.cycles())  # the card's clock keeps up with time
+        if v.card is not None:
+            v.card.cycles = max(v.card.cycles, self.cycles())  # the card's clock keeps up
         self._on_fills(v.step())
         for c in v.captured:  # drained every step: the ring keeps the latest
             row = self.capture.add(c.time_ns, "cable", c.direction.value, c.frame, c.bad_fcs)

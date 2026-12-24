@@ -1,4 +1,5 @@
-"""Where the console's card trades: the lab in this process, or the exchange daemon behind a TAP.
+"""Where the console's card trades: the lab in this process, the exchange daemon behind a TAP,
+or the daemon with the real card on a fibre.
 
 The runtime owns one `Venue` and goes through it for everything on the exchange's side of the
 cable. The venue has the card model and its NIC, cabled at port 0 to the exchange. It keeps the
@@ -10,6 +11,8 @@ bots and manual orders, and reports the exchange's ladders and stats.
   sessions and the feed run over the kernel's TCP/UDP stack. The daemon runs its exchange by
   itself. The venue reads its books, bots, fills and wire capture with `poll` every `POLL_S`,
   and replays the feed so far for a host that joins after the daemon started.
+- `HwVenue` is the hw mode: the same daemon, with the real card over PCIe on the other end of a
+  fibre to the daemon's interface. There is no TAP and no cable model.
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ from tools.mock_titan.lab import T0, Lab
 from tools.mock_titan.wire import WireFrame
 
 POLL_S = 0.02
-WAIT_S = 0.001  # the longest a step waits for the TAP
+WAIT_S = 0.001  # the longest a step waits for the TAP, or sleeps with the card on a fibre
 REPLAY_BYTES = 128 << 10  # feed history per request
 
 
@@ -51,10 +54,19 @@ class BotState:
 
 
 class Venue(Protocol):
-    card: MockNic
+    @property
+    def card(self) -> MockNic | None:
+        """The card model; None when the card is real."""
+        ...
+
     nic: Nic
     profile: Profile
-    cable: Cable
+
+    @property
+    def cable(self) -> Cable | None:
+        """The cable model; None when the card is real, as nothing is cabled here."""
+        ...
+
     captured: list[Captured]  # the cable's copy of each frame; the runtime drains it
     start_ns: int  # the time the card's cycle counter counts from
     modelled: bool  # model time, not the wall clock
@@ -86,6 +98,10 @@ class Venue(Protocol):
         ...
 
     def stats(self) -> dict[str, int]: ...
+
+    def partner_rx_crc_errors(self) -> tuple[int | None, str]:
+        """The partner's receive CRC errors, and where the figure comes from."""
+        ...
 
     def replay(self) -> Iterator[Packet]:
         """The feed from its first message, for a host book that joins late."""
@@ -153,42 +169,25 @@ class LabVenue:
     def replay(self) -> Iterator[Packet]:
         return iter(())  # the host is cabled from the exchange's first message
 
+    def partner_rx_crc_errors(self) -> tuple[int | None, str]:
+        return self.cable.stats.rx_crc_errors, "the cable model"
+
     def close(self) -> None:
         pass
 
 
-class DaemonVenue:
-    """The exchange daemon at control socket `path`, cabled through its TAP, on the wall clock."""
+class _DaemonSide:
+    """What a venue backed by the exchange daemon shares: its control client, the poll with its
+    cursors, the bots, the orders, the books, the feed replay and the fills, on the wall clock."""
 
     modelled = False
+    control: ControlClient
 
-    def __init__(
-        self,
-        path: str,
-        profile: Profile,
-        card: MockNic,
-        depth: int,
-        clock: Callable[[], int] = time.time_ns,
-    ) -> None:
-        self.control = ControlClient(path)
-        self.fd = -1
-        try:
-            self.fd = self.control.take_tap()
-            self._set_up(profile, card, depth, clock)
-        except BaseException:  # the TAP must not stay held: the next console could not take it
-            self.close()
-            raise
-
-    def _set_up(
-        self, profile: Profile, card: MockNic, depth: int, clock: Callable[[], int]
-    ) -> None:
+    def _attach(self, profile: Profile, nic: Nic, depth: int, clock: Callable[[], int]) -> None:
         self.clock = clock
-        self.profile, self.card = profile, card
-        self.nic = Nic(card)
+        self.profile, self.nic = profile, nic
         apply_port_roles(self.nic, profile)
-        self.captured: list[Captured] = []
         self._t = self.start_ns = clock()
-        self.cable = Cable(card, 0, TapEnd(self.fd), lambda: self._t, [self.captured.append])
         self.book_depth = depth
         self.fills_lost = self.frames_lost = 0
         self._cursors = {"fills": 0, "frames": 0}
@@ -196,6 +195,8 @@ class DaemonVenue:
         self._fills: list[Fill] = []
         self._wire: list[WireFrame] = []
         self._next_poll = 0
+
+    def _start_polling(self) -> None:
         # the daemon kept the fills and frames of earlier runs: start from where it is now
         heads = self.control.call("poll", depth=0)
         self._cursors = {"fills": heads["fills_head"], "frames": heads.get("frames_head", 0)}
@@ -217,16 +218,6 @@ class DaemonVenue:
         self.frames_lost += r.get("frames_lost", 0)  # out of its ring before a poll took them
         self._cursors = {"fills": r["fills_next"], "frames": r.get("frames_next", 0)}
         self._next_poll = self._t + int(POLL_S * 1e9)
-
-    def step(self) -> list[Fill]:
-        # wait for the kernel only when the card has nothing to send itself
-        select.select([self.fd], [], [], 0 if self.card.wire[0] else WAIT_S)
-        self._t = max(self._t, self.clock())
-        self.cable.pump()
-        if self._t >= self._next_poll:
-            self.poll()
-        fills, self._fills = self._fills, []
-        return fills
 
     def take_wire(self) -> list[WireFrame]:
         wire, self._wire = self._wire, []
@@ -266,9 +257,91 @@ class DaemonVenue:
             yield Packet(r["session"], at, messages)
             at += len(messages)
 
+    def partner_rx_crc_errors(self) -> tuple[int | None, str]:
+        iface = self._last.get("iface")
+        if not iface:
+            return None, "the exchange daemon has no capture interface"
+        return iface["rx_crc_errors"], f"{iface['name']} statistics"
+
+
+class DaemonVenue(_DaemonSide):
+    """The exchange daemon at control socket `path`, cabled through its TAP, on the wall clock."""
+
+    def __init__(
+        self,
+        path: str,
+        profile: Profile,
+        card: MockNic,
+        depth: int,
+        clock: Callable[[], int] = time.time_ns,
+    ) -> None:
+        self.control = ControlClient(path)
+        self.fd = -1
+        try:
+            self.fd = self.control.take_tap()
+            self.card = card
+            self._attach(profile, Nic(card), depth, clock)
+            self.captured: list[Captured] = []
+            self.cable = Cable(card, 0, TapEnd(self.fd), lambda: self._t, [self.captured.append])
+            self._start_polling()
+        except BaseException:  # the TAP must not stay held: the next console could not take it
+            self.close()
+            raise
+
+    def step(self) -> list[Fill]:
+        # wait for the kernel only when the card has nothing to send itself
+        select.select([self.fd], [], [], 0 if self.card.wire[0] else WAIT_S)
+        self._t = max(self._t, self.clock())
+        self.cable.pump()
+        if self._t >= self._next_poll:
+            self.poll()
+        fills, self._fills = self._fills, []
+        return fills
+
+    def partner_rx_crc_errors(self) -> tuple[int | None, str]:
+        return self.cable.stats.rx_crc_errors, "the cable model"
+
     def close(self) -> None:
         """Let go of the TAP and the control channel; again is a no-op."""
         if self.fd >= 0:
             os.close(self.fd)
             self.fd = -1
+        self.control.close()
+
+
+class HwVenue(_DaemonSide):
+    """The exchange daemon at control socket `path`, with the real card on the other end of the
+    fibre. Nothing is cabled here: the card's frames reach the daemon over the wire, and the
+    daemon's capture of that wire is the only record (`captured` stays empty)."""
+
+    card = None
+    cable = None
+
+    def __init__(
+        self,
+        path: str,
+        profile: Profile,
+        nic: Nic,
+        depth: int,
+        clock: Callable[[], int] = time.time_ns,
+    ) -> None:
+        self.control = ControlClient(path)
+        self.captured: list[Captured] = []
+        try:
+            self._attach(profile, nic, depth, clock)
+            self._start_polling()
+        except BaseException:
+            self.close()
+            raise
+
+    def step(self) -> list[Fill]:
+        self._t = max(self._t, self.clock())
+        if self._t >= self._next_poll:
+            self.poll()
+        else:
+            time.sleep(WAIT_S)  # the runtime reads the card's rings after each step
+        fills, self._fills = self._fills, []
+        return fills
+
+    def close(self) -> None:
         self.control.close()

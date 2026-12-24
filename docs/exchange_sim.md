@@ -195,7 +195,9 @@ kernel's TCP/UDP stack, which is a more realistic counterparty than the lab's us
 - `poll`: the exchange's ladders, the bots, every fill and the wire frames, each list from a
   cursor the caller keeps, with the cursors for the next call. It is what a console attached to
   the daemon reads every few milliseconds. A cursor that fell out of the ring says how many items
-  it missed;
+  it missed. With a capture, the answer also has `iface`: the capture interface's name and its
+  `rx_crc_errors` from `/sys/class/net/<name>/statistics` (null if the kernel does not say), so a
+  console outside the namespace can read the receive errors of the interface inside it;
 - `feed`: the feed's messages already sent, from a sequence number, a page at a time: what a
   console that starts after the daemon replays to build its books;
 - `tap`: the TAP device's file descriptor, passed with the answer (`SCM_RIGHTS`), see below;

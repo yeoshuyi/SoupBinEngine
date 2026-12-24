@@ -15,6 +15,8 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -277,6 +279,25 @@ def test_a_poll_gives_the_books_the_bots_and_every_fill_from_its_cursor(daemon: 
         with pytest.raises(ControlError):
             c.call("poll", **bad)
     c.close()
+
+
+def test_a_poll_with_a_capture_reports_the_interface_crc_errors(
+    daemon: Daemon, tmp_path: Path
+) -> None:
+    capture = SimpleNamespace(iface="ens16f0", ring=FrameRing(8), errors=0, truncated=0)
+    sysfs = tmp_path / "net"
+    daemon.control.capture = cast(WireCapture, capture)  # the daemon thread reads these
+    daemon.control.net_sysfs = sysfs
+    c = daemon.client()
+    try:
+        assert c.call("poll")["iface"] == {"name": "ens16f0", "rx_crc_errors": None}  # no sysfs
+        stats = sysfs / "ens16f0" / "statistics"
+        stats.mkdir(parents=True)
+        (stats / "rx_crc_errors").write_text("7\n")
+        assert c.call("poll")["iface"] == {"name": "ens16f0", "rx_crc_errors": 7}
+    finally:
+        daemon.control.capture = None  # the stub has no socket to unwatch
+        c.close()
 
 
 def test_the_feed_replays_what_was_sent_a_page_at_a_time(daemon: Daemon) -> None:

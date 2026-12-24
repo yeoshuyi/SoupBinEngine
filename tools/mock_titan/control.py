@@ -32,12 +32,15 @@ import socket
 import stat
 from collections import Counter, deque
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from sw.pktio.tap import open_tap
 from tools.mock_titan.engine import DAY, Accepted, Event, Fill, Rejected
 from tools.mock_titan.kernel import KernelExchange
 from tools.mock_titan.wire import WireCapture
+
+NET_SYSFS = Path("/sys/class/net")
 
 MAX_LINE = 1 << 16
 RATE_HZ = (0.01, 1000.0)  # as the console takes them
@@ -111,8 +114,10 @@ class ControlServer:
         owner: tuple[int, int] | None = None,
         capture: WireCapture | None = None,
         tap: str | None = None,
+        net_sysfs: Path = NET_SYSFS,
     ) -> None:
-        """`capture` gives `poll` the wire frames; `tap` names the TAP device `tap` hands out."""
+        """`capture` gives `poll` the wire frames; `tap` names the TAP device `tap` hands out;
+        `net_sysfs` is where the capture interface's statistics are read."""
         if kx.players is None:
             raise ValueError("the control channel drives the players: give the exchange some")
         self.kx = kx
@@ -129,6 +134,7 @@ class ControlServer:
                     f"no interface {tap}: make it with exch_netns.sh up --tap"
                 ) from e
         self.capture = capture
+        self.net_sysfs = net_sysfs
         self.tap = tap
         self.tally = Tally(list(kx.exchange.accounts))
         self.fill_log = FillLog()
@@ -318,7 +324,18 @@ class ControlServer:
             out["frames_head"] = self.capture.ring.next_seq
             out["capture_errors"] = self.capture.errors
             out["capture_truncated"] = self.capture.truncated
+            out["iface"] = {
+                "name": self.capture.iface,
+                "rx_crc_errors": self._rx_crc_errors(self.capture.iface),
+            }
         return out
+
+    def _rx_crc_errors(self, iface: str) -> int | None:
+        """The interface's receive CRC error count; None if the kernel does not say."""
+        try:
+            return int((self.net_sysfs / iface / "statistics" / "rx_crc_errors").read_text())
+        except (OSError, ValueError):
+            return None
 
     def feed(self, first: int, max_bytes: int) -> dict[str, object]:
         """As a retransmission server answers: the messages sent from `first` on, up to

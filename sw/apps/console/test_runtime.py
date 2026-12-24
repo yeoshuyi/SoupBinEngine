@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import time
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
 from sw.apps.console.runtime import (
+    STEP_PHASES,
     UNKILL_CONFIRM,
     ApplyRules,
     Config,
@@ -28,7 +31,10 @@ from sw.apps.console.runtime import (
 from sw.apps.console.venue import LabVenue
 from sw.apps.t2tctl.image import Card
 from sw.apps.t2tctl.ruleset import Globals, Order, Rule, RuleSet
+from sw.apps.t2tsession.session import OrderSession
+from sw.hal.csr import BusError
 from sw.hal.t2t import Reason
+from sw.hal.xdma import XdmaBus
 from tools.mock_titan.engine import IOC
 
 
@@ -59,9 +65,9 @@ def cheap_offers(rt: Runtime, n: int, book: int = 7) -> int:
     return committed(rt) - before
 
 
-def quiet(seed: int = 3, executor: ExecutorKind = ExecutorKind.MODEL) -> Runtime:
+def quiet(seed: int = 3, executor: ExecutorKind = ExecutorKind.MODEL, **config: float) -> Runtime:
     """A runtime with only the market maker on, so the only cheap offers are the test's."""
-    rt = Runtime(Config(executor=executor, seed=seed))
+    rt = Runtime(Config(executor=executor, seed=seed, **config))  # type: ignore[arg-type]
     for bot in ("SELLER", "NOISE", "TAKER"):
         rt.submit(SetBot(bot, enabled=False))
     rt.run(2)
@@ -239,7 +245,7 @@ def test_a_runtime_whose_loop_fails_says_so() -> None:
     rt = Runtime(Config(seed=3, snapshot_every=1000))
     assert rt.snapshot().version == 1  # published at the start, however rarely after
 
-    def broken() -> None:
+    def broken(marks: list[int]) -> None:
         raise ValueError("bad frame")
 
     rt._advance = broken  # type: ignore[method-assign]
@@ -271,8 +277,12 @@ def test_a_watchdog_shorter_than_the_heartbeat_is_refused() -> None:
 def test_modes_and_executors_it_cannot_run() -> None:
     with pytest.raises(ConsoleError, match="control socket"):
         Runtime(Config(mode=Mode.NETNS))
-    with pytest.raises(ConsoleError, match="#118"):
-        Runtime(Config(mode=Mode.HW))
+    with pytest.raises(ConsoleError, match="control socket"):
+        Runtime(Config(mode=Mode.HW, executor=ExecutorKind.HOST))
+    with pytest.raises(ConsoleError, match="trigger RTL"):
+        Runtime(Config(mode=Mode.HW, executor=ExecutorKind.CARD, exchange="/x"))
+    with pytest.raises(ConsoleError, match="card model"):
+        Runtime(Config(mode=Mode.HW, executor=ExecutorKind.MODEL, exchange="/x"))
     with pytest.raises(ConsoleError, match="hw mode"):
         Runtime(Config(executor=ExecutorKind.CARD))
 
@@ -344,8 +354,11 @@ def test_a_stopped_runtime_refuses_commands_and_a_successor_keeps_counting() -> 
         after.stop()
 
 
-def test_finished_trigger_orders_are_reported_done_so_a_cap_does_not_stick() -> None:
-    rt = Runtime(Config(seed=3))
+@pytest.mark.parametrize("executor", [ExecutorKind.MODEL, ExecutorKind.HOST])
+def test_finished_trigger_orders_are_reported_done_so_a_cap_does_not_stick(
+    executor: ExecutorKind,
+) -> None:
+    rt = Runtime(Config(executor=executor, seed=3))
     rt.submit(SetBot("SELLER", enabled=False))
     rt.run(1)
     lift = Rule("lift", 7, Order("B", 1, 999, IOC), types="A", sides="S", price_max=999, credits=3)
@@ -360,8 +373,9 @@ def test_finished_trigger_orders_are_reported_done_so_a_cap_does_not_stick() -> 
     assert rt.controller.t2t.outstanding(0) == 0
 
 
-def test_a_host_order_ending_is_not_reported_as_the_triggers() -> None:
-    rt = Runtime(Config(seed=3))
+@pytest.mark.parametrize("executor", [ExecutorKind.MODEL, ExecutorKind.HOST])
+def test_a_host_order_ending_is_not_reported_as_the_triggers(executor: ExecutorKind) -> None:
+    rt = Runtime(Config(executor=executor, seed=3))
     rt.submit(SetBot("SELLER", enabled=False))
     rt.run(1)
     rest = Rule("rest", 7, Order("B", 1, 1, 0), types="A", sides="S", price_max=999, credits=1)
@@ -373,3 +387,180 @@ def test_a_host_order_ending_is_not_reported_as_the_triggers() -> None:
     rt.submit(SessionOrder(0, 7, "B", 1, 1, IOC))  # ours, from the host: it ends at once
     rt.run(0.1)
     assert rt.controller.t2t.outstanding(0) == 1
+
+
+def test_hw_mode_wraps_a_card_that_will_not_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_: object, **__: object) -> XdmaBus:
+        raise BusError("no such card")
+
+    monkeypatch.setattr(XdmaBus, "open", refuse)
+    with pytest.raises(ConsoleError, match=r"the card at 0000:01:00\.0: no such card"):
+        Runtime(
+            Config(
+                mode=Mode.HW, executor=ExecutorKind.HOST, exchange="/x", pci_address="0000:01:00.0"
+            )
+        )
+
+
+@pytest.mark.parametrize("executor", [ExecutorKind.MODEL, ExecutorKind.HOST])
+def test_a_spent_budget_comes_back_each_period(executor: ExecutorKind) -> None:
+    rt = quiet(executor=executor, orders_per_book=1, budget_period_s=5.0)
+    assert cheap_offers(rt, 2) == 1  # the book's one order, then nothing
+    rt.run(5)
+    assert cheap_offers(rt, 2) == 1  # a new period, a new budget
+
+
+def test_a_disarm_holds_the_budget_until_the_strategy_is_switched_back_on() -> None:
+    rt = quiet(orders_per_book=1, budget_period_s=5.0)
+    assert cheap_offers(rt, 1) == 1
+    rt.submit(DisarmAll())
+    rt.run(6)
+    assert cheap_offers(rt, 1) == 0  # the period passed: a disarm is not undone by it
+    assert any("budget refill held" in text for _, text in rt.snapshot().actions)
+    rt.submit(SetStrategy(False))
+    rt.submit(SetStrategy(True))  # the strategy's rules are re-armed by switching it back on
+    rt.run(0.1)
+    assert cheap_offers(rt, 1) == 1
+    rt.run(5)
+    assert cheap_offers(rt, 1) == 1  # and the refills carry on
+
+
+def test_no_budget_period_keeps_the_budget_per_trading_phase() -> None:
+    rt = quiet(orders_per_book=1, budget_period_s=0.0)
+    assert cheap_offers(rt, 1) == 1
+    rt.run(6)
+    assert cheap_offers(rt, 1) == 0
+
+
+def test_slow_logins_do_not_set_off_the_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On the wire the logins take longer than the heartbeat timeout; nothing kicks meanwhile."""
+    login = OrderSession.login
+
+    def slow(self: OrderSession, *args: object, **kwargs: object) -> None:
+        login(self, *args, **kwargs)  # type: ignore[arg-type]
+        end = self.client.now() + 0.6  # longer than the 500 ms watchdog
+        while self.client.now() < end:
+            pass
+
+    monkeypatch.setattr(OrderSession, "login", slow)
+    rt = Runtime(Config(seed=3))
+    rt.run(1)
+    assert [e.reason for e in rt.controller.events] == []
+
+
+def daemon_like(
+    rt: Runtime, monkeypatch: pytest.MonkeyPatch, seq: Callable[[], int | None]
+) -> None:
+    """The lab venue, read as the daemon is: ladders from a poll that stood at feed `seq()`."""
+    monkeypatch.setattr(rt.venue, "modelled", False)
+    monkeypatch.setattr(rt.venue, "ladder_seq", seq)
+
+
+def applied(rt: Runtime) -> int:
+    expected = rt.market.sequencer.expected
+    assert expected is not None
+    return expected - 1
+
+
+def test_books_are_judged_only_where_the_host_stands_at_the_ladders_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rt = quiet()
+    daemon_like(rt, monkeypatch, lambda: applied(rt) + 3)  # the poll is ahead of the host
+    rt.step()
+    assert rt.book_checks == 0
+    daemon_like(rt, monkeypatch, lambda: applied(rt))
+    rt.step()
+    assert (rt.book_checks, rt.book_mismatches) == (2, 0)  # both books, once per poll
+    rt.step()
+    assert rt.book_checks == 2
+
+
+def test_a_book_that_differs_at_the_same_message_is_a_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rt = quiet()
+    daemon_like(rt, monkeypatch, lambda: applied(rt))
+    depth = rt.venue.depth
+    monkeypatch.setattr(
+        rt.venue,
+        "depth",
+        lambda obid, side: depth(obid, side)[1:] if obid == 7 else depth(obid, side),
+    )
+    rt.step()
+    assert (rt.book_checks, rt.book_mismatches) == (2, 1)
+    rt.run(0.05)  # until the next snapshot
+    assert [b.match for b in rt.snapshot().books] == [False, True]
+    assert any("differs from the exchange's" in text for _, text in rt.snapshot().actions)
+
+
+def test_a_late_heartbeat_is_logged_with_the_gap_and_kept_as_the_longest() -> None:
+    """A stalled host loop is what lets the watchdog expire: say when, and by how much."""
+    rt = quiet()
+    rt.run(0.5)
+    lab(rt).lab.t += 300_000_000  # the loop stalls for 300 ms, past half the 500 ms watchdog
+    rt.run(0.1)
+    late = [text for _, text in rt.snapshot().actions if text.startswith("heartbeat late")]
+    assert len(late) == 1 and "ms since the last kick" in late[0]
+    assert 300 <= int(late[0].split()[2]) < 400
+    assert 300_000_000 <= rt.longest_kick_gap_ns < 400_000_000
+    assert not rt.controller.t2t.watchdog_expired
+
+
+def test_a_heartbeat_switched_off_by_hand_is_not_late() -> None:
+    rt = quiet()
+    rt.submit(SetHeartbeat(False))
+    rt.run(1)
+    rt.submit(SetHeartbeat(True))
+    rt.run(0.2)
+    assert not [t for _, t in rt.snapshot().actions if t.startswith("heartbeat late")]
+    assert rt.longest_kick_gap_ns < 250_000_000
+
+
+def test_a_slow_step_is_logged_with_where_its_time_went(monkeypatch: pytest.MonkeyPatch) -> None:
+    rt = quiet()
+    rt.run(0.1)
+    advance = rt._advance
+
+    def slow(marks: list[int]) -> None:
+        advance(marks)
+        time.sleep(0.2)  # after the card's ring: books
+
+    monkeypatch.setattr(rt, "_advance", slow)
+    rt.step()
+    monkeypatch.setattr(rt, "_advance", advance)
+    rt.run(0.1)
+    slow_steps = [t for _, t in rt.snapshot().actions if t.startswith("slow step")]
+    splits = [
+        dict(p.rsplit(" ", 1) for p in t.split("(")[1].rstrip(" ms)").split(", "))
+        for t in slow_steps
+    ]  # a loaded machine may add slow steps of its own: find this one
+    assert all(list(parts) == list(STEP_PHASES) for parts in splits)
+    assert [int(p["books"]) >= 200 for p in splits].count(True) == 1, slow_steps
+
+
+def test_the_host_executor_s_orders_are_timed_from_feed_to_order_on_the_wire() -> None:
+    """Each order the host sends is timed end to end on the exchange's side of the wire, and
+    split into its legs: feed to the host, the host's decision, the order back to the wire."""
+    rt = quiet(executor=ExecutorKind.HOST)
+    assert cheap_offers(rt, 3) == 3
+    rt.run(0.2)
+    view: Any = rt.latency.view(modelled=True)
+    samples = view["orders"]
+    assert len(samples) == 3
+    for s in samples:
+        legs = (s["to_host_ns"], s["decide_ns"], s["to_wire_ns"])
+        assert all(leg >= 0 for leg in legs) and sum(legs) == s["total_ns"] > 0
+        assert s["order_book_id"] == 7
+    spreads = view["order_ns"]
+    assert spreads["total"]["count"] == 3 and spreads["decide"]["count"] == 3
+
+
+def test_latency_is_timed_from_rows_every_venue_of_the_mode_has() -> None:
+    """The daemon's wire rows need its optional --capture: only hw mode, with no cable model,
+    times from them."""
+    from sw.apps.console.runtime import latency_source
+
+    assert [latency_source(m) for m in (Mode.MOCK, Mode.NETNS, Mode.HW)] == [
+        "cable", "cable", "wire",
+    ]  # fmt: skip

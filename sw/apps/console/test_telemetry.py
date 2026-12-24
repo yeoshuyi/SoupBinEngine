@@ -3,6 +3,7 @@ the self-test."""
 
 from __future__ import annotations
 
+import gc
 import threading
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from sw.apps.console import selftest
 from sw.apps.console.capture import Layer, Row
 from sw.apps.console.runtime import Config, ConsoleError, GetTelemetry, Runtime, SetHeartbeat
 from sw.apps.console.server import Console, Server, make_server, prepare
-from sw.apps.console.telemetry import Latency, Spread, ns, read_net_stat, read_pci
+from sw.apps.console.telemetry import GcPauses, Latency, Spread, ns, read_pci
 from sw.apps.console.test_server import TOKEN, call, runtime, server
 from sw.hal.t2t import LogRecord, Reason
 from tools.mock_titan.test_kernel import Daemon
@@ -69,8 +70,24 @@ def test_the_watchdog_age_grows_without_a_heartbeat() -> None:
 def test_the_partner_crc_errors_are_the_cables() -> None:
     rt = Runtime(Config(seed=3))
     rt.run(0.2)
+    assert rt.venue.cable is not None
     rt.venue.cable.stats.rx_crc_errors = 3  # as poisoned frames from the card would leave it
-    assert telemetry(rt)["exchange"]["partner_rx_crc_errors"]["value"] == 3
+    assert telemetry(rt)["exchange"]["partner_rx_crc_errors"] == {
+        "value": 3,
+        "source": "the cable model",
+    }
+
+
+def test_the_partner_crc_errors_come_from_the_venue_in_hw_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rt = Runtime(Config(seed=3))
+    rt.run(0.2)
+    monkeypatch.setattr(rt.venue, "partner_rx_crc_errors", lambda: (9, "ens16f0 statistics"))
+    assert telemetry(rt)["exchange"]["partner_rx_crc_errors"] == {
+        "value": 9,
+        "source": "ens16f0 statistics",
+    }
 
 
 def record(sequence: int, tcp_seq: int, reason: Reason = Reason.COMMITTED) -> LogRecord:
@@ -145,11 +162,6 @@ def test_sysfs_readers(tmp_path: Path) -> None:
     assert pci is not None and pci["vendor"] == "0x10ee" and pci["current_link_width"] == "4"
     assert pci["driver"] == "vfio-pci" and pci["max_link_speed"] is None
     assert read_pci("0000:00:12.0", tmp_path / "pci") is None
-    stats = tmp_path / "net" / "ens16f0" / "statistics"
-    stats.mkdir(parents=True)
-    (stats / "rx_crc_errors").write_text("7\n")
-    assert read_net_stat("ens16f0", "rx_crc_errors", tmp_path / "net") == 7
-    assert read_net_stat("ens16f0", "rx_nothing", tmp_path / "net") is None
 
 
 def test_the_telemetry_endpoint(server: Server) -> None:
@@ -209,3 +221,31 @@ def test_without_a_daemon_the_telemetry_says_none(server: Server) -> None:
 def test_the_exchange_flag_takes_a_unix_socket(value: str) -> None:
     with pytest.raises(ConsoleError, match="unix:PATH"):
         prepare(["--exchange", value, "--host", "127.0.0.1"])
+
+
+def test_a_full_collection_is_timed() -> None:
+    GcPauses.install()
+    GcPauses.install()  # once only
+    gc.collect()
+    assert GcPauses.longest_ns > 0
+    assert gc.callbacks.count(GcPauses._on_gc) == 1
+
+
+def _row(source: str, direction: str, t: int, layers: dict[str, dict[str, str]]) -> Row:
+    named = tuple(Layer(n, tuple(f.items())) for n, f in layers.items())
+    return Row(0, t, source, direction, "x", "", "", (), named, b"")
+
+
+def test_an_order_is_timed_once_from_one_source() -> None:
+    """In netns mode each frame has a cable row and the daemon's wire row, and a retransmission
+    repeats an order on the wire: one order is one sample, all from the venue's one clock."""
+    from sw.apps.t2tctl.host import Send
+
+    lat = Latency({"T1": Send(10, 1_000, 2_000, 7)}, source="wire")
+    feed = {"MoldUDP64": {"sequence": "10", "messages": "1"}}
+    order = {"OUCH enter_order": {"order_token": "T1"}}
+    lat.on_row(_row("cable", "to_card", 500, feed))
+    lat.on_row(_row("wire", "to_card", 600, feed))
+    for source, t in (("cable", 3000), ("wire", 3100), ("wire", 3900)):  # the last: resent
+        lat.on_row(_row(source, "from_card", t, order))
+    assert [(o.to_host_ns, o.decide_ns, o.to_wire_ns) for o in lat.orders] == [(400, 1000, 1100)]

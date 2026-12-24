@@ -13,6 +13,7 @@ python -m sw.apps.console --executor host --seed 7 --speed 2
 python -m sw.apps.console --mock --self-test      # check it all on localhost, then exit
 python -m sw.apps.console --exchange unix:/run/soupbin/exch.sock  # show a daemon's status
 python -m sw.apps.console --netns --exchange unix:/run/soupbin/exch.sock  # trade the daemon
+python -m sw.apps.console --hw --exchange unix:/run/soupbin/exch.sock --executor host  # the real card
 ```
 
 It prints the address to open, with an access token. The token is random unless the
@@ -72,6 +73,17 @@ second while it is shown:
   frame's last beat; and tick-to-trade on the wire, from the capture time of the feed packet
   that carried the triggering message (by its MoldUDP64 sequence number) to that of the order
   segment the card sent (by its TCP sequence number). Each shows min, median, p99 and max.
+  With the host executor the trigger is the card model running on the host, so the log's
+  figures are its predicted cycles, not measurements.
+- **Order latency:** each order the host executor sends, timed on the exchange's side of the
+  wire and plotted live (the latest 500 as stacked bars, and the spread of all kept ones). The
+  daemon stamps both ends with the kernel's clock: the feed packet leaving the partner NIC and
+  the order arriving back on it, matched by the packet's MoldUDP64 sequence and the order's
+  token. The host stamps the two points between with the same clock (the daemon runs on the
+  same machine), which splits the total into three legs: feed to host (fibre, the card's receive
+  path, the DMA ring and the host's poll of it), the host's decision, and the order back to the
+  wire (the session, the card's send path, fibre). The timestamps are software ones, taken where
+  the kernel sees the frame, not on the fibre itself.
 - **Exchange:** its checks, each participant's orders, fills and traded quantity, ours marked,
   and the partner's receive CRC errors.
 
@@ -246,7 +258,7 @@ refused ones too.
 | `ValidateRules(rules)` | The checks `ApplyRules` runs, without applying: a `Proposal` of problems and changes against the live set. |
 | `GetRules` | The live set, where it came from, and each rule's counts. |
 | `Rearm(names)`, `TopUp(name, credits)`, `SetGlobals(globals)` | Credits and globals of a fixed set; refused while the strategy owns the rules. |
-| `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. Off disarms every rule, so nothing trades at a limit the strategy no longer moves. On puts its rules back at once, from the current books and with a new budget, in place of any fixed set; a book not in continuous trading stays disarmed until it is. If the rules are refused (a flow down, no two-sided book), the strategy stays off, the rules on the block stay as they were, and the command fails with the reasons. |
+| `SetStrategy(on)` | The strategy (the BBO lifter on every book) on or off. Off disarms every rule, so nothing trades at a limit the strategy no longer moves. On puts its rules back at once, from the current books and with a new budget, in place of any fixed set; a book not in continuous trading stays disarmed until it is. The budget (20 orders per book) also comes back every `--budget-period` seconds (60 by default; 0 keeps it to one per trading phase), so the card keeps trading a book that never leaves continuous trading at no more than that rate. A disarm, by the card (watchdog, feed gap, book state, link or session) or by `DisarmAll`, holds the refills until the strategy is switched off and on again. If the rules are refused (a flow down, no two-sided book), the strategy stays off, the rules on the block stay as they were, and the command fails with the reasons. |
 | `SetBot(name, enabled, rate_hz)` | Switches a bot, or changes its rate. A refused command changes nothing. |
 | `PlayerOrder(...)` | A manual order from the other player, entered at the exchange. |
 | `SessionOrder(partition, ...)`, `SessionCancel` | An order of our own through a partition's session, through the card when it owns the connection. |
@@ -272,13 +284,13 @@ refused ones too.
 |---|---|---|
 | `mock` | The lab exchange, in process | The NIC model; the rules run on its trigger (`model`) or on the host executor (`host`) |
 | `netns` | The exchange daemon in its network namespace, through its TAP | As in mock |
-| `hw` | The exchange on the X520 | The card over PCIe: its trigger (`card`) or the host executor (#118) |
+| `hw` | The exchange daemon on the partner NIC (X520), over the fibre | The card over PCIe, with the host executor (`host`); its own trigger (`card`) waits for the trigger RTL |
 
 The runtime is the host heartbeat: it kicks the watchdog every `heartbeat_ms` (100 ms) and sets
 it to `watchdog_ms` (500 ms). A runtime that stalls stops the triggers.
 
 The card model's clock follows the venue's time (`venue.py`), so its watchdog and token
-buckets run in model time in mock mode and on the wall clock in netns mode.
+buckets run in model time in mock mode and on the wall clock in netns and hw modes.
 
 ### Netns mode
 
@@ -297,6 +309,52 @@ to it, so the sessions and the feed run over the kernel's TCP/UDP stack in the n
 runtime steps on the wall clock (`--speed` is refused), waiting up to 1 ms on the TAP per step.
 Every 20 ms it polls the daemon for its ladders, bots, stats, every fill and the wire frames.
 The bot and order controls drive the daemon's players.
+
+### Hw mode
+
+`--hw --exchange unix:PATH --executor host` trades the same daemon with the real card. The card
+runs the PCIe image (`make nic-pcie-bit FLOWS=16`, loaded over JTAG) and is bound to `vfio-pci`;
+see "Over PCIe" in `docs/host.md`. Its port 0 is cabled by fibre to the partner NIC the daemon
+runs on, so the daemon needs no TAP, only the capture on that interface:
+
+```bash
+sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve \
+    --control /run/soupbin/exch.sock --capture ens16f0
+sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m sw.apps.console --hw \
+    --exchange unix:/run/soupbin/exch.sock --pci 0000:01:00.0 --executor host
+```
+
+The console runs as root here. A guest without a virtual IOMMU binds the card in vfio no-IOMMU
+mode, and the kernel opens a no-IOMMU group only for a process with `CAP_SYS_RAWIO`. Pass the
+token through the environment (`sudo` drops it otherwise); on the command line `ps` would show
+it. The card's receive ring fills while nothing reads it, so `rx_drops` counts every frame
+received between the image load and the console's start. `tests/hw/console_soak.py` checks the
+drops after the runtime starts draining.
+
+The soak serves the console in hw mode with the host executor and checks it over a run:
+
+```bash
+sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m tests.hw.console_soak \
+    --exchange /run/soupbin/exch.sock --pci 0000:00:11.0 --seconds 3600 \
+    --log docs/evidence/console_hw_host_rules.log -- --port 8410
+```
+
+It passes when the rules still fire at the end, nothing disarmed before its closing KILL, the
+host's books equal the exchange's at the same feed message, no frame dropped at the card after
+the start, tokens are unique with every fill matched and the throttle never exceeded, the
+capture stayed live, and KILL stops the orders. `docs/evidence/console_hw_host_rules.log` is an
+hour of it. The runtime kicks the card's 500 ms watchdog between steps, so a step that stalls
+that long disarms every rule; the console logs any step past a quarter of the watchdog with
+where its time went. Keep heavy jobs (synthesis, parallel test builds) off the machine during a
+soak: the one stall seen, about 16 minutes into an earlier run, came while they ran.
+
+`--pci` is optional: without it the first card is opened. The runtime sends and receives through the
+card's rings over PCIe, and polls the daemon every 20 ms as in netns mode; the console runs on the
+wall clock and sleeps up to 1 ms in a step when no frame waits in the card's ring. There is no cable
+model, so the cable rows of the capture are absent and the daemon's `wire` rows are the record of
+the fibre. The partner's receive CRC errors come from the daemon, which reads its capture
+interface's statistics. The executor is `host` until the card's trigger exists: `card` and `model`
+are refused in this mode.
 
 The daemon's exchange outlives a console, which shapes three things:
 - **The feed so far.** A console that starts after the daemon replays the feed from its first

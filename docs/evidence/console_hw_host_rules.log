@@ -1,0 +1,24 @@
+     2.9  console in hw mode at http://100.73.23.111:8410/
+     2.9  card: register map 0x00010001, LinkStatus(qpll0_lock=True, tx_done=True, rx_done=True, block_lock=(True, False), power_good=(True, True), mod_abs=(False, True), los=(False, True), tx_fault=(False, True), cdc_overflow=(False, False), demux_overflow=(False, False))
+    12.9  rx_drops [12602, 0] at the start, [12602, 0] once draining
+   312.9  30 samples, 46 commits, capture 14440 rows
+   612.9  60 samples, 87 commits, capture 28016 rows
+   912.9  90 samples, 126 commits, capture 41390 rows
+  1212.9  120 samples, 192 commits, capture 54696 rows
+  1513.0  150 samples, 232 commits, capture 68577 rows
+  1813.0  180 samples, 278 commits, capture 82208 rows
+  2113.0  210 samples, 345 commits, capture 96041 rows
+  2413.0  240 samples, 380 commits, capture 109292 rows
+  2713.0  270 samples, 431 commits, capture 122817 rows
+  3013.0  300 samples, 475 commits, capture 136324 rows
+  3313.0  330 samples, 523 commits, capture 149918 rows
+  3623.0  ok    KILL stops the orders: 0 commits while KILL landed, none in the 20 s after; exchange orders 966 then 966 (the bots' included)
+  3623.0  ok    host books equal the exchange's at the same feed message: 98932 comparisons, 0 mismatches, 359 samples
+  3623.0  ok    no runtime errors: []
+  3623.0  ok    no frame dropped at the card: rx_drops after the start [0, 0], cdc_overflow (False, False), demux_overflow (False, False)
+  3623.0  ok    tokens unique, throttle never exceeded, fills matched: 558 orders, 557 fills, 558 commits, exchange stats {'logins': 8, 'login_rejects': 0, 'orders': 966, 'duplicate_tokens': 0, 'throttle_breaches': 0, 'malformed': 0, 'timeouts': 2, 'fills_lost': 0, 'frames_lost': 0}
+  3623.0  ok    capture live: wire rows per minute: min 2528, total 164065
+  3623.0  ok    no disarm before KILL (feed gap, watchdog, poison limit): 0 before KILL; all events {}
+  3623.0  ok    the rules still fire at the end: 84 commits in the last 10 minutes
+  3623.0  card port 0: Traffic(rx_frames=320718, rx_bytes=38439329, rx_fcs_errors=19, tx_frames=62289, tx_bytes=3939128, tx_fcs_errors=0)
+  3623.0  PASS: the console on the card over PCIe with the host executor

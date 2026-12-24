@@ -15,7 +15,8 @@ with the sessions on the host. The exchange's side is a `Venue` (`venue.py`):
 - netns mode: the exchange daemon in its network namespace, on the wall clock, with the card
   model's port 0 cabled to the daemon's TAP. The sessions and the feed then run over the
   kernel's TCP/UDP stack.
-The card itself (hw mode) is #118.
+- hw mode: the same daemon, with the real card over PCIe cabled by fibre to its interface;
+  the executor is the host's until the card's trigger exists.
 """
 
 from __future__ import annotations
@@ -28,12 +29,12 @@ from collections import Counter, deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
-from itertools import islice
+from itertools import islice, pairwise
 
 from sw.apps.console.capture import Capture
 from sw.apps.console.rules import Change, diff, problem_dict
-from sw.apps.console.telemetry import Latency, collect
-from sw.apps.console.venue import DaemonVenue, LabVenue, Venue
+from sw.apps.console.telemetry import GcPauses, Latency, collect
+from sw.apps.console.venue import DaemonVenue, HwVenue, LabVenue, Venue
 from sw.apps.t2tctl.control import CONTINUOUS, Controller, RuleStats
 from sw.apps.t2tctl.host import HostExecutor
 from sw.apps.t2tctl.image import Card, Problem, compile_image, validate
@@ -41,10 +42,12 @@ from sw.apps.t2tctl.ruleset import Globals, RuleSet
 from sw.apps.t2tsession.session import TOKEN, OrderSession, OrderStatus, SessionState
 from sw.book.market import MarketBook, Update
 from sw.flow.tcp import Endpoint, TcpClient
+from sw.hal.csr import BusError
 from sw.hal.flows import FlowTag
 from sw.hal.mock_nic import MockNic
-from sw.hal.nic import Nic, RxFrame
+from sw.hal.nic import DMA_REGIONS, Nic, NicError, RxFrame
 from sw.hal.t2t import CREDIT_MAX, Reason, T2t
+from sw.hal.xdma import XdmaBus
 from sw.pktio.profile import Profile
 from sw.strategy.api import BboLifter, Book, Runner
 from tools.mock_titan.bots import Players, standard_bots
@@ -61,8 +64,8 @@ ENDED = {OrderStatus.DONE, OrderStatus.REJECTED}  # a trigger order with nothing
 SPECS = (InstrumentSpec(7, "SIMA", partition=0), InstrumentSpec(9, "SIMB", partition=1))
 ACCOUNTS = (Account("CARD01", "pw", 0), Account("CARD02", "pw", 1))
 NS_PER_DAY = 86_400 * 10**9
-TOKENS_PER_MS = 5000  # netns mode: a run's tokens start this far on per millisecond of the day
-PORT_RUNS = 10_000  # netns mode: a run's local ports move on every 100 ms, through this many
+TOKENS_PER_MS = 5000  # daemon modes: a run's tokens start this far on per millisecond of the day
+PORT_RUNS = 10_000  # daemon modes: a run's local ports move on every 100 ms, through this many
 
 
 class ConsoleError(RuntimeError):
@@ -90,13 +93,15 @@ class Config:
     accounts: tuple[Account, ...] = ACCOUNTS  # one per partition, in partition order
     mid: int = 1000
     orders_per_book: int = 20  # the lifter's budget per book and trading phase
+    # the budget comes back this often, so a book that never leaves continuous trading still
+    # trades; 0 keeps it to one per trading phase
+    budget_period_s: float = 60.0
     heartbeat_ms: int = 100
     watchdog_ms: int = 500
     snapshot_every: int = 10  # steps
     depth: int = 5  # levels per side in a snapshot
-    exchange: str = ""  # netns mode: the exchange daemon's control socket
+    exchange: str = ""  # netns and hw modes: the exchange daemon's control socket
     pci_address: str = ""  # hw mode: the card's PCIe address, for its link in the telemetry
-    partner: str = "ens16f0"  # hw mode: the exchange's interface, for its receive errors
 
 
 # ---------------------------------------------------------------------------- commands
@@ -362,19 +367,38 @@ class _Share:
         return out
 
 
+STEP_PHASES = ("commands", "exchange", "capture", "card rx", "books", "sessions", "card", "publish")
+
+
+def check_config(c: Config) -> None:
+    """Raise ConsoleError if a runtime could not run with `c`, before anything is opened: a
+    restart checks this before it stops the runtime it would replace."""
+    if c.mode is not Mode.MOCK and not c.exchange:
+        raise ConsoleError(f"{c.mode.value} mode needs the exchange daemon's control socket")
+    if c.mode is Mode.HW:
+        if c.executor is ExecutorKind.CARD:
+            raise ConsoleError("the card executor needs the trigger RTL")
+        if c.executor is ExecutorKind.MODEL:
+            raise ConsoleError("the model executor needs the card model: use host in hw mode")
+    elif c.executor is ExecutorKind.CARD:
+        raise ConsoleError("the card executor needs hw mode")
+    if len(c.accounts) != len({s.partition for s in c.instruments}):
+        raise ConsoleError("one account per partition")
+    if c.watchdog_ms <= c.heartbeat_ms:
+        raise ConsoleError("the watchdog must be longer than the heartbeat period")
+
+
+def latency_source(mode: Mode) -> str:
+    """The capture rows latency is timed from. The lab and netns modes always have the cable
+    model's rows, while the daemon's wire rows need its optional --capture; hw mode has no cable
+    model, and the daemon captures the X520's port."""
+    return "wire" if mode is Mode.HW else "cable"
+
+
 class Runtime:
     def __init__(self, config: Config | None = None) -> None:
         self.config = c = config or Config()
-        if c.mode is Mode.NETNS and not c.exchange:
-            raise ConsoleError("netns mode needs the exchange daemon's control socket")
-        if c.mode is Mode.HW:
-            raise ConsoleError("hw mode drives the card over PCIe (#118)")
-        if c.executor is ExecutorKind.CARD:
-            raise ConsoleError("the card executor needs hw mode")
-        if len(c.accounts) != len({s.partition for s in c.instruments}):
-            raise ConsoleError("one account per partition")
-        if c.watchdog_ms <= c.heartbeat_ms:
-            raise ConsoleError("the watchdog must be longer than the heartbeat period")
+        check_config(c)
         specs = list(c.instruments)
         t2t_on = c.executor is ExecutorKind.MODEL
         self.venue: Venue
@@ -384,6 +408,17 @@ class Runtime:
             for spec in specs:
                 players.set_mid(spec.order_book_id, c.mid)
             self.venue = LabVenue(lab, players)
+        elif c.mode is Mode.HW:  # the same daemon, with the card on the far end of a fibre
+            try:
+                bus = XdmaBus.open(c.pci_address or None, dma_regions=DMA_REGIONS)
+                try:
+                    nic = Nic(bus)
+                except BaseException:  # the venue owns the bus once it has it, not before
+                    bus.close()
+                    raise
+                self.venue = HwVenue(c.exchange, Profile(), nic, c.depth)
+            except (OSError, ValueError, ControlError, BusError, NicError) as e:
+                raise ConsoleError(f"the card at {c.pci_address or 'the first slot'}: {e}") from e
         else:  # the daemon has the same instruments and accounts as the defaults here
             card = MockNic(flows=len(c.accounts), t2t=t2t_on)
             try:
@@ -409,7 +444,7 @@ class Runtime:
         self._feed = ipaddress.IPv4Address(p.feed_group).packed + p.feed_udp_port.to_bytes(2, "big")
         self.capture = Capture(p.feed_udp_port)
         self.cable_frames = 0
-        self.latency = Latency()
+        self.latency = Latency(source=latency_source(c.mode))
         self._setting_up = True  # waits while setting up let the lab run
         self.shares: list[_Share] = []
         # the lab's exchange is new, but the daemon's has seen the tokens of earlier runs today
@@ -437,11 +472,15 @@ class Runtime:
         self.market = MarketBook()
         self.host: HostExecutor | None = None
         if c.executor is ExecutorKind.HOST:
+            # the exchange stamps the wire with the venue's clock: real time unless modelled
+            wall = (lambda: self.venue.t) if self.venue.modelled else time.time_ns
             self.host = HostExecutor(
-                dict(enumerate(self.sessions)), self.cycles, (p.feed_group, p.feed_udp_port)
+                dict(enumerate(self.sessions)), self.cycles, (p.feed_group, p.feed_udp_port), wall
             )
             self.controller = self.host.controller
+            self.latency.sends = self.host.sends
         else:
+            assert self.venue.card is not None  # hw mode takes the host executor only
             self.controller = Controller(T2t(self.venue.card))
         self.framers = {
             i: (lambda packet, s=s: s.client.stamped_frame(packet, TOKEN))
@@ -466,9 +505,18 @@ class Runtime:
         self.runner = Runner(self.lifter, self.controller, self.framers, self.card)
         self.strategy_on = True
         self.rules_source = "strategy"  # until a fixed set is applied
+        self._next_refill = self.venue.t + int(c.budget_period_s * 1e9)
+        self.book_match: dict[int, bool] = {}  # by book, the last time the feed positions agreed
+        self.book_checks = self.book_mismatches = 0
+        self._judged_seq: int | None = None
+        self._events_seen = 0  # disarm events by the last refill
+        self._refill_held = False  # a disarm since: only a re-arm by hand gives credits back
         self.heartbeat_on = True
         self.heartbeats = 0
         self.last_kick_ns = self.venue.t  # the runtime kicks the watchdog as it starts
+        self.longest_kick_gap_ns = 0  # since the heartbeat was last switched on
+        self._kick_judged = True  # False for the first kick after the heartbeat is switched on
+        GcPauses.install()
         self.counters: Counter[Reason] = Counter()
         self._fills_seen = [0] * len(self.sessions)
         self._orders_seen = [0] * len(self.sessions)
@@ -486,15 +534,18 @@ class Runtime:
 
         for packet in self.venue.replay():  # the feed so far, if the exchange started earlier
             self.market.on_packet(packet)
-        t2t = self.controller.t2t  # kicked after the replay, which takes wall time in netns mode
-        t2t.regs.write("hb_timeout", self.watchdog)
-        t2t.kick()
-        self.last_kick_ns = self.venue.t
         for s in self.sessions:
             s.login()
         if c.executor is ExecutorKind.MODEL:
             for i, s in enumerate(self.sessions):
                 s.hand_off(self.venue.nic.flows(), i)
+        # armed once the replay and the logins are done: they take wall time on the wire, and
+        # nothing kicks the watchdog while they wait
+        t2t = self.controller.t2t
+        t2t.regs.write("hb_timeout", self.watchdog)
+        t2t.kick()
+        self.last_kick_ns = self.venue.t
+        self._next_beat = self.venue.t + c.heartbeat_ms * 1_000_000
         self._setting_up = False
         self.run(0.3)  # the directory, the states and the first quotes
         self._log("started")
@@ -508,7 +559,7 @@ class Runtime:
 
     def _clock(self) -> float:
         if self._setting_up:  # a login waits on its clock: let the venue run meanwhile
-            self._advance()
+            self._advance([])  # not timed: no step is running
         return self.venue.t / 1e9
 
     # ------------------------------------------------------------------ the owner thread
@@ -599,8 +650,12 @@ class Runtime:
 
     def step(self) -> None:
         """One step of the whole loop: commands, then the venue's step, then the host."""
+        marks = [time.perf_counter_ns()]
         self._run_commands()
-        self._advance()
+        marks.append(time.perf_counter_ns())
+        self._advance(marks)
+        self._judge_books()
+        marks.append(time.perf_counter_ns())
         for i, s in enumerate(self.sessions):
             try:
                 s.poll()
@@ -612,48 +667,108 @@ class Runtime:
                     self.runner.on_fill(fill, order.order_book_id)
             self._fills_seen[i] = len(s.fills)
             self._report_done(i, s)
+        marks.append(time.perf_counter_ns())
         if self.heartbeat_on and self.venue.t >= self._next_beat:
             self.controller.t2t.kick()
+            self._judge_kick()
             self.last_kick_ns = self.venue.t
             self.heartbeats += 1
             self._next_beat = self.venue.t + self.config.heartbeat_ms * 1_000_000
         records = self.controller.drain()
         for r in records:
             self.counters[r.reason] += 1
+        self._refill_budget()
         self.latency.on_records(records)
+        marks.append(time.perf_counter_ns())
         self._steps += 1
         if self._steps % self.config.snapshot_every == 0:
             self._publish()
+        marks.append(time.perf_counter_ns())
+        self._judge_step(marks)
+
+    def _judge_step(self, marks: list[int]) -> None:
+        """Log a step that took a quarter of the watchdog, with where its time went: the loop
+        kicks only between steps, so a step that long can let the watchdog expire."""
+        if (marks[-1] - marks[0]) * 4 <= self.config.watchdog_ms * 1_000_000:
+            return
+        parts = ", ".join(
+            f"{name} {(b - a) // 1_000_000}"
+            for name, (a, b) in zip(STEP_PHASES, pairwise(marks), strict=True)
+        )
+        self._log(f"slow step: {(marks[-1] - marks[0]) // 1_000_000} ms ({parts} ms)")
+
+    def _judge_kick(self) -> None:
+        """Keep the longest gap between kicks, and log a gap past half the watchdog: it means
+        the loop stalled, and a stall past the whole watchdog disarms every rule."""
+        gap = self.venue.t - self.last_kick_ns
+        if not self._kick_judged:  # the gap since a heartbeat switched off by hand is intended
+            self._kick_judged = True
+            return
+        self.longest_kick_gap_ns = max(self.longest_kick_gap_ns, gap)
+        if gap * 2 > self.config.watchdog_ms * 1_000_000:
+            self._log(
+                f"heartbeat late: {gap // 1_000_000} ms since the last kick, against a"
+                f" {self.config.watchdog_ms} ms watchdog (longest full GC pause so far"
+                f" {GcPauses.longest_ns // 1_000_000} ms)"
+            )
+
+    def _refill_budget(self) -> None:
+        """Each `budget_period_s` the strategy's rules get their budget back. The budget stays a
+        cap on orders per period; a disarm (the card's or the operator's) is never undone here."""
+        if len(self.controller.events) > self._events_seen:
+            self._events_seen = len(self.controller.events)
+            self._refill_held = True
+        period = int(self.config.budget_period_s * 1e9)
+        if not period or self.venue.t < self._next_refill:
+            return
+        self._next_refill = self.venue.t + period
+        if not self.strategy_on or self.rules_source != "strategy" or self.controller.t2t.killed:
+            return
+        if self._refill_held:
+            self._log("budget refill held: a disarm since the last; switch the strategy off and on")
+            return
+        self._new_budget()
 
     def _report_done(self, flow: int, s: OrderSession) -> None:
         """The card counts each committed order of a flow until the host reports it done: tell
-        it as each one the trigger sent ends, or a `max_outstanding` cap would hold for good."""
+        it as each one the trigger sent ends, or a `max_outstanding` cap would hold for good. With
+        the host executor the block's orders go out through the session, so they are its fires."""
         if len(s.orders) > self._orders_seen[flow]:
             new = islice(s.orders.values(), self._orders_seen[flow], None)
-            self._open_fires[flow].update(o.token for o in new if o.by_trigger)
+            fired = self.host.fired if self.host is not None else set()
+            for o in new:
+                if o.by_trigger or o.token in fired:
+                    self._open_fires[flow].add(o.token)
+                    fired.discard(o.token)  # seen: the set holds only orders not yet looked at
             self._orders_seen[flow] = len(s.orders)
         ended = {t for t in self._open_fires[flow] if s.orders[t].status in ENDED}
         if ended:
             self._open_fires[flow] -= ended
             self.controller.t2t.report_done(flow, len(ended))
 
-    def _advance(self) -> None:
-        """A step of the venue, then the frames the port received go where they belong."""
+    def _advance(self, marks: list[int]) -> None:
+        """A step of the venue, then the frames the port received go where they belong. Each part
+        ends with a mark, for _judge_step."""
         v = self.venue
-        v.card.cycles = max(v.card.cycles, self.cycles())  # the card's clock keeps up with time
+        if v.card is not None:
+            v.card.cycles = max(v.card.cycles, self.cycles())  # the card's clock keeps up
         self._on_fills(v.step())
+        marks.append(time.perf_counter_ns())
         for c in v.captured:  # drained every step: the ring keeps the latest
             row = self.capture.add(c.time_ns, "cable", c.direction.value, c.frame, c.bad_fcs)
             self.latency.on_row(row)
         self.cable_frames += len(v.captured)
         v.captured.clear()
         for f in v.take_wire():  # the exchange's own copy, stamped by its kernel
-            self.capture.add(f.time_ns, "wire", "to_card" if f.outgoing else "from_card", f.frame)
+            way = "to_card" if f.outgoing else "from_card"
+            self.latency.on_row(self.capture.add(f.time_ns, "wire", way, f.frame))
+        marks.append(time.perf_counter_ns())
         while rx := v.nic.receive(0):
             for frame in rx:
                 self.capture.add(v.t, "host", "to_host", frame.data, frame.bad)
                 if not frame.bad:
                     self._route(frame)
+        marks.append(time.perf_counter_ns())
 
     def _on_fills(self, fills: list[Fill]) -> None:
         """Every fill the exchange made: ours, and each trade once (from its two fills)."""
@@ -727,6 +842,7 @@ class Runtime:
             self._log("KILL cleared")
         elif isinstance(cmd, DisarmAll):
             self.controller.disarm_all()
+            self._refill_held = True
             self._log("disarmed all")
         elif isinstance(cmd, ApplyRules):
             return self._apply_rules(cmd.rules)
@@ -790,6 +906,7 @@ class Runtime:
             self._log(f"cancel {cmd.token}")
         elif isinstance(cmd, SetHeartbeat):
             self.heartbeat_on = cmd.on
+            self._kick_judged = not cmd.on and self._kick_judged
             self._log(f"heartbeat {'on' if cmd.on else 'off'}")
         return None
 
@@ -842,15 +959,20 @@ class Runtime:
                 raise ConsoleError(f"the strategy's rules were refused: {reasons}")
             self.strategy_on = True
             self.rules_source = "strategy"  # until a fixed set is applied
-            image = self.controller.image
-            assert image is not None
-            for i, rule in enumerate(image.ruleset.rules):  # a new budget, only where it trades
-                live = self._continuous(rule.order_book_id)
-                self.controller.t2t.set_credit(i, rule.credits if live else 0)
+            self._new_budget()
+            self._refill_held = False
         elif not on:
             self.strategy_on = False
             self.controller.disarm_all()
         self._log(f"strategy {'on' if on else 'off'}")
+
+    def _new_budget(self) -> None:
+        """The strategy's rules get their credits back, only where the book trades."""
+        image = self.controller.image
+        assert image is not None
+        for i, rule in enumerate(image.ruleset.rules):
+            live = self._continuous(rule.order_book_id)
+            self.controller.t2t.set_credit(i, rule.credits if live else 0)
 
     def _continuous(self, order_book_id: int) -> bool:
         inst = self.market.instruments.get(order_book_id)
@@ -935,22 +1057,45 @@ class Runtime:
             sum(o.by_trigger for o in orders), len(s.fills), s.heartbeats_sent,
         )  # fmt: skip
 
-    def _book_view(self, spec: InstrumentSpec) -> BookView:
-        n = self.config.depth
-        obid = spec.order_book_id
+    def _sides(self, obid: int) -> dict[str, tuple[list[LevelRow], list[LevelRow]]]:
+        """Each side's ladder in the host book and the exchange's, as deep as the exchange's."""
         host = self.market.book(obid)
         deep = self.venue.book_depth  # the daemon's ladders are cut: compare as deep
-        sides = {
+        return {
             side: (
                 [(lv.price, lv.quantity, lv.orders) for lv in host.depth(side)][:deep],
                 self.venue.depth(obid, side),
             )
             for side in "BS"
         }
+
+    def _judge_books(self) -> None:
+        """Against the daemon, the ladders come from its last poll: they equal the host book only
+        when the host has applied the same feed messages. Judge the books then, and keep it."""
+        seq = self.venue.ladder_seq()
+        expected = self.market.sequencer.expected
+        if self.venue.modelled or seq is None or seq == self._judged_seq:
+            return
+        if expected is None or expected - 1 != seq:
+            return
+        self._judged_seq = seq
+        for spec in self.config.instruments:
+            same = all(h == e for h, e in self._sides(spec.order_book_id).values())
+            self.book_match[spec.order_book_id] = same
+            self.book_checks += 1
+            if not same:
+                self.book_mismatches += 1
+                self._log(f"{spec.symbol}: the host book differs from the exchange's at {seq}")
+
+    def _book_view(self, spec: InstrumentSpec) -> BookView:
+        n = self.config.depth
+        obid = spec.order_book_id
+        sides = self._sides(obid)
+        live = all(h == e for h, e in sides.values())  # modelled: read at the same instant
         inst = self.market.instruments.get(obid)
         return BookView(
             obid, spec.symbol, spec.partition, inst.state if inst else "",
             tuple(sides["B"][0][:n]), tuple(sides["S"][0][:n]),
             tuple(sides["B"][1][:n]), tuple(sides["S"][1][:n]),
-            all(h == e for h, e in sides.values()),
+            live if self.venue.modelled else self.book_match.get(obid, live),
         )  # fmt: skip

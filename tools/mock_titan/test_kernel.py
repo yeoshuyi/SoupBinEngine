@@ -15,6 +15,8 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
@@ -277,6 +279,41 @@ def test_a_poll_gives_the_books_the_bots_and_every_fill_from_its_cursor(daemon: 
         with pytest.raises(ControlError):
             c.call("poll", **bad)
     c.close()
+
+
+def test_a_poll_names_the_feed_sequence_its_ladders_stand_at(daemon: Daemon) -> None:
+    """A host book compared with the ladders must be at the same message: the poll says which."""
+    c = daemon.client()
+    c.call("order", order_book_id=7, side="S", quantity=3, price=1001)
+    for _ in range(100):  # the daemon's next step sends what the order put on the feed
+        p = c.call("poll", depth=1)
+        status = c.call("status")
+        if p["feed_seq"] is not None and p["feed_seq"] == status["feed"]["next_sequence"] - 1:
+            break
+        time.sleep(0.01)
+    else:
+        raise AssertionError(f"the poll never stood at the feed's last message: {p['feed_seq']}")
+    assert p["books"]["7"]["S"] == [[1001, 3, 1]]
+    c.close()
+
+
+def test_a_poll_with_a_capture_reports_the_interface_crc_errors(
+    daemon: Daemon, tmp_path: Path
+) -> None:
+    capture = SimpleNamespace(iface="ens16f0", ring=FrameRing(8), errors=0, truncated=0)
+    sysfs = tmp_path / "net"
+    daemon.control.capture = cast(WireCapture, capture)  # the daemon thread reads these
+    daemon.control.net_sysfs = sysfs
+    c = daemon.client()
+    try:
+        assert c.call("poll")["iface"] == {"name": "ens16f0", "rx_crc_errors": None}  # no sysfs
+        stats = sysfs / "ens16f0" / "statistics"
+        stats.mkdir(parents=True)
+        (stats / "rx_crc_errors").write_text("7\n")
+        assert c.call("poll")["iface"] == {"name": "ens16f0", "rx_crc_errors": 7}
+    finally:
+        daemon.control.capture = None  # the stub has no socket to unwatch
+        c.close()
 
 
 def test_the_feed_replays_what_was_sent_a_page_at_a_time(daemon: Daemon) -> None:

@@ -14,27 +14,55 @@ wire times are the cable's, as the host steps it on the wall clock.
 
 from __future__ import annotations
 
+import gc
+import time
 from collections import OrderedDict, deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, MutableMapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sw.apps.console.capture import Row
 from sw.apps.t2tctl.control import SENT
+from sw.apps.t2tctl.host import Send
 from sw.hal.t2t import LogRecord, Reason
 
 if TYPE_CHECKING:
     from sw.apps.console.runtime import Runtime
 
+
+class GcPauses:
+    """The longest pause of Python's full (generation 2) collections in this process. The
+    runtime's loop stops for each one, so a long one can outlast the card's watchdog."""
+
+    longest_ns = 0
+    _started = 0
+    _installed = False
+
+    @classmethod
+    def install(cls) -> None:
+        if not cls._installed:
+            gc.callbacks.append(cls._on_gc)
+            cls._installed = True
+
+    @classmethod
+    def _on_gc(cls, phase: str, info: dict[str, int]) -> None:
+        if info.get("generation") != 2:
+            return
+        if phase == "start":
+            cls._started = time.perf_counter_ns()
+        elif cls._started:
+            cls.longest_ns = max(cls.longest_ns, time.perf_counter_ns() - cls._started)
+
+
 CARD_HZ = 161_130_000
 KEEP = 1000  # latency samples kept
+PLOTTED = 500  # of them, the latest sent to the page for its plot
 TIMES = 4096  # capture times kept, of feed messages and of order segments
 WAITING = 256  # log records kept while their capture times have not been seen yet
 EVENTS = 50  # disarm events shown
 ORDERS = 30  # orders shown per session
 SYSFS = Path("/sys/bus/pci/devices")
-NET_SYSFS = Path("/sys/class/net")
 
 
 def ns(cycles: int) -> int:
@@ -57,10 +85,33 @@ class Spread:
         return cls(len(s), s[0], s[len(s) // 2], s[min(len(s) - 1, len(s) * 99 // 100)], s[-1])
 
 
+@dataclass(frozen=True)
+class OrderTime:
+    """One order the host executor sent, timed on the exchange's clock: from the feed packet
+    leaving the exchange to the order arriving back, in three legs."""
+
+    at_ns: int  # when the order arrived at the exchange
+    order_book_id: int
+    to_host_ns: int  # the feed packet, wire to card to the host's ring read
+    decide_ns: int  # the host's decision: ring read to the order handed to its session
+    to_wire_ns: int  # the order, session to card to wire
+
+    @property
+    def total_ns(self) -> int:
+        return self.to_host_ns + self.decide_ns + self.to_wire_ns
+
+
 class Latency:
     """Latency samples from the trigger's log and the capture's times."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, sends: MutableMapping[str, Send] | None = None, source: str = "cable"
+    ) -> None:
+        self.sends = sends  # the host executor's, when it is the one sending
+        # The capture rows the times come from: one source, so one clock and one row per frame.
+        # A netns venue has a cable row and the daemon's wire row of each frame.
+        self.source = source
+        self.orders: deque[OrderTime] = deque(maxlen=KEEP)
         self.fire: deque[int] = deque(maxlen=KEEP)  # ns from ingress start to the fire
         self.order_out: deque[int] = deque(maxlen=KEEP)  # to the order frame's last beat
         self.wire: deque[int] = deque(maxlen=KEEP)  # feed packet to order segment, on the wire
@@ -69,10 +120,12 @@ class Latency:
         self._waiting: deque[LogRecord] = deque(maxlen=WAITING)
 
     def on_row(self, row: Row) -> None:
-        """A cable row: note when feed messages came to the card and orders left it."""
-        if row.source != "cable" or row.bad:
+        """A row of the source: note when feed messages came to the card and orders left it."""
+        if row.source != self.source or row.bad:
             return
         layers = {la.name: dict(la.fields) for la in row.layers}
+        if row.direction == "from_card":
+            self._time_order(row.time_ns, layers)
         if row.direction == "to_card" and "MoldUDP64" in layers:
             mold = layers["MoldUDP64"]
             count = mold.get("messages", "")
@@ -85,6 +138,26 @@ class Latency:
             if tcp.get("payload", "0") != "0":
                 _remember(self._orders, int(tcp["seq"]), row.time_ns)
         self._match()
+
+    def _time_order(self, at: int, layers: dict[str, dict[str, str]]) -> None:
+        enter = layers.get("OUCH enter_order")
+        if enter is None or self.sends is None:
+            return
+        token = enter.get("order_token", "").strip()
+        send = self.sends.get(token)
+        feed = self._feed.get(send.sequence) if send else None
+        if send is None or feed is None:
+            return
+        del self.sends[token]  # timed once: a retransmission of the order is not a new one
+        self.orders.append(
+            OrderTime(
+                at,
+                send.order_book_id,
+                send.received_ns - feed,
+                send.sent_ns - send.received_ns,
+                at - send.sent_ns,
+            )
+        )
 
     def on_records(self, records: Sequence[LogRecord]) -> None:
         for r in records:
@@ -110,8 +183,16 @@ class Latency:
             s = Spread.of(samples)
             return None if s is None else asdict(s)
 
+        recent = list(self.orders)[-PLOTTED:]
         return {
             "modelled": modelled,
+            "orders": [asdict(o) | {"total_ns": o.total_ns} for o in recent],
+            "order_ns": {
+                "total": spread(o.total_ns for o in self.orders),
+                "to_host": spread(o.to_host_ns for o in self.orders),
+                "decide": spread(o.decide_ns for o in self.orders),
+                "to_wire": spread(o.to_wire_ns for o in self.orders),
+            },
             "fire_ns": spread(self.fire),
             "order_out_ns": spread(self.order_out),
             "wire_tick_to_trade_ns": spread(self.wire),
@@ -143,12 +224,6 @@ def read_pci(address: str, sysfs: Path = SYSFS) -> dict[str, object] | None:
     driver = d / "driver"
     values["driver"] = driver.resolve().name if driver.exists() else None
     return {"address": address, **values}
-
-
-def read_net_stat(netdev: str, name: str, sysfs: Path = NET_SYSFS) -> int | None:
-    """One of a network interface's statistics, such as rx_crc_errors; None if absent."""
-    text = _text(sysfs / netdev / "statistics" / name)
-    return int(text) if text is not None and text.isdigit() else None
 
 
 def collect(rt: Runtime) -> dict[str, object]:
@@ -217,6 +292,8 @@ def collect(rt: Runtime) -> dict[str, object]:
             "watchdog_expired": t2t.watchdog_expired,
             "watchdog_age_ms": (rt.venue.t - rt.last_kick_ns) / 1e6,
             "hb_timeout_ms": ns(hb) / 1e6,
+            "longest_kick_gap_ms": rt.longest_kick_gap_ns / 1e6,
+            "longest_gc_pause_ms": GcPauses.longest_ns / 1e6,
             "poison_limited": bool(t2t.regs.read_field("risk_status", "poison_limited")),
             "flows": [
                 {"flow": f, "bucket_level": t2t.bucket_level(f), "outstanding": t2t.outstanding(f)}
@@ -233,12 +310,9 @@ def collect(rt: Runtime) -> dict[str, object]:
         "exchange": {
             "stats": rt.venue.stats(),
             "participants": participants(rt),
-            "partner_rx_crc_errors": {
-                "value": rt.venue.cable.stats.rx_crc_errors
-                if modelled
-                else read_net_stat(rt.config.partner, "rx_crc_errors"),
-                "source": "the cable model" if modelled else f"{rt.config.partner} statistics",
-            },
+            "partner_rx_crc_errors": dict(
+                zip(("value", "source"), rt.venue.partner_rx_crc_errors(), strict=True)
+            ),
         },
     }
 

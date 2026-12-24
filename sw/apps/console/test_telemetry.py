@@ -3,6 +3,7 @@ the self-test."""
 
 from __future__ import annotations
 
+import gc
 import threading
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from sw.apps.console import selftest
 from sw.apps.console.capture import Layer, Row
 from sw.apps.console.runtime import Config, ConsoleError, GetTelemetry, Runtime, SetHeartbeat
 from sw.apps.console.server import Console, Server, make_server, prepare
-from sw.apps.console.telemetry import Latency, Spread, ns, read_pci
+from sw.apps.console.telemetry import GcPauses, Latency, Spread, ns, read_pci
 from sw.apps.console.test_server import TOKEN, call, runtime, server
 from sw.hal.t2t import LogRecord, Reason
 from tools.mock_titan.test_kernel import Daemon
@@ -220,3 +221,11 @@ def test_without_a_daemon_the_telemetry_says_none(server: Server) -> None:
 def test_the_exchange_flag_takes_a_unix_socket(value: str) -> None:
     with pytest.raises(ConsoleError, match="unix:PATH"):
         prepare(["--exchange", value, "--host", "127.0.0.1"])
+
+
+def test_a_full_collection_is_timed() -> None:
+    GcPauses.install()
+    GcPauses.install()  # once only
+    gc.collect()
+    assert GcPauses.longest_ns > 0
+    assert gc.callbacks.count(GcPauses._on_gc) == 1

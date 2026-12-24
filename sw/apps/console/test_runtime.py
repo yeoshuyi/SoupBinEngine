@@ -10,6 +10,7 @@ from dataclasses import replace
 import pytest
 
 from sw.apps.console.runtime import (
+    STEP_PHASES,
     UNKILL_CONFIRM,
     ApplyRules,
     Config,
@@ -243,7 +244,7 @@ def test_a_runtime_whose_loop_fails_says_so() -> None:
     rt = Runtime(Config(seed=3, snapshot_every=1000))
     assert rt.snapshot().version == 1  # published at the start, however rarely after
 
-    def broken() -> None:
+    def broken(marks: list[int]) -> None:
         raise ValueError("bad frame")
 
     rt._advance = broken  # type: ignore[method-assign]
@@ -490,3 +491,48 @@ def test_a_book_that_differs_at_the_same_message_is_a_mismatch(
     rt.run(0.05)  # until the next snapshot
     assert [b.match for b in rt.snapshot().books] == [False, True]
     assert any("differs from the exchange's" in text for _, text in rt.snapshot().actions)
+
+
+def test_a_late_heartbeat_is_logged_with_the_gap_and_kept_as_the_longest() -> None:
+    """A stalled host loop is what lets the watchdog expire: say when, and by how much."""
+    rt = quiet()
+    rt.run(0.5)
+    lab(rt).lab.t += 300_000_000  # the loop stalls for 300 ms, past half the 500 ms watchdog
+    rt.run(0.1)
+    late = [text for _, text in rt.snapshot().actions if text.startswith("heartbeat late")]
+    assert len(late) == 1 and "ms since the last kick" in late[0]
+    assert 300 <= int(late[0].split()[2]) < 400
+    assert 300_000_000 <= rt.longest_kick_gap_ns < 400_000_000
+    assert not rt.controller.t2t.watchdog_expired
+
+
+def test_a_heartbeat_switched_off_by_hand_is_not_late() -> None:
+    rt = quiet()
+    rt.submit(SetHeartbeat(False))
+    rt.run(1)
+    rt.submit(SetHeartbeat(True))
+    rt.run(0.2)
+    assert not [t for _, t in rt.snapshot().actions if t.startswith("heartbeat late")]
+    assert rt.longest_kick_gap_ns < 250_000_000
+
+
+def test_a_slow_step_is_logged_with_where_its_time_went(monkeypatch: pytest.MonkeyPatch) -> None:
+    rt = quiet()
+    rt.run(0.1)
+    advance = rt._advance
+
+    def slow(marks: list[int]) -> None:
+        advance(marks)
+        time.sleep(0.2)  # after the card's ring: books
+
+    monkeypatch.setattr(rt, "_advance", slow)
+    rt.step()
+    monkeypatch.setattr(rt, "_advance", advance)
+    rt.run(0.1)
+    slow_steps = [t for _, t in rt.snapshot().actions if t.startswith("slow step")]
+    splits = [
+        dict(p.rsplit(" ", 1) for p in t.split("(")[1].rstrip(" ms)").split(", "))
+        for t in slow_steps
+    ]  # a loaded machine may add slow steps of its own: find this one
+    assert all(list(parts) == list(STEP_PHASES) for parts in splits)
+    assert [int(p["books"]) >= 200 for p in splits].count(True) == 1, slow_steps

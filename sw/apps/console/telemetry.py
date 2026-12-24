@@ -14,6 +14,8 @@ wire times are the cable's, as the host steps it on the wall clock.
 
 from __future__ import annotations
 
+import gc
+import time
 from collections import OrderedDict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass
@@ -26,6 +28,31 @@ from sw.hal.t2t import LogRecord, Reason
 
 if TYPE_CHECKING:
     from sw.apps.console.runtime import Runtime
+
+
+class GcPauses:
+    """The longest pause of Python's full (generation 2) collections in this process. The
+    runtime's loop stops for each one, so a long one can outlast the card's watchdog."""
+
+    longest_ns = 0
+    _started = 0
+    _installed = False
+
+    @classmethod
+    def install(cls) -> None:
+        if not cls._installed:
+            gc.callbacks.append(cls._on_gc)
+            cls._installed = True
+
+    @classmethod
+    def _on_gc(cls, phase: str, info: dict[str, int]) -> None:
+        if info.get("generation") != 2:
+            return
+        if phase == "start":
+            cls._started = time.perf_counter_ns()
+        elif cls._started:
+            cls.longest_ns = max(cls.longest_ns, time.perf_counter_ns() - cls._started)
+
 
 CARD_HZ = 161_130_000
 KEEP = 1000  # latency samples kept
@@ -210,6 +237,8 @@ def collect(rt: Runtime) -> dict[str, object]:
             "watchdog_expired": t2t.watchdog_expired,
             "watchdog_age_ms": (rt.venue.t - rt.last_kick_ns) / 1e6,
             "hb_timeout_ms": ns(hb) / 1e6,
+            "longest_kick_gap_ms": rt.longest_kick_gap_ns / 1e6,
+            "longest_gc_pause_ms": GcPauses.longest_ns / 1e6,
             "poison_limited": bool(t2t.regs.read_field("risk_status", "poison_limited")),
             "flows": [
                 {"flow": f, "bucket_level": t2t.bucket_level(f), "outstanding": t2t.outstanding(f)}

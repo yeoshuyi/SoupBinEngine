@@ -149,6 +149,60 @@ async def the_hit_is_the_lowest_entry_whose_rule_takes_the_type(dut: Any) -> Non
     assert (await look_up(dut, 0x1, rng))[:2] == (1, 1)
 
 
+@cocotb.test()
+async def a_swap_in_the_last_byte_cycle_keeps_the_flow_and_slot_of_the_bank_compared(
+    dut: Any,
+) -> None:
+    """The ID is compared with the old bank in its in_last cycle; the hit's flow and slot must
+    come from that bank too, not from the one the swap just made live."""
+    await setup(dut)
+    await load(dut, [(0xCAFE, True, 5, 6)])
+    await swap(dut)
+    await load(dut, [(0xBEEF, True, 9, 10)])  # the shadow: another ID, other fields
+    await FallingEdge(dut.clk)
+    dut.in_valid.value, dut.in_mask.value, dut.in_word.value = 1, 0b1100, 0
+    dut.in_first.value, dut.in_last.value = 1, 0
+    await FallingEdge(dut.clk)
+    dut.in_mask.value, dut.in_word.value, dut.in_first.value, dut.in_last.value = (
+        0b0011,
+        0xCAFE,
+        0,
+        1,
+    )
+    dut.swap.value = 1  # lands in the in_last cycle
+    await FallingEdge(dut.clk)
+    dut.in_valid.value = dut.in_last.value = dut.swap.value = 0
+    got = tuple(int(x.value) for x in (dut.hit, dut.hit_idx, dut.hit_flow, dut.hit_slot))
+    assert got == (1, 0, 5, 6)
+    assert int(dut.live.value) == 0  # the swap did land
+
+
+@cocotb.test()
+async def take_counts_only_in_the_last_byte_cycle(dut: Any) -> None:
+    await setup(dut)
+    n = int(dut.N.value)
+    await load(dut, [(0x01020304, True, 1, 1), (0x01020304, True, 2, 2)])
+    await swap(dut)
+    for early, late, want in ((0b01, 0b10, 1), (0b10, 0b01, 0), (0, 0b11, 0), (0b11, 0, None)):
+        await FallingEdge(dut.clk)
+        dut.take.value = early
+        dut.in_valid.value, dut.in_mask.value, dut.in_word.value = 1, 0b1000, 0x01000000
+        dut.in_first.value, dut.in_last.value = 1, 0
+        await FallingEdge(dut.clk)
+        dut.take.value = late
+        dut.in_mask.value, dut.in_word.value, dut.in_first.value, dut.in_last.value = (
+            0b0111,
+            0x020304,
+            0,
+            1,
+        )
+        await FallingEdge(dut.clk)
+        dut.in_valid.value = dut.in_last.value = 0
+        hit, idx = int(dut.hit.value), int(dut.hit_idx.value)
+        assert (hit, idx) == ((0, 0) if want is None else (1, want)), (early, late)
+    dut.take.value = (1 << n) - 1
+
+
 @pytest.mark.parametrize("n", [64, 8])
 def test_obid_cam(n: int) -> None:
     run("obid_cam", __file__, {"N": n}, tag=f"n{n}")

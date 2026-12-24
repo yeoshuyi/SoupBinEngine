@@ -45,7 +45,10 @@ module cam_entry (
             seen  <= seen_next;
             match <= in_last && ok_next && &seen_next && key_valid;
         end
-        if (rst) match <= 1'b0;
+        if (rst) begin
+            match <= 1'b0;
+            seen  <= '0;  // an ID cut by a reset never completes without a new in_first
+        end
     end
 
 endmodule

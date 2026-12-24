@@ -10,7 +10,10 @@
 // The entries are double-banked in registers: host writes go to the shadow bank and swap makes it
 // live, with no copy (the bank that was live becomes the shadow, still holding its image). The
 // host port is in this clock; the card's table port does the crossing, and times swap between
-// frames for every banked table at once, so no ID straddles a swap.
+// frames for every banked table at once, so no ID straddles a swap. A swap in an ID's in_last
+// cycle is safe: the hit's flow and slot come from the bank that ID was compared with.
+// The banks keep their contents through rst and live returns to bank 0, as in lut_banked: the
+// card's tables must share one reset to stay aligned.
 // Parameters : N (entries, up to 64)
 // Latency    : hit (and match) 1 cycle after the in_last cycle; h_rdata 1 cycle after h_rd
 // Back-press.: none
@@ -83,6 +86,9 @@ module obid_cam #(
 
     // ------------------------------------------------------------------ the compare
     entry_t cur [N];
+    logic   hit_bank;  // the bank the last ID was compared with, for its flow and slot
+
+    always_ff @(posedge clk) if (in_valid && in_last) hit_bank <= live;
 
     for (genvar i = 0; i < N; i++) begin : g_entry
         assign cur[i] = bank[live][i];
@@ -102,8 +108,8 @@ module obid_cam #(
         for (int i = 0; i < N; i++) begin
             if (lowest[i]) begin
                 hit_idx  |= IW'(i);
-                hit_flow |= cur[i].flow;
-                hit_slot |= cur[i].slot;
+                hit_flow |= bank[hit_bank][i].flow;
+                hit_slot |= bank[hit_bank][i].slot;
             end
         end
     end

@@ -24,14 +24,16 @@ from collections import Counter, deque
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
+from itertools import islice
 
 from sw.apps.console.capture import Capture
 from sw.apps.console.rules import Change, diff, problem_dict
+from sw.apps.console.telemetry import Latency, collect
 from sw.apps.t2tctl.control import CONTINUOUS, Controller, RuleStats
 from sw.apps.t2tctl.host import HostExecutor
 from sw.apps.t2tctl.image import Card, Problem, compile_image, validate
 from sw.apps.t2tctl.ruleset import Globals, RuleSet
-from sw.apps.t2tsession.session import TOKEN, OrderSession, SessionState
+from sw.apps.t2tsession.session import TOKEN, OrderSession, OrderStatus, SessionState
 from sw.book.market import MarketBook, Update
 from sw.flow.tcp import Endpoint, TcpClient
 from sw.hal.flows import FlowTag
@@ -47,6 +49,7 @@ CARD_HZ = 161_130_000
 UDP_PAYLOAD_AT = 42
 TOKEN_RANGE = 10**12  # each partition's share of the day's tokens
 UNKILL_CONFIRM = "CLEAR KILL"  # typed to clear the kill switch
+ENDED = {OrderStatus.DONE, OrderStatus.REJECTED}  # a trigger order with nothing to come
 SPECS = (InstrumentSpec(7, "SIMA", partition=0), InstrumentSpec(9, "SIMB", partition=1))
 ACCOUNTS = (Account("CARD01", "pw", 0), Account("CARD02", "pw", 1))
 
@@ -80,6 +83,8 @@ class Config:
     watchdog_ms: int = 500
     snapshot_every: int = 10  # steps
     depth: int = 5  # levels per side in a snapshot
+    pci_address: str = ""  # hw mode: the card's PCIe address, for its link in the telemetry
+    partner: str = "ens16f0"  # hw mode: the exchange's interface, for its receive errors
 
 
 # ---------------------------------------------------------------------------- commands
@@ -113,6 +118,11 @@ class ValidateRules:
     """Checks a rule set without applying it: the result is a `Proposal`."""
 
     rules: RuleSet
+
+
+@dataclass(frozen=True)
+class GetTelemetry:
+    """The telemetry view, as plain data."""
 
 
 @dataclass(frozen=True)
@@ -216,7 +226,8 @@ class SetHeartbeat:
 
 
 Command = (
-    Kill | Unkill | DisarmAll | ApplyRules | ValidateRules | GetRules | Rearm | TopUp | SetGlobals
+    Kill | Unkill | DisarmAll | ApplyRules | ValidateRules | GetRules | GetTelemetry | Rearm | TopUp
+    | SetGlobals
     | SetStrategy | SetBot | PlayerOrder | SessionOrder | SessionCancel | SetHeartbeat
 )  # fmt: skip
 
@@ -379,6 +390,7 @@ class Runtime:
         self._feed = ipaddress.IPv4Address(p.feed_group).packed + p.feed_udp_port.to_bytes(2, "big")
         self.capture = Capture(p.feed_udp_port)
         self.cable_frames = 0
+        self.latency = Latency()
         self._setting_up = True  # waits while setting up let the lab run
         self.shares: list[_Share] = []
         self.sessions: list[OrderSession] = []
@@ -432,10 +444,13 @@ class Runtime:
         self.rules_source = "strategy"  # until a fixed set is applied
         self.heartbeat_on = True
         self.heartbeats = 0
+        self.last_kick_ns = self.lab.t  # the runtime kicks the watchdog as it starts
         self.counters: Counter[Reason] = Counter()
         self.actions: deque[tuple[int, str]] = deque(maxlen=200)
         self.errors: deque[str] = deque(maxlen=50)
         self._fills_seen = [0] * len(self.sessions)
+        self._orders_seen = [0] * len(self.sessions)
+        self._open_fires: list[set[str]] = [set() for _ in self.sessions]  # by flow
         self._commands: deque[Ticket] = deque()
         self._lock = threading.Lock()
         self._published = threading.Condition()
@@ -545,15 +560,31 @@ class Runtime:
                 if order is not None and self.strategy_on:  # off, its rules are disarmed
                     self.runner.on_fill(fill, order.order_book_id)
             self._fills_seen[i] = len(s.fills)
+            self._report_done(i, s)
         if self.heartbeat_on and self.lab.t >= self._next_beat:
             self.controller.t2t.kick()
+            self.last_kick_ns = self.lab.t
             self.heartbeats += 1
             self._next_beat = self.lab.t + self.config.heartbeat_ms * 1_000_000
-        for r in self.controller.drain():
+        records = self.controller.drain()
+        for r in records:
             self.counters[r.reason] += 1
+        self.latency.on_records(records)
         self._steps += 1
         if self._steps % self.config.snapshot_every == 0:
             self._publish()
+
+    def _report_done(self, flow: int, s: OrderSession) -> None:
+        """The card counts each committed order of a flow until the host reports it done: tell
+        it as each one the trigger sent ends, or a `max_outstanding` cap would hold for good."""
+        if len(s.orders) > self._orders_seen[flow]:
+            new = islice(s.orders.values(), self._orders_seen[flow], None)
+            self._open_fires[flow].update(o.token for o in new if o.by_trigger)
+            self._orders_seen[flow] = len(s.orders)
+        ended = {t for t in self._open_fires[flow] if s.orders[t].status in ENDED}
+        if ended:
+            self._open_fires[flow] -= ended
+            self.controller.t2t.report_done(flow, len(ended))
 
     def _advance(self) -> None:
         """A millisecond of the lab, then the frames the port received go where they belong."""
@@ -561,7 +592,8 @@ class Runtime:
         card.cycles = max(card.cycles, self.cycles())  # the card's clock keeps up with time
         self.lab.step()
         for c in self.lab.captured:  # drained every step: the ring keeps the latest
-            self.capture.add(c.time_ns, "cable", c.direction.value, c.frame, c.bad_fcs)
+            row = self.capture.add(c.time_ns, "cable", c.direction.value, c.frame, c.bad_fcs)
+            self.latency.on_row(row)
         self.cable_frames += len(self.lab.captured)
         self.lab.captured.clear()
         while rx := self.lab.nic.receive(0):
@@ -655,6 +687,8 @@ class Runtime:
         elif isinstance(cmd, ValidateRules):
             rules, problems = self._checked(cmd.rules)
             return Proposal(tuple(problems), tuple(diff(self._live(), rules)))
+        elif isinstance(cmd, GetTelemetry):
+            return collect(self)
         elif isinstance(cmd, GetRules):
             source = "none" if self._live() is None else self.rules_source
             return RulesView(source, self._live(), tuple(self.controller.rule_stats()))

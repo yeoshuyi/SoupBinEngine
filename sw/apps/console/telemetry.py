@@ -1,0 +1,253 @@
+"""The console's telemetry: one view of the card, the NIC, the sessions, the risk gate, the
+trigger, latency and the exchange, gathered in the runtime's own thread.
+
+Latency comes two ways:
+- card-internal, from the trigger's log: the cycles from the ingress frame's start to the fire,
+  and to the order frame's last beat;
+- tick-to-trade as the wire sees it: the capture time of the feed packet that carried the
+  triggering message, to the capture time of the order segment the card sent for it.
+
+In mock mode both come from models (the card model, and a lab that steps a millisecond at a
+time), so the view labels them "modelled".
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict, deque
+from collections.abc import Iterable, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from sw.apps.console.capture import Row
+from sw.apps.t2tctl.control import SENT
+from sw.hal.t2t import LogRecord, Reason
+
+if TYPE_CHECKING:
+    from sw.apps.console.runtime import Runtime
+
+CARD_HZ = 161_130_000
+KEEP = 1000  # latency samples kept
+TIMES = 4096  # capture times kept, of feed messages and of order segments
+WAITING = 256  # log records kept while their capture times have not been seen yet
+EVENTS = 50  # disarm events shown
+ORDERS = 30  # orders shown per session
+SYSFS = Path("/sys/bus/pci/devices")
+NET_SYSFS = Path("/sys/class/net")
+
+
+def ns(cycles: int) -> int:
+    return cycles * 1_000_000_000 // CARD_HZ
+
+
+@dataclass(frozen=True)
+class Spread:
+    count: int
+    min: int
+    p50: int
+    p99: int
+    max: int
+
+    @classmethod
+    def of(cls, samples: Iterable[int]) -> Spread | None:
+        s = sorted(samples)
+        if not s:
+            return None
+        return cls(len(s), s[0], s[len(s) // 2], s[min(len(s) - 1, len(s) * 99 // 100)], s[-1])
+
+
+class Latency:
+    """Latency samples from the trigger's log and the capture's times."""
+
+    def __init__(self) -> None:
+        self.fire: deque[int] = deque(maxlen=KEEP)  # ns from ingress start to the fire
+        self.order_out: deque[int] = deque(maxlen=KEEP)  # to the order frame's last beat
+        self.wire: deque[int] = deque(maxlen=KEEP)  # feed packet to order segment, on the wire
+        self._feed: OrderedDict[int, int] = OrderedDict()  # Mold sequence: capture time
+        self._orders: OrderedDict[int, int] = OrderedDict()  # TCP sequence: capture time
+        self._waiting: deque[LogRecord] = deque(maxlen=WAITING)
+
+    def on_row(self, row: Row) -> None:
+        """A cable row: note when feed messages came to the card and orders left it."""
+        if row.source != "cable" or row.bad:
+            return
+        layers = {la.name: dict(la.fields) for la in row.layers}
+        if row.direction == "to_card" and "MoldUDP64" in layers:
+            mold = layers["MoldUDP64"]
+            count = mold.get("messages", "")
+            if count.isdigit():
+                first = int(mold["sequence"])
+                for seq in range(first, first + int(count)):
+                    _remember(self._feed, seq, row.time_ns)
+        elif row.direction == "from_card" and "TCP" in layers:
+            tcp = layers["TCP"]
+            if tcp.get("payload", "0") != "0":
+                _remember(self._orders, int(tcp["seq"]), row.time_ns)
+        self._match()
+
+    def on_records(self, records: Sequence[LogRecord]) -> None:
+        for r in records:
+            if r.reason in SENT:
+                self.fire.append(ns(r.fire))
+                self.order_out.append(ns(r.order_end))
+            if r.reason is Reason.COMMITTED:  # a poisoned frame keeps its flow's SEQ for the next
+                self._waiting.append(r)
+        self._match()
+
+    def _match(self) -> None:
+        still: deque[LogRecord] = deque(maxlen=WAITING)
+        for r in self._waiting:
+            feed, order = self._feed.get(r.sequence), self._orders.get(r.tcp_seq)
+            if feed is not None and order is not None:
+                self.wire.append(order - feed)
+            elif r.sequence >= next(iter(self._feed), 0):  # its feed time may still come
+                still.append(r)
+        self._waiting = still
+
+    def view(self, modelled: bool) -> dict[str, object]:
+        def spread(samples: Iterable[int]) -> dict[str, int] | None:
+            s = Spread.of(samples)
+            return None if s is None else asdict(s)
+
+        return {
+            "modelled": modelled,
+            "fire_ns": spread(self.fire),
+            "order_out_ns": spread(self.order_out),
+            "wire_tick_to_trade_ns": spread(self.wire),
+        }
+
+
+def _remember(times: OrderedDict[int, int], key: int, t: int) -> None:
+    if key not in times:
+        times[key] = t
+        if len(times) > TIMES:
+            times.popitem(last=False)
+
+
+def _text(path: Path) -> str | None:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def read_pci(address: str, sysfs: Path = SYSFS) -> dict[str, object] | None:
+    """The card's PCIe identity and link from sysfs; None if the address is not there."""
+    d = sysfs / address
+    if not d.is_dir():
+        return None
+    names = ("vendor", "device", "current_link_speed", "current_link_width", "max_link_speed",
+             "max_link_width")  # fmt: skip
+    values: dict[str, object] = {n: _text(d / n) for n in names}
+    driver = d / "driver"
+    values["driver"] = driver.resolve().name if driver.exists() else None
+    return {"address": address, **values}
+
+
+def read_net_stat(netdev: str, name: str, sysfs: Path = NET_SYSFS) -> int | None:
+    """One of a network interface's statistics, such as rx_crc_errors; None if absent."""
+    text = _text(sysfs / netdev / "statistics" / name)
+    return int(text) if text is not None and text.isdigit() else None
+
+
+def collect(rt: Runtime) -> dict[str, object]:
+    """The whole view, read in the runtime's thread."""
+    modelled = rt.config.mode.value == "mock"
+    nic, t2t = rt.lab.nic, rt.controller.t2t
+    link = nic.link()
+    ports = [
+        {
+            "port": p, "up": link.up(p), "block_lock": link.block_lock[p], "los": link.los[p],
+            "mod_abs": link.mod_abs[p], "tx_fault": link.tx_fault[p],
+            "power_good": link.power_good[p], "cdc_overflow": link.cdc_overflow[p],
+            "demux_overflow": link.demux_overflow[p], **asdict(nic.counters(p)),
+            "tx_free": nic.tx_free(p), "rx_waiting": nic.rx_waiting(p),
+        }
+        for p in range(2)
+    ]  # fmt: skip
+    table = nic.flows()
+    flows = []
+    for i in range(len(rt.sessions)):
+        state = table.state(i)
+        flows.append({"flow": i, **asdict(state), "session": rt.sessions[i].username})
+    live = rt.controller.image
+    hb = rt.controller.t2t.regs.read("hb_timeout")
+    names = [r.name for r in live.ruleset.rules] if live is not None else []
+    return {
+        "mode": rt.config.mode.value,
+        "modelled": modelled,
+        "card": {
+            "nic": {"version": f"{nic.version:#010x}"},
+            "trigger": {
+                "version": f"{t2t.regs.read('version'):#010x}",
+                "cam_entries": t2t.cam_entries,
+                "slots": t2t.slots,
+                "flows": t2t.flows,
+            },
+            "pll": {
+                "qpll0_lock": link.qpll0_lock,
+                "tx_done": link.tx_done,
+                "rx_done": link.rx_done,
+            },
+            "ports": ports,
+            "sysmon": None,  # the card's SYSMON comes with the telemetry RTL (#117)
+            "pcie": None if modelled else read_pci(rt.config.pci_address),
+        },
+        "flows": flows,
+        "sessions": [
+            {
+                "username": s.username,
+                "state": s.state.value,
+                "on_card": s.on_card,
+                "orders": [
+                    {**asdict(o), "status": o.status.value}
+                    for o in list(s.orders.values())[-ORDERS:]
+                ],
+            }
+            for s in rt.sessions
+        ],
+        "risk": {
+            "killed": t2t.killed,
+            "arm_all": bool(t2t.regs.read_field("ctrl", "arm_all")),
+            "watchdog_expired": t2t.watchdog_expired,
+            "watchdog_age_ms": (rt.lab.t - rt.last_kick_ns) / 1e6,
+            "hb_timeout_ms": ns(hb) / 1e6,
+            "poison_limited": bool(t2t.regs.read_field("risk_status", "poison_limited")),
+            "flows": [
+                {"flow": f, "bucket_level": t2t.bucket_level(f), "outstanding": t2t.outstanding(f)}
+                for f in range(len(rt.sessions))
+            ],
+            "credits": [{"rule": n, "credits": t2t.credit(i)} for i, n in enumerate(names)],
+            "events": [
+                {"reason": e.reason.name, "sequence": e.sequence, "order_book_id": e.order_book_id}
+                for e in rt.controller.events[-EVENTS:]
+            ],
+        },
+        "triggers": {r.name: v for r, v in t2t.counters().items() if v},
+        "latency": rt.latency.view(modelled),
+        "exchange": {
+            "stats": asdict(rt.lab.exchange.stats),
+            "participants": participants(rt),
+            "partner_rx_crc_errors": {
+                "value": rt.lab.cable.stats.rx_crc_errors
+                if modelled
+                else read_net_stat(rt.config.partner, "rx_crc_errors"),
+                "source": "the cable model" if modelled else f"{rt.config.partner} statistics",
+            },
+        },
+    }
+
+
+def participants(rt: Runtime) -> list[dict[str, object]]:
+    """Each player at the exchange: the bots, and our own accounts."""
+    out: list[dict[str, object]] = [
+        {"name": b.name, "ours": False, "orders": b.stats.orders, "fills": b.stats.fills,
+         "traded": b.stats.traded}
+        for b in rt.players.bots.values()
+    ]  # fmt: skip
+    for s in rt.sessions:
+        out.append(
+            {"name": s.username, "ours": True, "orders": len(s.orders), "fills": len(s.fills),
+             "traded": sum(f.quantity for f in s.fills)}
+        )  # fmt: skip
+    return out

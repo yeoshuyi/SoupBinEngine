@@ -75,6 +75,16 @@ PAGE = """<!DOCTYPE html>
   rules on <select id="reset_executor"><option value="model">card model</option><option value="host">host</option></select>
   <button id="reset">Restart</button></p></section>
 </div>
+<section><h2>Telemetry <span id="t_label" class="muted"></span></h2>
+  <div class="grid">
+    <div><h3>Card</h3><table id="t_card"></table><h3>Ports</h3><table id="t_ports"></table><h3>Flows</h3><table id="t_flows"></table></div>
+    <div><h3>Risk</h3><table id="t_risk"></table><h3>Buckets</h3><table id="t_buckets"></table><h3>Credits</h3><table id="t_credits"></table>
+      <h3>Disarm events</h3><table id="t_events"></table></div>
+    <div><h3>Trigger outcomes</h3><table id="t_triggers"></table><h3>Latency</h3><table id="t_latency"></table>
+      <h3>Participants</h3><table id="t_people"></table></div>
+  </div>
+  <h3>Our orders</h3><div class="scroll"><table id="t_orders"></table></div>
+</section>
 <section><h2>Edit rules</h2>
   <p class="muted">The rule set as JSON. Applying it turns the strategy off.</p>
   <textarea id="r_text" rows="14" spellcheck="false"></textarea>
@@ -261,6 +271,61 @@ $("o_send").onclick = () => {
   const book = last && last.books.find(b => b.order_book_id === o.order_book_id);
   return post("/api/order", {...o, partition: book ? book.partition : 0});
 };
+
+// Telemetry: polled while the page is shown.
+function kv(id, pairs) {
+  const t = $(id); t.replaceChildren();
+  for (const [k, v] of pairs) { const tr = t.insertRow(); cell(tr, k); cell(tr, v === null || v === undefined ? "-" : String(v), typeof v === "number" ? "num" : ""); }
+}
+function rows(id, cols, items, cls) {
+  const t = $(id); t.replaceChildren(); header(t, cols.map(c => c[0]));
+  for (const item of items) { const tr = t.insertRow(); for (const [, f] of cols) { const v = f(item); cell(tr, v === null || v === undefined ? "-" : String(v), cls ? cls(item) : ""); } }
+  if (!items.length) cell(t.insertRow(), "none", "muted");
+}
+const yes = b => b ? "yes" : "no";
+const us = n => n === null || n === undefined ? "-" : `${n} ns`;
+
+function drawTelemetry(t) {
+  $("t_label").textContent = t.modelled ? "(mock mode: the card and its timing are modelled)" : "";
+  const c = t.card;
+  kv("t_card", [["NIC registers", c.nic.version], ["trigger", `${c.trigger.version}, ${c.trigger.cam_entries} rules, ${c.trigger.flows} flows`],
+    ["QPLL0 lock", yes(c.pll.qpll0_lock)], ["transceivers", yes(c.pll.tx_done && c.pll.rx_done)],
+    ["SYSMON", c.sysmon ? JSON.stringify(c.sysmon) : "not on this build yet"],
+    ["PCIe", c.pcie ? `${c.pcie.address} ${c.pcie.current_link_speed} x${c.pcie.current_link_width} (${c.pcie.driver || "no driver"})` : "-"]]);
+  rows("t_ports", [["port", p => p.port], ["up", p => yes(p.up)], ["LOS", p => yes(p.los)], ["module", p => p.mod_abs ? "absent" : "in"],
+    ["rx drops", p => p.rx_drops], ["oversize", p => p.rx_oversize], ["tx bad", p => p.tx_bad], ["tx free", p => p.tx_free], ["rx waiting", p => p.rx_waiting]],
+    c.ports, p => p.up ? "" : "bad");
+  rows("t_flows", [["flow", f => f.flow], ["session", f => f.session], ["on", f => yes(f.enable)], ["card owns", f => yes(f.fpga)], ["pending", f => yes(f.pending)]], t.flows);
+  const r = t.risk;
+  kv("t_risk", [["KILL", r.killed ? "SET" : "clear"], ["arm all", yes(r.arm_all)], ["watchdog", r.watchdog_expired ? "expired" : "ok"],
+    ["since the last kick", `${r.watchdog_age_ms.toFixed(0)} ms of ${r.hb_timeout_ms.toFixed(0)} ms`], ["poison limiter ran dry", yes(r.poison_limited)]]);
+  rows("t_buckets", [["flow", f => f.flow], ["bucket", f => f.bucket_level], ["outstanding", f => f.outstanding]], r.flows);
+  rows("t_credits", [["rule", x => x.rule], ["credits", x => x.credits]], r.credits);
+  rows("t_events", [["reason", e => e.reason], ["sequence", e => e.sequence], ["book", e => e.order_book_id]], r.events.slice().reverse());
+  kv("t_triggers", Object.entries(t.triggers));
+  const L = t.latency, spread = s => s ? `${us(s.min)} / ${us(s.p50)} / ${us(s.p99)} / ${us(s.max)} (${s.count})` : "-";
+  kv("t_latency", [["min / median / p99 / max", ""], ["ingress to fire", spread(L.fire_ns)], ["ingress to order out", spread(L.order_out_ns)],
+    ["wire tick-to-trade", spread(L.wire_tick_to_trade_ns)], ["", L.modelled ? "modelled: the lab steps 1 ms at a time" : "measured"]]);
+  const ex = t.exchange;
+  rows("t_people", [["player", x => x.name], ["orders", x => x.orders], ["fills", x => x.fills], ["traded", x => x.traded]], ex.participants, x => x.ours ? "good" : "");
+  $("t_people").insertRow().appendChild(document.createElement("td")).textContent = `partner rx CRC errors: ${ex.partner_rx_crc_errors.value ?? "-"} (${ex.partner_rx_crc_errors.source})`;
+  const orders = t.sessions.flatMap(s => s.orders.map(o => ({...o, account: s.username}))).reverse();
+  rows("t_orders", [["account", o => o.account], ["token", o => o.token], ["book", o => o.order_book_id], ["side", o => o.side], ["qty", o => o.quantity],
+    ["price", o => o.price], ["status", o => o.status], ["filled", o => o.filled], ["by", o => o.by_trigger ? "trigger" : "host"]], orders);
+}
+
+let telemetryBusy = false;
+async function pollTelemetry() {
+  if (document.hidden || telemetryBusy) return;
+  telemetryBusy = true;
+  try {
+    const r = await fetch("/api/telemetry", {headers: {"X-Token": token}});
+    if (r.ok) drawTelemetry(await r.json());
+  } catch (e) { /* the stream's own error line says the console is gone */ }
+  finally { telemetryBusy = false; }
+}
+setInterval(pollTelemetry, 1000);
+pollTelemetry();
 
 // Rules editor: the live set is loaded on request, so typing is never overwritten.
 const GLOBAL_TIPS = {hb_timeout: "cycles; the runtime fills it when 0", bucket_period: "cycles per token; 0 is off",

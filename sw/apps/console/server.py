@@ -51,6 +51,7 @@ from .runtime import (
     DisarmAll,
     ExecutorKind,
     GetRules,
+    GetTelemetry,
     Kill,
     PlayerOrder,
     Rearm,
@@ -293,14 +294,9 @@ def make_server(
             elif url.path == "/api/snapshot":
                 self._json(HTTPStatus.OK, console.runtime.snapshot().to_dict())
             elif url.path == "/api/rules":
-                try:
-                    view = console.runtime.submit(GetRules()).wait()
-                except ConsoleError as e:  # stopped, failed, or between two in a restart
-                    self._json(HTTPStatus.CONFLICT, {"error": str(e)})
-                except TimeoutError:
-                    self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "the runtime is busy"})
-                else:
-                    self._json(HTTPStatus.OK, cast(dict[str, object], _plain(view)))
+                self._query(GetRules())
+            elif url.path == "/api/telemetry":
+                self._query(GetTelemetry())
             elif url.path in ("/api/capture", "/api/capture.pcap"):
                 self._capture(url.path, parse_qs(url.query))
             else:
@@ -397,6 +393,18 @@ def make_server(
             path = urlsplit(getattr(self, "path", "")).path  # none if the request line was bad
             sys.stderr.write(f"{self.address_string()} {getattr(self, 'command', '-')} {path}\n")
 
+        def _query(self, command: Command) -> None:
+            """A read the owner thread answers."""
+            try:
+                view = console.runtime.submit(command).wait()
+            except ConsoleError as e:  # stopped, failed, or between two in a restart
+                self._json(HTTPStatus.CONFLICT, {"error": str(e)})
+            except TimeoutError:
+                self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "the runtime is busy"})
+            else:
+                plain = view if isinstance(view, dict) else _plain(view)
+                self._json(HTTPStatus.OK, cast(dict[str, object], plain))
+
         def _capture(self, path: str, query: dict[str, list[str]]) -> None:
             try:
                 q = {k: v[-1] for k, v in query.items()}
@@ -461,6 +469,12 @@ def prepare(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--mock", action="store_true", help="mock mode (the only one so far)")
+    parser.add_argument(
+        "--self-test", action="store_true",
+        help="run a console of its own on localhost for 10 s of model time, check every "
+        "endpoint, and exit 0 if all pass",
+    )  # fmt: skip
     parser.add_argument("--host", help="address to listen on (default: the Tailscale IPv4)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument(
@@ -479,6 +493,8 @@ def prepare(
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--speed", type=float, default=1.0, help="model time per real time")
     args = parser.parse_args(argv)
+    if args.self_test:
+        raise SelfTest(args.seed)
     host = args.host or pick_host()
     if host is None:
         raise ConsoleError("Tailscale is not up; give --host (127.0.0.1 with an SSH tunnel)")
@@ -503,9 +519,18 @@ def _every_address(host: str) -> bool:
     return any(ipaddress.ip_address(info[4][0]).is_unspecified for info in infos)
 
 
+class SelfTest(Exception):  # the command line asked for the self-test, not a server
+    def __init__(self, seed: int) -> None:
+        self.seed = seed
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         server, url = prepare(argv)
+    except SelfTest as asked:
+        from .selftest import run  # the self-test builds on this module
+
+        return run(seed=asked.seed)
     except (ConsoleError, OSError) as e:
         print(f"console: {e}", file=sys.stderr)
         return 1

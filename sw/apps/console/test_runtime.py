@@ -335,3 +335,34 @@ def test_a_stopped_runtime_refuses_commands_and_a_successor_keeps_counting() -> 
             after.follow(5)
     finally:
         after.stop()
+
+
+def test_finished_trigger_orders_are_reported_done_so_a_cap_does_not_stick() -> None:
+    rt = Runtime(Config(seed=3))
+    rt.submit(SetBot("SELLER", enabled=False))
+    rt.run(1)
+    lift = Rule("lift", 7, Order("B", 1, 999, IOC), types="A", sides="S", price_max=999, credits=3)
+    rules = RuleSet((lift,), Globals(arm_all=True, max_outstanding=1))
+    rt.submit(ApplyRules(rules))
+    rt.step()
+    for _ in range(3):
+        rt.submit(PlayerOrder(7, "S", 1, 999))
+        rt.run(0.1)
+    (stats,) = rt.snapshot().rules
+    assert stats.committed == 3  # each IOC order ended, so the next could go
+    assert rt.controller.t2t.outstanding(0) == 0
+
+
+def test_a_host_order_ending_is_not_reported_as_the_triggers() -> None:
+    rt = Runtime(Config(seed=3))
+    rt.submit(SetBot("SELLER", enabled=False))
+    rt.run(1)
+    rest = Rule("rest", 7, Order("B", 1, 1, 0), types="A", sides="S", price_max=999, credits=1)
+    rt.submit(ApplyRules(RuleSet((rest,), Globals(arm_all=True))))
+    rt.step()
+    rt.submit(PlayerOrder(7, "S", 1, 999))
+    rt.run(0.1)
+    assert rt.controller.t2t.outstanding(0) == 1  # a bid at 1 rests on the book
+    rt.submit(SessionOrder(0, 7, "B", 1, 1, IOC))  # ours, from the host: it ends at once
+    rt.run(0.1)
+    assert rt.controller.t2t.outstanding(0) == 1

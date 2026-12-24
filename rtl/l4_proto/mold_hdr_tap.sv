@@ -6,14 +6,14 @@
 // payload, as hdr_parse_l2l4's l4_valid does, and may stay high from the previous frame through
 // the next frame's first beat: it counts only once a beat of the frame has been seen, as in
 // msg_framer. A payload shorter than the header is not read. Four byte_tap_field taps take the
-// fields; hdr_valid pulses once all four have, and the fields hold until the next header.
-// A frame that ends before its header does gives no header. busy is high from the cycle
-// pay_valid is taken until hdr_valid, or until the frame's last beat if it cut the header short;
-// a verdict on the frame waits while it is high.
+// fields; hdr_valid pulses once all four have, and the fields are meaningful with it.
+// A frame that ends before its header does gives no header. busy is high from the cycle after
+// pay_valid is taken until hdr_valid, or until the frame's last beat if it cut the header short,
+// or a tap missed its field; a verdict on the frame waits while it is high.
 // Parameters : none
 // Latency    : 2 cycles from the beat holding the header's last byte to hdr_valid
 // Back-press.: none; s_axis_tvalid may have gaps
-// Resources  : four byte_tap_field (22 bytes), about 120 flip-flops more
+// Resources  : four byte_tap_field (20 bytes), about 40 flip-flops more
 `default_nettype none
 module mold_hdr_tap (
     input  wire              clk,

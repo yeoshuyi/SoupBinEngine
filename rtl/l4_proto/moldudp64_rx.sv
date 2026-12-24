@@ -10,7 +10,7 @@
 // Parameters : S (session entries, 1..16)
 // Latency    : 4 cycles from the beat holding the header's last byte to ev_valid
 // Back-press.: none; s_axis_tvalid may have gaps
-// Resources  : mold_hdr_tap and mold_seq_check (3,558 LUTs, 2,131 FFs at S 4)
+// Resources  : mold_hdr_tap and mold_seq_check (3,562 LUTs, 2,128 FFs at S 4)
 `default_nettype none
 module moldudp64_rx #(
     parameter  int unsigned S  = 4,

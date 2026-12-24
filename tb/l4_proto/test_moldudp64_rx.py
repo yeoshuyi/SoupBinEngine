@@ -15,7 +15,17 @@ from cocotb.triggers import FallingEdge, RisingEdge
 from sw.book.sequencer import Sequencer
 from sw.proto.moldudp64 import Packet
 from tb.l4_proto.test_mold_hdr_tap import HEADER, Bench, now
-from tb.lib.mold_rx import EV_DUP, EV_GAP, EV_LATE, EV_NEW, EV_OVERLAP, EV_UNKNOWN, Event, Tracker
+from tb.lib.mold_rx import (
+    EV_DUP,
+    EV_END,
+    EV_GAP,
+    EV_LATE,
+    EV_NEW,
+    EV_OVERLAP,
+    EV_UNKNOWN,
+    Event,
+    Tracker,
+)
 from tb.runner import run
 
 SESSIONS = ["PART0", "PART1", "PART2", "PART3", "PART4"]
@@ -144,6 +154,7 @@ async def events_match_the_model_on_a_stream(dut: Any) -> None:
     assert events == want, (len(events), len(want), first)
     for ev in (EV_NEW, EV_GAP, EV_DUP, EV_OVERLAP, EV_LATE, EV_UNKNOWN):
         assert seen.get(str(ev), 0) >= 15, seen
+    assert seen.get(str(EV_END), 0) >= 5, seen
     assert seen["bad"] >= 30, seen
     for i in range(size):  # and the entries stand where the model's do
         dut.h_rd_idx.value = i

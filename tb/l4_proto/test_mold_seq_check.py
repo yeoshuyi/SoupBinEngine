@@ -14,6 +14,7 @@ from cocotb.triggers import ClockCycles, FallingEdge
 from tb.lib.mold_rx import (
     END_OF_SESSION,
     EV_DUP,
+    EV_END,
     EV_GAP,
     EV_LATE,
     EV_NEW,
@@ -130,6 +131,7 @@ async def events_match_the_model(dut: Any) -> None:
                 assert int(dut.h_rd_learn.value) == model.entries[i].learn, (n, i)
     for ev in (EV_NEW, EV_GAP, EV_DUP, EV_OVERLAP, EV_LATE, EV_UNKNOWN):
         assert seen.get(ev, 0) >= 30, seen
+    assert seen.get(EV_END, 0) >= 20, seen
 
 
 @cocotb.test()
@@ -152,6 +154,34 @@ async def a_verdict_waits_while_a_header_is_in_flight(dut: Any) -> None:
     dut.h_rd_idx.value = 0
     await FallingEdge(dut.clk)
     assert int(dut.h_rd_expected.value) == 14
+
+
+@cocotb.test()
+async def a_host_write_always_wins_over_a_header_in_flight(dut: Any) -> None:
+    """Whatever cycle the host writes an entry in, around a header for it and its good verdict,
+    the entry reads back as written: the header's change is dropped, and a header compared with
+    the entry's old name never moves it."""
+    for rename in (False, True):
+        for offset in range(-1, 6):  # cycles from hdr_valid
+            model = Tracker(int(dut.S.value))
+            await setup(dut)
+            await write(dut, model, 0, NAMES[0], 10, True, False)
+            for c in range(-1, 8):
+                if c == offset:
+                    dut.h_wr.value, dut.h_idx.value, dut.h_valid.value = 1, 0, 1
+                    dut.h_name.value = int.from_bytes(NAMES[1 if rename else 0], "big")
+                    dut.h_expected.value = 100
+                if c == 0:
+                    dut.hdr_valid.value = 1
+                    dut.session.value = int.from_bytes(NAMES[0], "big")
+                    dut.seq_num.value, dut.count.value = 10, 4
+                if c == 2:
+                    dut.end_valid.value, dut.end_ok.value = 1, 1
+                await FallingEdge(dut.clk)
+                dut.h_wr.value = dut.hdr_valid.value = dut.end_valid.value = 0
+            dut.h_rd_idx.value = 0
+            await FallingEdge(dut.clk)
+            assert int(dut.h_rd_expected.value) == 100, (rename, offset)
 
 
 @pytest.mark.parametrize("s", [4, 1])

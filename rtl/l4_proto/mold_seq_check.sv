@@ -18,7 +18,8 @@
 // sequence number and stop learning; GAP also records the gap. A bad verdict drops the event's
 // change. A verdict must come before the next frame's header starts (pay_valid).
 // The host writes an entry (h_wr: name, expected, valid, learn: take expected from the first
-// packet) in this clock; a write drops a pending change to the same entry and clears its gap.
+// packet) in this clock; a write drops a pending change to the same entry and clears its gap,
+// and a header compared in the cycle of a write does not see the entry written (UNKNOWN).
 // h_rd_idx reads an entry's expected number and flags a cycle later.
 // Parameters : S (session entries, 1..16)
 // Latency    : 2 cycles from hdr_valid to ev_valid
@@ -76,7 +77,9 @@ module mold_seq_check #(
     always_ff @(posedge clk) begin
         s1 <= hdr_valid && !rst;
         if (hdr_valid) begin
-            for (int unsigned i = 0; i < S; i++) match_q[i] <= valid[i] && name[i] == session;
+            // an entry the host writes in this cycle is not compared: its old name is going
+            for (int unsigned i = 0; i < S; i++)
+                match_q[i] <= valid[i] && name[i] == session && !(h_wr && h_idx == IW'(i));
             seq_q  <= seq_num;
             cnt_q  <= count;
             next_q <= seq_num + (count == END_OF_SESSION ? 64'd0 : 64'(count));
@@ -128,7 +131,7 @@ module mold_seq_check #(
             ev_skip      <= kind == EV_OVERLAP ? 16'(e - seq_q) : '0;
             ev_gap_first <= kind == EV_GAP ? e : '0;
             ev_gap_count <= kind == EV_GAP ? seq_q - e : '0;
-            pend         <= kind inside {EV_NEW, EV_OVERLAP, EV_GAP};
+            pend         <= kind inside {EV_NEW, EV_OVERLAP, EV_GAP} && !(h_wr && h_idx == idx);
             pend_ev      <= kind;
             pend_idx     <= idx;
             pend_next    <= next_q;
@@ -158,7 +161,7 @@ module mold_seq_check #(
             valid[h_idx]    <= h_valid;
             learn[h_idx]    <= h_learn;
             has_gap[h_idx]  <= 1'b0;
-            if (pend_idx == h_idx && !s1) pend <= 1'b0;
+            if (pend_idx == h_idx && !s1) pend <= 1'b0;  // (with s1, the event's own check)
         end
         h_rd_expected <= expected[h_rd_idx];
         h_rd_valid    <= valid[h_rd_idx];

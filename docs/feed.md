@@ -31,18 +31,23 @@ The event is 4 cycles after the beat that holds the header's last byte:
 
 **Gaps.** After a gap the tracker goes on at once from the packet's next sequence number, as the
 host's `Sequencer.give_up()` does. The packet that would have filled the hole then arrives as
-`LATE`, not as new messages. A gap or a late packet is what disarms the trigger; the host's
+`LATE`, not as new messages. A late packet that also runs past the next expected number moves
+nothing, so the packet after it reports a gap; that takes packet boundaries that change, as with
+a re-send from another source. A gap or a late packet is what disarms the trigger; the host's
 sequencer reorders, re-requests and rebuilds the book.
 
 **The verdict.** The event comes before the frame's FCS is checked, and acting on it early fails
 safe. The entry itself only moves when the frame's verdict is good (`end_valid` with `end_ok`), so
 a corrupt sequence number never moves the tracker. A verdict waits while the frame's header is
-still being read: it may come any time from the frame's last beat until the next frame's header
-begins.
+still being read: it may come any time from the frame's last beat, but strictly before the next
+frame's header begins. Nothing flags a verdict that comes later; it would apply to the next
+frame's header. Only one verdict is kept while a header is in flight, so a runt frame whose
+verdict comes within a few cycles of the previous frame's could overwrite it.
 
 **The host** writes an entry's name, expected number and flags in the datapath clock. An entry
 can learn its expected number from its first packet. A write drops any change still pending for
-that entry, and clears its gap.
+that entry, and clears its gap. A header compared in the same cycle as the write does not see
+that entry, and reports `UNKNOWN`.
 
 **Tests.**
 - `tb/l4_proto/test_moldudp64_rx.py` sends 800 packets from the Python encoder

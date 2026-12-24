@@ -10,7 +10,13 @@ Each request is one JSON object on a line with a `cmd`; each answer is one line,
 | `order` | `order_book_id`, `side`, `quantity`, `price`, `time_in_force`? | A manual order |
 | `cancel` | `token` | Cancels a manual order by the token `order` gave |
 | `mid` | `order_book_id`, `price` | Where the bots centre their orders |
+| `poll` | `fills`?, `frames`?, `depth`? | Books, bots, fills and wire frames after the cursors |
+| `tap` | | The TAP device's file descriptor, passed with the answer (`--tap`) |
 | `stop` | | Ends the daemon after answering |
+
+`poll` is what a console in netns mode runs every few milliseconds: the exchange's ladders `depth`
+levels deep, every fill (a trade is two, one per side) numbered from 0, and the wire frames
+`WireCapture` took, each list from its cursor on, with the cursors for the next call.
 
 A Unix socket crosses network namespaces, so a console outside `exch` reaches a daemon inside
 it. The socket is made mode 0600, and handed to `owner` (uid, gid) if given: the daemon runs as
@@ -23,12 +29,14 @@ import json
 import os
 import socket
 import stat
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import asdict
 from typing import Any
 
+from sw.pktio.tap import open_tap
 from tools.mock_titan.engine import DAY, Accepted, Event, Fill, Rejected
 from tools.mock_titan.kernel import KernelExchange
+from tools.mock_titan.wire import WireCapture
 
 MAX_LINE = 1 << 16
 RATE_HZ = (0.01, 1000.0)  # as the console takes them
@@ -36,6 +44,10 @@ QUANTITY = (1, 1_000_000)
 PRICE = (1, 2**31 - 1)
 TIME_IN_FORCE = (0, 99_999)
 SEND_TIMEOUT = 1.0  # seconds a client gets to take an answer
+FILLS = 10_000  # fills kept for `poll`
+POLL_FILLS = 1000  # fills per `poll` answer
+DEPTH = (0, 50)
+FRAME_BYTES = 128 << 10  # frame data per `poll` answer: hex doubles it, under the client's limit
 
 
 class ControlError(Exception):
@@ -59,16 +71,59 @@ class Tally:
                 self.traded[e.owner] += e.quantity
 
 
+class FillLog:
+    """Every fill, numbered, the latest FILLS kept: what the console matches its commits to and
+    builds its trade list from."""
+
+    def __init__(self) -> None:
+        self.fills: deque[tuple[int, Fill]] = deque(maxlen=FILLS)
+        self.next_seq = 0
+
+    def __call__(self, events: list[Event]) -> None:
+        for e in events:
+            if isinstance(e, Fill):
+                self.fills.append((self.next_seq, e))
+                self.next_seq += 1
+
+    def since(self, seq: int, limit: int = POLL_FILLS) -> tuple[list[Fill], int, int]:
+        """Up to `limit` fills from number `seq` on, the cursor for the next call, and how many
+        after `seq` were already pushed out."""
+        first = self.fills[0][0] if self.fills else self.next_seq
+        out = [f for n, f in self.fills if n >= seq][:limit]
+        return out, max(seq, first) + len(out), max(0, first - seq)
+
+
+class _WithFd:
+    """An answer that carries a file descriptor, which the server closes once it is passed."""
+
+    def __init__(self, result: object, fd: int) -> None:
+        self.result = result
+        self.fd = fd
+
+
 class ControlServer:
-    def __init__(self, kx: KernelExchange, path: str, owner: tuple[int, int] | None = None) -> None:
+    def __init__(
+        self,
+        kx: KernelExchange,
+        path: str,
+        owner: tuple[int, int] | None = None,
+        capture: WireCapture | None = None,
+        tap: str | None = None,
+    ) -> None:
+        """`capture` gives `poll` the wire frames; `tap` names the TAP device `tap` hands out."""
         if kx.players is None:
             raise ValueError("the control channel drives the players: give the exchange some")
         self.kx = kx
         self.players = kx.players
         self.path = path
         self.stopped = False
+        self.capture = capture
+        self.tap = tap
         self.tally = Tally(list(kx.exchange.accounts))
-        kx.exchange.listeners.append(self.tally)
+        self.fill_log = FillLog()
+        kx.exchange.listeners += [self.tally, self.fill_log]
+        if capture is not None:
+            kx.watch(capture.sock, lambda _: capture.read())
         if os.path.lexists(path):  # a stale socket from a daemon that died, and nothing else
             if not stat.S_ISSOCK(os.lstat(path).st_mode):
                 raise ControlError(f"{path} exists and is not a socket")
@@ -89,6 +144,8 @@ class ControlServer:
     def close(self) -> None:
         for c in list(self.clients):
             self._drop(c)
+        if self.capture is not None:
+            self.kx.unwatch(self.capture.sock)
         self.kx.unwatch(self.sock)
         self.sock.close()
         if os.path.exists(self.path):
@@ -116,8 +173,17 @@ class ControlServer:
         start = 0
         while (end := buf.find(b"\n", start)) != -1:
             line, start = bytes(buf[start:end]), end + 1
+            answer, fd = self._answer(line)
+            data = json.dumps(answer).encode() + b"\n"
             try:
-                client.sendall(json.dumps(self._answer(line)).encode() + b"\n")
+                if fd is None:
+                    client.sendall(data)
+                else:  # the descriptor rides on the answer's first byte; the rest follows
+                    try:
+                        sent = socket.send_fds(client, [data], [fd])
+                    finally:
+                        os.close(fd)
+                    client.sendall(data[sent:])
             except OSError:
                 self._drop(client)
                 return
@@ -130,14 +196,17 @@ class ControlServer:
         self.kx.unwatch(client)
         client.close()
 
-    def _answer(self, line: bytes) -> dict[str, object]:
+    def _answer(self, line: bytes) -> tuple[dict[str, object], int | None]:
         try:
             request = json.loads(line)
             if not isinstance(request, dict):
                 raise ControlError("a request is a JSON object")
-            return {"ok": True, "result": self.handle(request)}
+            result = self.handle(request)
         except (ControlError, ValueError, KeyError, TypeError, RecursionError) as e:
-            return {"ok": False, "error": str(e) or type(e).__name__}
+            return {"ok": False, "error": str(e) or type(e).__name__}, None
+        if isinstance(result, _WithFd):
+            return {"ok": True, "result": result.result}, result.fd
+        return {"ok": True, "result": result}, None
 
     def handle(self, r: dict[str, Any]) -> object:
         cmd = r.get("cmd")
@@ -181,10 +250,55 @@ class ControlServer:
         if cmd == "mid":
             self.players.set_mid(_int(r, "order_book_id"), _int(r, "price", *PRICE))
             return {}
+        if cmd == "poll":
+            return self.poll(
+                _int(r, "fills") if "fills" in r else 0,
+                _int(r, "frames", 0, 2**63 - 1) if "frames" in r else 0,
+                _int(r, "depth", *DEPTH) if "depth" in r else 5,
+            )
+        if cmd == "tap":
+            if self.tap is None:
+                raise ControlError("this daemon has no TAP device (--tap)")
+            try:
+                fd = open_tap(self.tap)
+            except OSError as e:  # EBUSY: a console holds it already
+                raise ControlError(f"cannot open {self.tap}: {e.strerror}") from e
+            return _WithFd({"name": self.tap}, fd)
         if cmd == "stop":
             self.stopped = True
             return {}
         raise ControlError(f"no command {cmd!r}")
+
+    def poll(self, fills: int, frames: int, depth: int) -> dict[str, object]:
+        ex = self.kx.exchange
+        taken_fills, fills_next, fills_lost = self.fill_log.since(fills)
+        out: dict[str, object] = {
+            "time_ns": self.kx.clock(),
+            "stats": asdict(ex.stats),
+            "bots": [
+                {
+                    "name": b.name,
+                    "kind": type(b).__name__,
+                    "enabled": b.enabled,
+                    "rate_hz": b.rate_hz,
+                    **asdict(b.stats),
+                }
+                for b in self.players.bots.values()
+            ],
+            "books": {
+                str(i): {side: b.depth(side)[:depth] for side in "BS"}
+                for i, b in ex.engine.books.items()
+            },
+            "fills": [asdict(f) for f in taken_fills],
+            "fills_next": fills_next,
+            "fills_lost": fills_lost,
+        }
+        if self.capture is not None:
+            taken, cursor, lost = self.capture.ring.since(frames, FRAME_BYTES)
+            out["frames"] = [[f.seq, f.time_ns, f.outgoing, f.frame.hex()] for f in taken]
+            out["frames_next"] = cursor
+            out["frames_lost"] = lost
+        return out
 
     def status(self) -> dict[str, object]:
         ex = self.kx.exchange
@@ -262,6 +376,13 @@ def _bool(r: dict[str, Any], key: str) -> bool:
     return v
 
 
+def _result(line: bytes) -> Any:
+    answer = json.loads(line)
+    if not answer["ok"]:
+        raise ControlError(answer["error"])
+    return answer["result"]
+
+
 class ControlClient:
     """The console's side of the channel."""
 
@@ -276,10 +397,32 @@ class ControlClient:
         line = self._file.readline(MAX_LINE * 16)
         if not line:
             raise ConnectionError("the daemon closed the control channel")
-        answer = json.loads(line)
-        if not answer["ok"]:
-            raise ControlError(answer["error"])
-        return answer["result"]
+        return _result(line)
+
+    def take_tap(self) -> int:
+        """The daemon's TAP device, opened for this process: frames written to it reach the
+        exchange's kernel. The caller owns the descriptor."""
+        self.sock.sendall(b'{"cmd": "tap"}\n')
+        # read past the line buffer: the descriptor comes with the answer's first bytes, and
+        # nothing else is in flight, so the buffer holds nothing
+        data, fds, _, _ = socket.recv_fds(self.sock, MAX_LINE, 1)
+        line = bytearray(data)
+        while line and not line.endswith(b"\n"):
+            more = self.sock.recv(MAX_LINE)
+            if not more:
+                break
+            line += more
+        try:
+            if not line:
+                raise ConnectionError("the daemon closed the control channel")
+            _result(bytes(line))
+            if not fds:
+                raise ControlError("the daemon sent no descriptor")
+        except Exception:
+            for fd in fds:
+                os.close(fd)
+            raise
+        return fds[0]
 
     def close(self) -> None:
         self._file.close()

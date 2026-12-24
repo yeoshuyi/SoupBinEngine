@@ -11,7 +11,6 @@ import os
 import socket
 import stat
 import subprocess
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -22,21 +21,31 @@ import pytest
 from sw.pktio.profile import Profile
 from sw.proto import itch, moldudp64, ouch, soupbintcp
 from sw.proto.codec import Decoded
-from tools.mock_titan import kernel
+from tools.mock_titan import control, kernel
 from tools.mock_titan.bots import Players, standard_bots
-from tools.mock_titan.control import ControlClient, ControlError, ControlServer
+from tools.mock_titan.control import ControlClient, ControlError, ControlServer, FillLog
+from tools.mock_titan.engine import Fill
 from tools.mock_titan.exchange import Exchange
 from tools.mock_titan.kernel import KernelExchange
+from tools.mock_titan.netns import (
+    NETNS,
+    SCRIPT,
+    SKIP_REASON,
+    link_exists,
+    python_in_ns,
+    stop_all_in,
+    sudo,
+)
 from tools.mock_titan.test_session import ACCOUNTS, SPECS, login, order
+from tools.mock_titan.wire import FrameRing
 
-ROOT = Path(__file__).resolve().parents[2]
 TIMEOUT = 5.0
 
 
 class Daemon:
     """A KernelExchange on loopback, served by a thread, with its control channel."""
 
-    def __init__(self, tmp: Path, bots: bool = False) -> None:
+    def __init__(self, tmp: Path, bots: bool = False, tap: str | None = None) -> None:
         self.feed = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.feed.bind(("127.0.0.1", 0))
         self.feed.settimeout(TIMEOUT)
@@ -51,7 +60,7 @@ class Daemon:
         for bot in self.kx.players.bots.values():
             bot.enabled = bots
         self.path = str(tmp / "exch.sock")
-        self.control = ControlServer(self.kx, self.path)
+        self.control = ControlServer(self.kx, self.path, tap=tap)
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
 
@@ -247,6 +256,100 @@ def test_the_control_channel(daemon: Daemon) -> None:
     assert not daemon.thread.is_alive() and not os.path.exists(daemon.path)
 
 
+def test_a_poll_gives_the_books_the_bots_and_every_fill_from_its_cursor(daemon: Daemon) -> None:
+    c = daemon.client()
+    c.call("order", order_book_id=7, side="S", quantity=3, price=1001)
+    c.call("order", order_book_id=7, side="S", quantity=1, price=1002)
+    first = c.call("poll", depth=1)
+    assert first["books"]["7"] == {"B": [], "S": [[1001, 3, 1]]}  # one level deep
+    assert first["fills"] == [] and first["fills_next"] == 0 and "frames" not in first
+    assert {b["name"]: b["kind"] for b in first["bots"]}["MM"] == "MarketMaker"
+    c.call("order", order_book_id=7, side="B", quantity=2, price=1001)
+    p = c.call("poll", fills=first["fills_next"])
+    assert [(f["side"], f["quantity"], f["price"]) for f in p["fills"]] == [
+        ("S", 2, 1001), ("B", 2, 1001),  # the resting side, then the aggressor
+    ]  # fmt: skip
+    assert p["fills_next"] == 2 and p["fills_lost"] == 0
+    assert p["books"]["7"]["S"] == [[1001, 1, 1], [1002, 1, 1]]
+    again = c.call("poll", fills=p["fills_next"])
+    assert again["fills"] == [] and again["fills_next"] == 2
+    for bad in ({"depth": 51}, {"fills": -1}):
+        with pytest.raises(ControlError):
+            c.call("poll", **bad)
+    c.close()
+
+
+def test_the_fill_log_says_what_it_no_longer_holds() -> None:
+    log = FillLog()
+    fill = Fill(1, "A", "t", 7, "B", 1, 1, 1, True)
+    log([fill] * (control.FILLS + 5))
+    fills, cursor, lost = log.since(0, limit=3)
+    assert len(fills) == 3 and lost == 5 and cursor == 8
+    fills, cursor, lost = log.since(cursor)
+    assert len(fills) == control.POLL_FILLS and lost == 0
+    assert log.since(log.next_seq + 7)[1:] == (log.next_seq + 7, 0)  # nothing yet, nothing lost
+
+
+def test_the_frame_ring_hands_out_frames_from_a_cursor_by_size() -> None:
+    ring = FrameRing(size=4)
+    for n in range(6):
+        ring.add(n, n % 2 == 0, bytes(100))
+    frames, cursor, lost = ring.since(0, max_bytes=250)
+    assert [f.seq for f in frames] == [2, 3] and cursor == 4 and lost == 2
+    frames, cursor, lost = ring.since(cursor, max_bytes=10)  # at least one, whatever its size
+    assert [f.seq for f in frames] == [4] and cursor == 5 and lost == 0
+    assert ring.since(6, 1000) == ([], 6, 0)
+
+
+def test_the_tap_is_handed_over_with_the_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    read_end, write_end = os.pipe()  # stands in for the TAP, which needs root to open
+    opened: list[str] = []
+
+    def fake_open(name: str) -> int:
+        opened.append(name)
+        return os.dup(write_end)
+
+    monkeypatch.setattr(control, "open_tap", fake_open)
+    d = Daemon(tmp_path, tap="sbe9")
+    try:
+        c = d.client()
+        fd = c.take_tap()
+        os.write(fd, b"frame")
+        os.close(fd)
+        assert os.read(read_end, 10) == b"frame" and opened == ["sbe9"]
+        assert c.call("status")["ports"] == d.kx.ports  # the channel carries on as lines
+        c.close()
+    finally:
+        d.stop()
+        os.close(read_end)
+        os.close(write_end)
+
+
+def test_a_tap_that_cannot_be_opened_is_an_error(
+    daemon: Daemon, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c = daemon.client()
+    with pytest.raises(ControlError, match="no TAP"):
+        c.take_tap()
+    c.close()
+
+    def busy(name: str) -> int:
+        raise OSError(16, "Device or resource busy")
+
+    monkeypatch.setattr(control, "open_tap", busy)
+    (tmp_path / "b").mkdir()
+    d = Daemon(tmp_path / "b", tap="sbe9")
+    try:
+        c = d.client()
+        with pytest.raises(ControlError, match="busy"):
+            c.take_tap()
+        c.close()
+    finally:
+        d.stop()
+
+
 def test_the_control_channel_refuses_what_would_wedge_or_split_the_exchange(daemon: Daemon) -> None:
     c = daemon.client()
     for rate in (1e9, 0.001):  # a bot due every nanosecond would never let the loop return
@@ -306,24 +409,13 @@ def test_a_client_that_stops_reading_is_dropped(
     kx.close()
 
 
-NETNS = os.environ.get("SOUPBIN_NETNS") == "1"
-
-
-def sudo(*cmd: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["sudo", "-n", *cmd], check=check, capture_output=True, text=True)
-
-
-def link_exists(name: str) -> bool:
-    return sudo("ip", "link", "show", name, check=False).returncode == 0
-
-
-@pytest.mark.skipif(not NETNS, reason="needs SOUPBIN_NETNS=1 and sudo -n")
+@pytest.mark.skipif(not NETNS, reason=SKIP_REASON)
 def test_the_daemon_in_a_namespace_serves_a_client_across_a_veth(tmp_path: Path) -> None:
     tag = f"{os.getpid() % 100000}"
     ns, ex_end, card_end = f"exch-t{tag}", f"sbx{tag}", f"sbc{tag}"
     exchange_ip, card_ip, group = "10.99.7.1", "10.99.7.2", "239.1.1.1"
     profile = Profile()
-    script = str(ROOT / "scripts" / "exch_netns.sh")
+    script = SCRIPT
     path = str(tmp_path / "exch.sock")
     daemon: subprocess.Popen[str] | None = None
     sudo("ip", "link", "add", ex_end, "type", "veth", "peer", "name", card_end)
@@ -342,9 +434,8 @@ def test_the_daemon_in_a_namespace_serves_a_client_across_a_veth(tmp_path: Path)
                         socket.inet_aton(group) + socket.inet_aton(card_ip))  # fmt: skip
         feed.settimeout(TIMEOUT)
         daemon = proc = subprocess.Popen(
-            ["sudo", "-n", "ip", "netns", "exec", ns, "env", f"PYTHONPATH={ROOT}",
-             "PYTHONDONTWRITEBYTECODE=1", sys.executable, "-m", "tools.mock_titan", "serve",
-             "--control", path, "--bind", exchange_ip, "--bots-off", "TAKER", "NOISE", "SELLER"],
+            python_in_ns(ns, "-m", "tools.mock_titan", "serve", "--control", path, "--bind",
+                         exchange_ip, "--bots-off", "TAKER", "NOISE", "SELLER"),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
         )  # fmt: skip
         until(lambda: os.path.exists(path) or proc.poll() is not None, "the control socket")
@@ -375,11 +466,11 @@ def test_the_daemon_in_a_namespace_serves_a_client_across_a_veth(tmp_path: Path)
     until(lambda: not link_exists(card_end), "the pair to go")  # deleted asynchronously
 
 
-@pytest.mark.skipif(not NETNS, reason="needs SOUPBIN_NETNS=1 and sudo -n")
+@pytest.mark.skipif(not NETNS, reason=SKIP_REASON)
 def test_the_netns_script_leaves_nothing_half_set_up() -> None:
     tag = f"{os.getpid() % 100000}"
     ns, ex_end, card_end = f"exch-h{tag}", f"shx{tag}", f"shc{tag}"
-    script = str(ROOT / "scripts" / "exch_netns.sh")
+    script = SCRIPT
     sudo("ip", "link", "add", ex_end, "type", "veth", "peer", "name", card_end)
     sleeper: subprocess.Popen[bytes] | None = None
     try:
@@ -394,10 +485,8 @@ def test_the_netns_script_leaves_nothing_half_set_up() -> None:
         assert busy.returncode != 0 and "stop what runs" in busy.stderr
         assert ns in sudo("ip", "netns", "list").stdout
     finally:
-        if sleeper is not None:  # only what runs in this test's namespace: exec shares PIDs
-            pids = sudo("ip", "netns", "pids", ns, check=False).stdout.split()
-            if pids:
-                sudo("kill", *pids, check=False)
+        if sleeper is not None:
+            stop_all_in(ns)
             sleeper.wait(TIMEOUT)
         sudo(script, "down", "--ns", ns, check=False)
         sudo("ip", "link", "del", card_end, check=False)

@@ -98,7 +98,7 @@ class KernelExchange:
                 what(key.fileobj)  # a handler registered by `watch`
         self.tick()
 
-    def watch(self, sock: socket.socket, handler: Callable[[socket.socket], None]) -> None:
+    def watch(self, sock: socket.socket, handler: Callable[[socket.socket], object]) -> None:
         """Call `handler(sock)` from the loop when `sock` can be read."""
         self.sel.register(sock, selectors.EVENT_READ, ("other", handler))
 

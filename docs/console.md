@@ -73,6 +73,17 @@ second while it is shown:
   frame's last beat; and tick-to-trade on the wire, from the capture time of the feed packet
   that carried the triggering message (by its MoldUDP64 sequence number) to that of the order
   segment the card sent (by its TCP sequence number). Each shows min, median, p99 and max.
+  With the host executor the trigger is the card model running on the host, so the log's
+  figures are its predicted cycles, not measurements.
+- **Order latency:** each order the host executor sends, timed on the exchange's side of the
+  wire and plotted live (the latest 500 as stacked bars, and the spread of all kept ones). The
+  daemon stamps both ends with the kernel's clock: the feed packet leaving the partner NIC and
+  the order arriving back on it, matched by the packet's MoldUDP64 sequence and the order's
+  token. The host stamps the two points between with the same clock (the daemon runs on the
+  same machine), which splits the total into three legs: feed to host (fibre, the card's receive
+  path, the DMA ring and the host's poll of it), the host's decision, and the order back to the
+  wire (the session, the card's send path, fibre). The timestamps are software ones, taken where
+  the kernel sees the frame, not on the fibre itself.
 - **Exchange:** its checks, each participant's orders, fills and traded quantity, ours marked,
   and the partner's receive CRC errors.
 

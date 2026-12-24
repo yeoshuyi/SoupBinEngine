@@ -62,7 +62,15 @@ PAGE = """<!DOCTYPE html>
   h3 { margin: 14px 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
   .body > h3:first-child, .cols > div > h3:first-child { margin-top: 0; }
   .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); gap: 4px 28px; }
-  .cols > div, .wide { min-width: 0; overflow-x: auto; }  /* a wide table scrolls, not over its neighbour */
+  .cols > div, .wide { min-width: 0; overflow-x: auto; }
+  .lat { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 4px 28px; }
+  @media (max-width: 900px) { .lat { grid-template-columns: minmax(0, 1fr); } }
+  .lat canvas { display: block; width: 100%; height: 230px; background: var(--well); border: 1px solid var(--line-soft); border-radius: 4px; }
+  .lat h3 .muted { margin-left: 8px; font-weight: 400; }
+  .legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 6px 0 10px; color: var(--muted); font-size: 12px; }
+  .legend .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-left: 8px; }
+  .legend .sw:first-child { margin-left: 0; }
+  .leg0 { background: #4ea1d3; } .leg1 { background: #d9a441; } .leg2 { background: #a98bd9; } .clip { background: #f2555a; }  /* a wide table scrolls, not over its neighbour */
   .scroll { max-height: 22rem; overflow: auto; }
   .scroll th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
   #error { margin: 0; padding: 8px 12px; color: var(--down); background: rgba(242, 85, 90, .08);
@@ -220,6 +228,20 @@ PAGE = """<!DOCTYPE html>
   </div>
   <h3>Ports</h3><div class="wide"><table id="t_ports"></table></div>
   <h3>Our orders</h3><div class="scroll"><table id="t_orders"></table></div>
+  </div>
+</section>
+
+<section class="s12"><h2>Order latency <span id="ol_label" class="muted"></span></h2>
+  <div class="body">
+  <p id="ol_how" class="note"></p>
+  <div class="lat">
+    <div><h3>Each order <span class="muted">The latest 500, oldest on the left, split into legs</span></h3>
+      <canvas id="ol_bars" data-h="230" aria-label="Latency of each order"></canvas>
+      <div class="legend"><span class="sw leg0"></span>Feed to host <span class="sw leg1"></span>Host decision <span class="sw leg2"></span>Order to wire <span class="sw clip"></span>Above the scale</div></div>
+    <div><h3>Spread <span class="muted">Tick-to-trade, all kept orders</span></h3>
+      <canvas id="ol_hist" data-h="230" aria-label="Spread of tick-to-trade"></canvas></div>
+  </div>
+  <table id="ol_table"></table>
   </div>
 </section>
 
@@ -461,6 +483,79 @@ function rows(id, cols, items, cls) {
 }
 const yes = b => b ? "Yes" : "No";
 const ns = n => n === null || n === undefined ? "\\u2013" : `${n} ns`;
+const us = n => n === null || n === undefined ? "\\u2013" : `${(n / 1000).toFixed(n < 10000 ? 2 : 1)} \\u00b5s`;
+const AXIS = 74;  // px left of the bars, for the scale's labels
+const LEGS = [["to_host_ns", "#4ea1d3"], ["decide_ns", "#d9a441"], ["to_wire_ns", "#a98bd9"]];
+
+// A canvas at the device's pixel density, with its width taken from the page.
+function sized(id) {
+  const c = $(id), dpr = window.devicePixelRatio || 1, w = c.clientWidth, h = Number(c.dataset.h);
+  if (c._w !== w || c._dpr !== dpr) { c.width = w * dpr; c.height = h * dpr; c._w = w; c._dpr = dpr; }
+  const g = c.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+  g.font = "11px ui-monospace, monospace";
+  return [g, w, h];
+}
+
+function axisY(g, w, h, top, pad, max) {
+  g.strokeStyle = "#1d252e"; g.fillStyle = "#5d6976"; g.textAlign = "right"; g.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) {
+    const v = max * i / 4, y = h - pad - (h - pad - top) * i / 4;
+    g.beginPath(); g.moveTo(AXIS, y); g.lineTo(w - 6, y); g.stroke();
+    g.fillText(us(v), AXIS - 4, y);
+  }
+}
+
+function drawOrderLatency(L, mode) {
+  const o = L.orders, S = L.order_ns;
+  $("ol_label").textContent = o.length ? `${S.total.count} orders timed` : "";
+  $("ol_how").textContent = mode === "hw"
+    ? "Measured for each order on the exchange host's clock, the same clock at both ends: from the feed packet's kernel timestamp as it leaves the X520 to the order's kernel timestamp as it arrives back. Feed to host is the fibre, the card's receive path, the DMA ring and the host's poll of it. Host decision is the trigger model deciding on the host. Order to wire is the order session, the card's send path and the fibre."
+    : "Modelled time: the lab steps 1 ms at a time, so the legs are whole steps. Each order the host executor sends is timed from its feed packet on the cable to the order on the cable.";
+  if (!o.length) $("ol_how").textContent += " No order has been timed yet: only orders the host executor sends are, once the exchange's copy of both frames is in.";
+  const top = 10, pad = 20;
+  let [g, w, h] = sized("ol_bars");
+  const totals = o.map(x => x.total_ns).sort((a, b) => a - b);
+  const max = totals.length ? Math.max(1, totals[Math.floor((totals.length - 1) * 0.99)] * 1.2) : 1000;
+  axisY(g, w, h, top, pad, max);
+  const n = Math.max(o.length, 100), bw = (w - AXIS - 8) / n, yOf = v => (h - pad - top) * v / max;
+  o.forEach((x, i) => {
+    let base = h - pad, left = AXIS + 2 + (n - o.length + i) * bw;
+    for (const [k, colour] of LEGS) {
+      const hgt = Math.min(yOf(x[k]), base - top);
+      g.fillStyle = colour; g.fillRect(left, base - hgt, Math.max(1, bw - 0.5), hgt);
+      base -= hgt;
+    }
+    if (x.total_ns > max) { g.fillStyle = "#f2555a"; g.fillRect(left, top - 4, Math.max(1, bw - 0.5), 3); }
+  });
+  g.fillStyle = "#5d6976"; g.textAlign = "left"; g.textBaseline = "alphabetic";
+  if (o.length) g.fillText(new Date(o[0].at_ns / 1e6).toLocaleTimeString(), AXIS + 2 + (n - o.length) * bw, h - 5);
+  g.textAlign = "right"; g.fillText("now", w - 6, h - 5);
+
+  [g, w, h] = sized("ol_hist");
+  const bins = 30, counts = new Array(bins + 1).fill(0);
+  for (const v of totals) counts[Math.min(bins, Math.floor(v / max * bins))]++;
+  const most = Math.max(1, ...counts), bx = (w - 16) / (bins + 1);
+  counts.forEach((c, i) => {
+    const hgt = (h - pad - top) * c / most;
+    g.fillStyle = i === bins ? "#f2555a" : "#4ea1d3";
+    g.fillRect(8 + i * bx, h - pad - hgt, Math.max(1, bx - 1), hgt);
+  });
+  g.textBaseline = "alphabetic";
+  for (const [label, v] of [["median", S.total && S.total.p50], ["p99", S.total && S.total.p99]]) {
+    if (v === undefined || v === null) continue;
+    const x = 8 + Math.min(bins, v / max * bins) * bx;
+    g.strokeStyle = "#d7dee6"; g.setLineDash([3, 3]); g.beginPath(); g.moveTo(x, top); g.lineTo(x, h - pad); g.stroke(); g.setLineDash([]);
+    g.fillStyle = "#d7dee6"; g.textAlign = x > w / 2 ? "right" : "left"; g.fillText(`${label} ${us(v)}`, x + (x > w / 2 ? -4 : 4), top + 10 + (label === "p99" ? 14 : 0));
+  }
+  g.fillStyle = "#5d6976"; g.textAlign = "left"; g.fillText("0", 8, h - 5);
+  g.textAlign = "right"; g.fillText(`${us(max)}+`, w - 8, h - 5);
+
+  rows("ol_table", [["Leg", x => x[0]], ["Min", x => us(x[1] && x[1].min)], ["Median", x => us(x[1] && x[1].p50)], ["p99", x => us(x[1] && x[1].p99)],
+    ["Max", x => us(x[1] && x[1].max)], ["Orders", x => x[1] ? x[1].count : 0]],
+    [["Feed to host", S.to_host], ["Host decision", S.decide], ["Order to wire", S.to_wire], ["Tick-to-trade", S.total]]);
+}
 
 function drawTelemetry(t) {
   $("t_label").textContent = t.modelled ? "Modelled: the card and its timing are simulated" : "Read from the card";
@@ -491,7 +586,9 @@ function drawTelemetry(t) {
   rows("t_latency", [["Path", x => x[0]], ["Min", x => ns(x[1] && x[1].min)], ["Median", x => ns(x[1] && x[1].p50)], ["p99", x => ns(x[1] && x[1].p99)],
     ["Max", x => ns(x[1] && x[1].max)], ["Samples", x => x[1] ? x[1].count : 0]],
     [["Feed in to trigger fire", L.fire_ns], ["Feed in to order out", L.order_out_ns], ["Wire tick-to-trade", L.wire_tick_to_trade_ns]]);
-  $("t_latency_note").textContent = L.modelled ? "Modelled: the lab steps 1 ms at a time." : "Measured on the card's cycle counter.";
+  $("t_latency_note").textContent = L.modelled ? "Modelled: the lab steps 1 ms at a time."
+    : "Predicted, not measured: the card model's cycle counts at 161.13 MHz. The trigger runs as that model on the host until its RTL is built; the measured latency is under Order latency.";
+  drawOrderLatency(L, t.mode);
   const ex = t.exchange;
   rows("t_people", [["Player", x => x.name], ["Orders", x => x.orders], ["Fills", x => x.fills], ["Traded", x => x.traded]], ex.participants, x => x.ours ? "good" : "");
   const crc = ex.partner_rx_crc_errors, d = ex.daemon;

@@ -6,6 +6,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -536,3 +537,20 @@ def test_a_slow_step_is_logged_with_where_its_time_went(monkeypatch: pytest.Monk
     ]  # a loaded machine may add slow steps of its own: find this one
     assert all(list(parts) == list(STEP_PHASES) for parts in splits)
     assert [int(p["books"]) >= 200 for p in splits].count(True) == 1, slow_steps
+
+
+def test_the_host_executor_s_orders_are_timed_from_feed_to_order_on_the_wire() -> None:
+    """Each order the host sends is timed end to end on the exchange's side of the wire, and
+    split into its legs: feed to the host, the host's decision, the order back to the wire."""
+    rt = quiet(executor=ExecutorKind.HOST)
+    assert cheap_offers(rt, 3) == 3
+    rt.run(0.2)
+    view: Any = rt.latency.view(modelled=True)
+    samples = view["orders"]
+    assert len(samples) == 3
+    for s in samples:
+        legs = (s["to_host_ns"], s["decide_ns"], s["to_wire_ns"])
+        assert all(leg >= 0 for leg in legs) and sum(legs) == s["total_ns"] > 0
+        assert s["order_book_id"] == 7
+    spreads = view["order_ns"]
+    assert spreads["total"]["count"] == 3 and spreads["decide"]["count"] == 3

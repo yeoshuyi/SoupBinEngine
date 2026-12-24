@@ -454,10 +454,13 @@ class Runtime:
         self.market = MarketBook()
         self.host: HostExecutor | None = None
         if c.executor is ExecutorKind.HOST:
+            # the exchange stamps the wire with the venue's clock: real time unless modelled
+            wall = (lambda: self.venue.t) if self.venue.modelled else time.time_ns
             self.host = HostExecutor(
-                dict(enumerate(self.sessions)), self.cycles, (p.feed_group, p.feed_udp_port)
+                dict(enumerate(self.sessions)), self.cycles, (p.feed_group, p.feed_udp_port), wall
             )
             self.controller = self.host.controller
+            self.latency.sends = self.host.sends
         else:
             assert self.venue.card is not None  # hw mode takes the host executor only
             self.controller = Controller(T2t(self.venue.card))
@@ -736,7 +739,8 @@ class Runtime:
         self.cable_frames += len(v.captured)
         v.captured.clear()
         for f in v.take_wire():  # the exchange's own copy, stamped by its kernel
-            self.capture.add(f.time_ns, "wire", "to_card" if f.outgoing else "from_card", f.frame)
+            way = "to_card" if f.outgoing else "from_card"
+            self.latency.on_row(self.capture.add(f.time_ns, "wire", way, f.frame))
         marks.append(time.perf_counter_ns())
         while rx := v.nic.receive(0):
             for frame in rx:

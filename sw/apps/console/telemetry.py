@@ -17,13 +17,14 @@ from __future__ import annotations
 import gc
 import time
 from collections import OrderedDict, deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sw.apps.console.capture import Row
 from sw.apps.t2tctl.control import SENT
+from sw.apps.t2tctl.host import Send
 from sw.hal.t2t import LogRecord, Reason
 
 if TYPE_CHECKING:
@@ -56,6 +57,7 @@ class GcPauses:
 
 CARD_HZ = 161_130_000
 KEEP = 1000  # latency samples kept
+PLOTTED = 500  # of them, the latest sent to the page for its plot
 TIMES = 4096  # capture times kept, of feed messages and of order segments
 WAITING = 256  # log records kept while their capture times have not been seen yet
 EVENTS = 50  # disarm events shown
@@ -83,10 +85,28 @@ class Spread:
         return cls(len(s), s[0], s[len(s) // 2], s[min(len(s) - 1, len(s) * 99 // 100)], s[-1])
 
 
+@dataclass(frozen=True)
+class OrderTime:
+    """One order the host executor sent, timed on the exchange's clock: from the feed packet
+    leaving the exchange to the order arriving back, in three legs."""
+
+    at_ns: int  # when the order arrived at the exchange
+    order_book_id: int
+    to_host_ns: int  # the feed packet, wire to card to the host's ring read
+    decide_ns: int  # the host's decision: ring read to the order handed to its session
+    to_wire_ns: int  # the order, session to card to wire
+
+    @property
+    def total_ns(self) -> int:
+        return self.to_host_ns + self.decide_ns + self.to_wire_ns
+
+
 class Latency:
     """Latency samples from the trigger's log and the capture's times."""
 
-    def __init__(self) -> None:
+    def __init__(self, sends: Mapping[str, Send] | None = None) -> None:
+        self.sends = sends  # the host executor's, when it is the one sending
+        self.orders: deque[OrderTime] = deque(maxlen=KEEP)
         self.fire: deque[int] = deque(maxlen=KEEP)  # ns from ingress start to the fire
         self.order_out: deque[int] = deque(maxlen=KEEP)  # to the order frame's last beat
         self.wire: deque[int] = deque(maxlen=KEEP)  # feed packet to order segment, on the wire
@@ -95,10 +115,12 @@ class Latency:
         self._waiting: deque[LogRecord] = deque(maxlen=WAITING)
 
     def on_row(self, row: Row) -> None:
-        """A cable row: note when feed messages came to the card and orders left it."""
-        if row.source != "cable" or row.bad:
+        """A cable or wire row: note when feed messages came to the card and orders left it."""
+        if row.source not in ("cable", "wire") or row.bad:
             return
         layers = {la.name: dict(la.fields) for la in row.layers}
+        if row.direction == "from_card":
+            self._time_order(row.time_ns, layers)
         if row.direction == "to_card" and "MoldUDP64" in layers:
             mold = layers["MoldUDP64"]
             count = mold.get("messages", "")
@@ -111,6 +133,24 @@ class Latency:
             if tcp.get("payload", "0") != "0":
                 _remember(self._orders, int(tcp["seq"]), row.time_ns)
         self._match()
+
+    def _time_order(self, at: int, layers: dict[str, dict[str, str]]) -> None:
+        enter = layers.get("OUCH enter_order")
+        send = (
+            self.sends.get(enter.get("order_token", "").strip()) if enter and self.sends else None
+        )
+        feed = self._feed.get(send.sequence) if send else None
+        if send is None or feed is None:
+            return
+        self.orders.append(
+            OrderTime(
+                at,
+                send.order_book_id,
+                send.received_ns - feed,
+                send.sent_ns - send.received_ns,
+                at - send.sent_ns,
+            )
+        )
 
     def on_records(self, records: Sequence[LogRecord]) -> None:
         for r in records:
@@ -136,8 +176,16 @@ class Latency:
             s = Spread.of(samples)
             return None if s is None else asdict(s)
 
+        recent = list(self.orders)[-PLOTTED:]
         return {
             "modelled": modelled,
+            "orders": [asdict(o) | {"total_ns": o.total_ns} for o in recent],
+            "order_ns": {
+                "total": spread(o.total_ns for o in self.orders),
+                "to_host": spread(o.to_host_ns for o in self.orders),
+                "decide": spread(o.decide_ns for o in self.orders),
+                "to_wire": spread(o.to_wire_ns for o in self.orders),
+            },
             "fire_ns": spread(self.fire),
             "order_out_ns": spread(self.order_out),
             "wire_tick_to_trade_ns": spread(self.wire),

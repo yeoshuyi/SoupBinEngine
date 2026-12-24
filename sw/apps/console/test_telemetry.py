@@ -6,6 +6,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from sw.apps.console import selftest
 from sw.apps.console.capture import Layer, Row
 from sw.apps.console.runtime import Config, GetTelemetry, Runtime, SetHeartbeat
@@ -102,6 +104,19 @@ def test_wire_latency_pairs_the_feed_packet_and_the_order_segment() -> None:
     assert view["modelled"] and view["wire_tick_to_trade_ns"] == {
         "count": 1, "min": 3000, "p50": 3000, "p99": 3000, "max": 3000
     }  # fmt: skip
+
+
+def test_a_poisoned_fire_is_not_paired_with_the_next_order() -> None:
+    lat = Latency()
+    lat.on_row(feed(20, 2, 1_000))
+    lat.on_records([record(20, 9500, Reason.POISON_RULE), record(21, 9500)])  # SEQ not advanced
+    lat.on_row(order(9500, 51_000))
+    assert list(lat.wire) == [50_000] and len(lat.fire) == 2
+
+
+def test_the_self_test_fails_rather_than_waiting_on_a_refused_stream(server: Server) -> None:
+    with pytest.raises(selftest.Failed, match="403"):
+        selftest.Client(server, "wrong").first_event()
 
 
 def test_spread() -> None:

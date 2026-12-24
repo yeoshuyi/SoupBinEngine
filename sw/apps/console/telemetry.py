@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 from sw.apps.console.capture import Row
 from sw.apps.t2tctl.control import SENT
-from sw.hal.t2t import LogRecord
+from sw.hal.t2t import LogRecord, Reason
 
 if TYPE_CHECKING:
     from sw.apps.console.runtime import Runtime
@@ -90,6 +90,7 @@ class Latency:
             if r.reason in SENT:
                 self.fire.append(ns(r.fire))
                 self.order_out.append(ns(r.order_end))
+            if r.reason is Reason.COMMITTED:  # a poisoned frame keeps its flow's SEQ for the next
                 self._waiting.append(r)
         self._match()
 
@@ -170,7 +171,7 @@ def collect(rt: Runtime) -> dict[str, object]:
         state = table.state(i)
         flows.append({"flow": i, **asdict(state), "session": rt.sessions[i].username})
     live = rt.controller.image
-    hb = live.ruleset.globals.hb_timeout if live is not None else 0
+    hb = rt.controller.t2t.regs.read("hb_timeout")
     names = [r.name for r in live.ruleset.rules] if live is not None else []
     return {
         "mode": rt.config.mode.value,

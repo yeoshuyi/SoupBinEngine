@@ -78,7 +78,7 @@ count of the poisoned frames it dropped. In hw mode they come from the partner i
 
 The card counts each committed order of a flow as outstanding until the host reports it done,
 and with `max_outstanding` set it stops firing at that count. The runtime reports each order
-the trigger sent as soon as it ends: done, rejected, or cut short on the line.
+the trigger sent as soon as it ends: done or rejected.
 
 ## Self-test
 
@@ -91,6 +91,9 @@ and the strategy's rules, then checks:
 - the rules: live, committing, and validating clean;
 - the telemetry: link up, commits, latency, our fills;
 - KILL set and cleared.
+- every control: heartbeat, bots, a player order, a host order and its cancel, disarm,
+  the strategy, PUT rules and globals, re-arm and top-up;
+- last, a reset to a new seed.
 
 It prints a line per check and exits 0 only if every one passes.
 

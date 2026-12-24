@@ -230,4 +230,5 @@ With `SOUPBIN_NETNS=1` it also checks the namespace through `sudo -n`. A veth pa
 moved into a namespace by the script, the daemon serves in there, and a client in the root
 namespace logs in, trades, and receives the multicast feed. Then the namespace and the pair are
 gone. It also checks that a failed `up` leaves no namespace, and that `down` refuses while a
-process runs inside. With `SOUPBIN_NETNS=1` set, a failed setup fails the test rather than skipping it.
+process runs inside. With `SOUPBIN_NETNS=1` set, a failed setup fails the test rather than
+skipping it.

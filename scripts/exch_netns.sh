@@ -66,7 +66,8 @@ rx_all_off() {
 case $cmd in
 up)
 	ip link show "$iface" >/dev/null
-	if ip route show default | grep -qw "dev $iface"; then
+	routes=$(ip route show default)
+	if grep -Fqw "dev $iface" <<<"$routes"; then
 		echo "exch_netns: $iface carries the default route; not moving it" >&2
 		exit 1
 	fi

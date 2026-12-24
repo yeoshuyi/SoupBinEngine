@@ -313,6 +313,10 @@ def sudo(*cmd: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["sudo", "-n", *cmd], check=check, capture_output=True, text=True)
 
 
+def link_exists(name: str) -> bool:
+    return sudo("ip", "link", "show", name, check=False).returncode == 0
+
+
 @pytest.mark.skipif(not NETNS, reason="needs SOUPBIN_NETNS=1 and sudo -n")
 def test_the_daemon_in_a_namespace_serves_a_client_across_a_veth(tmp_path: Path) -> None:
     tag = f"{os.getpid() % 100000}"
@@ -368,7 +372,7 @@ def test_the_daemon_in_a_namespace_serves_a_client_across_a_veth(tmp_path: Path)
         sudo(script, "down", "--ns", ns, check=False)
         sudo("ip", "link", "del", card_end, check=False)
     assert ns not in sudo("ip", "netns", "list").stdout
-    assert sudo("ip", "link", "show", card_end, check=False).returncode != 0  # the pair is gone
+    until(lambda: not link_exists(card_end), "the pair to go")  # deleted asynchronously
 
 
 @pytest.mark.skipif(not NETNS, reason="needs SOUPBIN_NETNS=1 and sudo -n")
@@ -381,7 +385,7 @@ def test_the_netns_script_leaves_nothing_half_set_up() -> None:
     try:
         bad = sudo(script, "up", ex_end, "--ns", ns, "--group", "300.1.1.1", check=False)
         assert bad.returncode != 0 and ns not in sudo("ip", "netns", "list").stdout
-        assert sudo("ip", "link", "show", card_end, check=False).returncode != 0  # pair gone too
+        until(lambda: not link_exists(card_end), "the pair to go too")  # deleted asynchronously
         sudo("ip", "link", "add", ex_end, "type", "veth", "peer", "name", card_end)
         sudo(script, "up", ex_end, "--ns", ns, "--addr", "10.99.8.1/24")
         sleeper = subprocess.Popen(["sudo", "-n", "ip", "netns", "exec", ns, "sleep", "30"])
@@ -390,8 +394,10 @@ def test_the_netns_script_leaves_nothing_half_set_up() -> None:
         assert busy.returncode != 0 and "stop what runs" in busy.stderr
         assert ns in sudo("ip", "netns", "list").stdout
     finally:
-        if sleeper is not None:
-            sudo("ip", "netns", "exec", ns, "pkill", "-x", "sleep", check=False)
+        if sleeper is not None:  # only what runs in this test's namespace: exec shares PIDs
+            pids = sudo("ip", "netns", "pids", ns, check=False).stdout.split()
+            if pids:
+                sudo("kill", *pids, check=False)
             sleeper.wait(TIMEOUT)
         sudo(script, "down", "--ns", ns, check=False)
         sudo("ip", "link", "del", card_end, check=False)

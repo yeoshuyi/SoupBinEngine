@@ -1,5 +1,8 @@
+"""Load the saved port 0 capture and parse frames into dicts; writes no files."""
+
 import sys
 from pathlib import Path
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[3]))
@@ -11,8 +14,8 @@ recs = list(pcap.read(PCAP))
 T0 = recs[0].time_ns
 
 
-def parse(f):
-    d = {"len": len(f)}
+def parse(f: bytes) -> dict[str, Any]:
+    d: dict[str, Any] = {"len": len(f)}
     et = int.from_bytes(f[12:14], "big")
     d["et"] = et
     if et == 0x0806:
@@ -22,7 +25,6 @@ def parse(f):
     if et == 0x0800:
         ihl = (f[14] & 15) * 4
         p = f[23]
-        d["ip"] = 14
         d["ihl"] = ihl
         d["src"] = ".".join(map(str, f[26:30]))
         d["dst"] = ".".join(map(str, f[30:34]))

@@ -1,6 +1,7 @@
 """Emit chapters/appA.tex from csr/*.yaml (run with the repo venv python)."""
 
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -35,19 +36,19 @@ def hexs(v: int, digits: int = 0) -> str:
     return r"\texttt{{0x{:0{}X}}}".format(v, digits)
 
 
-def bits(f) -> str:
+def bits(f: dict[str, Any]) -> str:
     b = f["bits"]
     if isinstance(b, list):
         return f"{b[0]}:{b[1]}" if b[0] != b[1] else str(b[0])
     return str(b)
 
 
-def width(f) -> int:
+def width(f: dict[str, Any]) -> int:
     b = f["bits"]
     return b[0] - b[1] + 1 if isinstance(b, list) else 1
 
 
-def reset(f) -> str:
+def reset(f: dict[str, Any]) -> str:
     v = f.get("reset", 0)
     w = width(f)
     if w == 1 or v < 10:
@@ -55,7 +56,7 @@ def reset(f) -> str:
     return hexs(v, (w + 3) // 4)
 
 
-def offset(r) -> str:
+def offset(r: dict[str, Any]) -> str:
     off = r["offset"]
     if r.get("count", 1) > 1:
         return (
@@ -69,7 +70,7 @@ def offset(r) -> str:
     return hexs(off, 3)
 
 
-def desc(d) -> str:
+def desc(d: object) -> str:
     return esc(" ".join(str(d).split())) if d else ""
 
 
@@ -87,7 +88,7 @@ Offset & Register / field & Bits & Acc & Reset & Description \\
 """
 
 
-def table(block: dict) -> str:
+def table(block: dict[str, Any]) -> str:
     lines = [r"{\footnotesize\setlength{\tabcolsep}{3pt}", HEAD]
     for r in block["registers"]:
         fields = r["fields"]

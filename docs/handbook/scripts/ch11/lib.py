@@ -1,3 +1,5 @@
+"""LaTeX table and header-row builders for the capture tables; writes no files."""
+
 import struct
 
 from cap import DATA
@@ -5,11 +7,15 @@ from cap import DATA
 OUT = str(DATA) + "/"
 
 
+Row = tuple[int, int, str, str]
+"""A table row: offset, byte count, field name, value."""
+
+
 class R(str):
     pass
 
 
-def esc(s):
+def esc(s: object) -> str:
     if isinstance(s, R):
         return str(s)
     s = str(s)
@@ -29,7 +35,7 @@ def esc(s):
     return s
 
 
-def hexrows(b, per=8):
+def hexrows(b: bytes, per: int = 8) -> list[str]:
     """hex string chunks; runs of >=8 equal bytes shown as 'XX x N'."""
     if len(b) >= 8 and len(set(b)) == 1:
         return [f"{b[0]:02x} $\\times$ {len(b):d}"]
@@ -40,7 +46,9 @@ def hexrows(b, per=8):
     return [" ".join(f"{x:02x}" for x in b[i : i + per]) for i in range(0, len(b), per)] or [""]
 
 
-def table(frame, rows, caption, label, cover=True, note=None, start=0):
+def table(
+    frame: bytes, rows: list[Row], caption: str, label: str, cover: bool = True, start: int = 0
+) -> str:
     """rows: (off, n, field, value). Writes a longtable body; checks the rows tile the frame."""
     pos = start
     for off, n, _, _ in rows:
@@ -71,7 +79,7 @@ def table(frame, rows, caption, label, cover=True, note=None, start=0):
     return "\n".join(L)
 
 
-def mac(b):
+def mac(b: bytes) -> str:
     return ":".join(f"{x:02x}" for x in b)
 
 
@@ -84,12 +92,12 @@ MACS = {
 }
 
 
-def macv(b):
+def macv(b: bytes) -> str:
     m = mac(b)
     return m + (" (" + MACS[m] + ")" if m in MACS else "")
 
 
-def eth_rows(f):
+def eth_rows(f: bytes) -> list[Row]:
     et = int.from_bytes(f[12:14], "big")
     return [
         (0, 6, "Destination MAC", macv(f[0:6])),
@@ -98,7 +106,7 @@ def eth_rows(f):
     ]
 
 
-def cks(data):
+def cks(data: bytes) -> int:
     if len(data) % 2:
         data += b"\0"
     t = sum(int.from_bytes(data[i : i + 2], "big") for i in range(0, len(data), 2))
@@ -107,7 +115,7 @@ def cks(data):
     return t
 
 
-def ip_rows(f, o=14, verify=True):
+def ip_rows(f: bytes, o: int = 14) -> list[Row]:
     h = f[o : o + 20]
     fl = int.from_bytes(h[6:8], "big")
     proto = h[9]
@@ -140,11 +148,11 @@ def ip_rows(f, o=14, verify=True):
 FLN = [(0x20, "URG"), (0x10, "ACK"), (8, "PSH"), (4, "RST"), (2, "SYN"), (1, "FIN")]
 
 
-def flagnames(x):
+def flagnames(x: int) -> str:
     return "+".join(n for b, n in FLN if x & b) or "none"
 
 
-def tcp_rows(f, o=34, rel=None, offl=False):
+def tcp_rows(f: bytes, o: int = 34) -> tuple[list[Row], int]:
     t = f[o:]
     sp, dp, seq, ack = struct.unpack("!HHII", t[:12])
     off = t[12] >> 4

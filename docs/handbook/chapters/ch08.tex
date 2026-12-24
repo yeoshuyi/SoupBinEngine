@@ -536,8 +536,8 @@ They are asynchronous to the \qty{100}{MHz} system clock and to the transceivers
 What crosses is synchronised with \sig{bsp\_sync\_bit}, \module{cdc\_hold\_bus} or Gray-coded pointers, and bounded in \file{constraints/nic\_core.xdc} (\cref{ch:verif}).
 
 The routed build \texttt{nic\_pcie\_sync1\_byp\_flows16} (the PCIe NIC with 16 flows) closed timing (\file{build/hw/nic\_pcie\_sync1\_byp\_flows16/timing\_summary.rpt}).
-Worst negative slack over all constraints was \qty{0.128}{ns}, worst hold slack \qty{0.010}{ns}, with no failing endpoints.
-In the \qty{250}{MHz} \sig{host\_clk} group the worst setup slack was \qty{0.268}{ns} and the worst hold slack \qty{0.011}{ns}.
+Worst negative slack over all constraints was \qty{0.203}{ns}, worst hold slack \qty{0.010}{ns}, with no failing endpoints.
+In the \qty{250}{MHz} \sig{host\_clk} group the worst setup slack was \qty{0.203}{ns} and the worst hold slack \qty{0.010}{ns}.
 
 The PCIe build is much bigger than the JTAG build of the same NIC (\file{utilization.rpt} of the two builds):
 
@@ -549,8 +549,8 @@ The PCIe build is much bigger than the JTAG build of the same NIC (\file{utiliza
 \toprule
 Resource & JTAG (\texttt{top\_nic}) & PCIe (\texttt{top\_nic\_pcie}) \\
 \midrule
-CLB LUTs & 23,093 (14.19\,\%) & 43,594 (26.79\,\%) \\
-CLB registers & 21,944 (6.74\,\%) & 44,002 (13.52\,\%) \\
+CLB LUTs & 23,093 (14.19\,\%) & 43,959 (27.02\,\%) \\
+CLB registers & 21,944 (6.74\,\%) & 45,623 (14.02\,\%) \\
 Block RAM tiles & 116.5 (32.36\,\%) & 171 (47.50\,\%) \\
 GTY channels & 2 & 10 \\
 \bottomrule
@@ -573,9 +573,9 @@ Everything that crosses from the host's domain is a clock-domain crossing that h
 \end{itemize}
 
 \begin{sloppypar}
-The CDC report of the PCIe build lists 2068 one-bit synchronisers with \texttt{ASYNC\_REG}, 17 asynchronous reset synchronisers, and 464 waived endpoints (\file{build/hw/nic\_pcie\_sync1\_byp\_flows16/cdc.rpt}).
-It also carries 1017 ``clock-enable controlled CDC'' warnings: a bus sampled by a register whose enable comes from a synchronised signal, so that it is sampled only while it holds still.
-By destination, 382 are in the MAC's receive crossing, 202 in the ring header RAMs, 161 on the command and result buses of \module{cdc\_cmd} (\cref{sec:t2t-host}), 128 in the receive stamp registers and 144 inside the XDMA IP.
+The CDC report of the PCIe build lists 2072 one-bit synchronisers with \texttt{ASYNC\_REG}, 17 asynchronous reset synchronisers, and 464 waived endpoints (\file{build/hw/nic\_pcie\_sync1\_byp\_flows16/cdc.rpt}).
+It also carries 1533 ``clock-enable controlled CDC'' warnings: a bus sampled by a register whose enable comes from a synchronised signal, so that it is sampled only while it holds still.
+By destination, 512 are in the port statistics snapshot (\module{cdc\_snapshot}), 382 in the MAC's receive crossing, 202 in the ring header RAMs, 165 on the command and result buses of \module{cdc\_cmd} (\cref{sec:t2t-host}), 128 in the receive stamp registers and 144 inside the XDMA IP.
 \end{sloppypar}
 
 \section{Software on PCIe: \texttt{XdmaBus} and the BSP library}\label{sec:host-xdmabus}
@@ -979,9 +979,9 @@ Channels & 1 H2C, 1 C2H & \file{xdma\_nic.tcl} \\
 Device ID, class & \hex{10EE}:\hex{9038}, 05/80/00 & \file{xdma\_nic.tcl} \\
 Link in the BSP's host & 8 GT/s, x4 & \file{pcie\_bringup.md} \\
 DMA threshold & 16 words, below 512 KiB, in a ring window & \file{xdma.py} \\
-PCIe NIC, WNS / WHS & \qty{0.128}{ns} / \qty{0.010}{ns} & \file{timing\_summary.rpt} \\
-PCIe NIC, \sig{host\_clk} WNS & \qty{0.268}{ns} & \file{timing\_summary.rpt} \\
-PCIe NIC, LUTs & 43,594 (26.79\,\%) & \file{utilization.rpt} \\
+PCIe NIC, WNS / WHS & \qty{0.203}{ns} / \qty{0.010}{ns} & \file{timing\_summary.rpt} \\
+PCIe NIC, \sig{host\_clk} WNS & \qty{0.203}{ns} & \file{timing\_summary.rpt} \\
+PCIe NIC, LUTs & 43,959 (27.02\,\%) & \file{utilization.rpt} \\
 BSP DMA benchmark & 2635.4 and \qty{2349.7}{MB/s} & \file{pcie\_host\_dma.log} \\
 JTAG throughput & about \qty{5}{ms} per 32-bit word, under \qty{1}{KB/s} & \file{docs/host.md} \\
 JTAG host clock & \qty{100}{MHz} & \file{docs/nic.md} \\

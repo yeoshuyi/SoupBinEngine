@@ -1,16 +1,19 @@
+"""Write data/ch11-{feed0,feed1,feed3,dir,counts}.tex, ch11-tl.dat and ch11-tl2.dat: the feed tables and the traffic counts and timelines."""
+
 import struct
 from collections import Counter, defaultdict
-from itertools import pairwise
 
 from cap import parse, recs
-from common import F, frame_end, l4pay, msg_rows, num, rel, w
-from lib import OUT, cks, eth_rows, ip_rows, table
+from common import F, frame_end, l4pay, msg_rows, rel, w
+from lib import OUT, Row, cks, eth_rows, ip_rows, table
 
-from sw.proto import moldudp64
 from sw.proto.fields.sgx_titan_itch import PROTOCOL as IP_
 
+# A MoldUDP64 message block has no value of its own: it is expanded into field rows.
+MoldRow = tuple[int, int, str, str | None]
 
-def udp_rows(i):
+
+def udp_rows(i: int) -> list[Row]:
     f = F(i)
     u = f[34:]
     ln = int.from_bytes(u[4:6], "big")
@@ -31,10 +34,10 @@ def udp_rows(i):
     ]
 
 
-def mold_rows(i):
+def mold_rows(i: int) -> list[MoldRow]:
     f = F(i)
     m = f[42 : frame_end(i)]
-    rows = [
+    rows: list[MoldRow] = [
         (42, 10, "Session", f'"{m[:10].decode().rstrip()}"'),
         (52, 8, "Sequence number", "{:d}".format(int.from_bytes(m[10:18], "big"))),
         (60, 2, "Message count", "{:d}".format(int.from_bytes(m[18:20], "big"))),
@@ -54,20 +57,19 @@ def mold_rows(i):
     return rows
 
 
-def feed_table(i, caption, label, expand=()):
+def feed_table(i: int, caption: str, label: str) -> str:
     f = F(i)
     rows = eth_rows(f) + ip_rows(f) + udp_rows(i)
     mr = mold_rows(i)
-    out = []
-    for r in mr:
-        if r[3] is None:
-            body = f[r[0] : r[0] + r[1]]
+    out: list[Row] = []
+    for off, n, field, val in mr:
+        if val is None:
+            body = f[off : off + n]
             name = IP_.by_type(chr(body[0])).name
             # expand by sub-rows
-            sr = msg_rows(r[0], body, IP_, name)
-            out += sr
+            out += msg_rows(off, body, IP_, name)
         else:
-            out.append(r)
+            out.append((off, n, field, val))
     return table(f, rows + out, caption, label)
 
 
@@ -85,22 +87,20 @@ w(
 )
 # snapshot datagram: summary only
 f = F(0)
-rows = eth_rows(f) + ip_rows(f) + udp_rows(0) + mold_rows(0)
+rows: list[MoldRow] = [*eth_rows(f), *ip_rows(f), *udp_rows(0), *mold_rows(0)]
 # first message full: seconds, system event; directory summarized
-sub = []
-for r in rows:
-    if r[3] is None and r[1] in (130, 29):
-        sub.append((r[0], r[1], r[2], "see text"))
-    elif r[3] is None:
-        body = f[r[0] : r[0] + r[1]]
-        sub += msg_rows(r[0], body, IP_, IP_.by_type(chr(body[0])).name)
+sub: list[Row] = []
+for off, n, field, val in rows:
+    if val is None and n in (130, 29):
+        sub.append((off, n, field, "see text"))
+    elif val is None:
+        body = f[off : off + n]
+        sub += msg_rows(off, body, IP_, IP_.by_type(chr(body[0])).name)
     else:
-        sub.append(r)
+        sub.append((off, n, field, val))
 w("feed0", table(f, sub, "The first feed datagram: session start (frame 0).", "tab:cap-feed0"))
 # R directory message rows for the text (frame 0, first R)
 mm = f[62:]
-n = int.from_bytes(mm[:2], "big")
-k = 0
 o = 62
 msgs = []
 while mm:
@@ -118,34 +118,10 @@ w(
         "tab:cap-dir",
     ),
 )
-# stats
-feeds = [i for i in range(len(recs)) if parse(F(i)).get("dp") == 31001]
-num("feeds", len(feeds))
-sz = Counter(len(F(i)) for i in feeds)
-num("sizes", sorted(sz.items()))
-gaps = [(recs[b].time_ns - recs[a].time_ns) / 1e6 for a, b in pairwise(feeds)]
-num("feed gap ms min/max/median", min(gaps), max(gaps), sorted(gaps)[len(gaps) // 2])
-seqs = []
-tot = 0
-types = Counter()
-for i in feeds:
-    p = moldudp64.Packet.decode(F(i)[42 : frame_end(i)])
-    tot += len(p.messages)
-    for m in p.messages:
-        types[chr(m[0])] += 1
-    seqs.append((p.sequence, len(p.messages)))
-contig = all(a[0] + a[1] == b[0] for a, b in pairwise(seqs))
-num("msgs", tot, "last seq", seqs[-1], "contiguous", contig, types)
-num("feed ip", F(1)[14:34].hex(), "udp", F(1)[34:42].hex(), "ipcks ok", cks(F(1)[14:34]) == 0xFFFF)
-fin = [i for i in feeds if i >= 1124]
-num("final-run feeds", len(fin), "in 0..", rel(fin[0]), rel(fin[-1]))
-# udp checksum field of feed
-for i in (0, 1, 3):
-    print(i, udp_rows(i)[3])
 
 
 # ---- counts table
-def classify(i):
+def classify(i: int) -> str:
     f = F(i)
     d = parse(f)
     k = d["kind"]
@@ -176,7 +152,7 @@ def classify(i):
     return f"TCP data ({who})"
 
 
-def tally(lo, hi):
+def tally(lo: int, hi: int) -> dict[str, list[int]]:
     c = defaultdict(list)
     for i in range(lo, hi):
         c[classify(i)].append(len(F(i)))
@@ -213,26 +189,23 @@ L = [
 ]
 
 
-def cell(c, k):
+def cell(c: dict[str, list[int]], k: str) -> tuple[str, str, str]:
     v = c.get(k)
     return (str(len(v)), str(min(v)), str(max(v))) if v else ("0", "--", "--")
 
 
 ta = tb = 0
 for k in order:
-    a = cell(allc, k)
-    b = cell(lastc, k)
-    ta += int(a[0])
-    tb += int(b[0])
-    L.append("{} & {} & {} & {} & {} & {} & {} \\\\".format(k, *a, *b))
+    ca = cell(allc, k)
+    cb = cell(lastc, k)
+    ta += int(ca[0])
+    tb += int(cb[0])
+    L.append("{} & {} & {} & {} & {} & {} & {} \\\\".format(k, *ca, *cb))
 L.append(rf"\midrule Total & {ta:d} & & & {tb:d} & & \\")
 L.append(r"\bottomrule\end{tabular}")
 w("counts", "\n".join(L))
-num("total", ta, tb)
-# bytes per type
-num("bytes all", sum(len(F(i)) for i in range(len(recs))), "feed", sum(len(F(i)) for i in feeds))
 # ---- timeline data
-bins = defaultdict(lambda: Counter())
+bins: defaultdict[int, Counter[str]] = defaultdict(Counter)
 for i in range(len(recs)):
     d = parse(F(i))
     t = rel(i)
@@ -251,7 +224,7 @@ with open(OUT + "ch11-tl.dat", "w") as fh:
             )
         )
 # 0.5 s bins in the last run
-b2 = defaultdict(Counter)
+b2: defaultdict[int, Counter[str]] = defaultdict(Counter)
 for i in range(1124, len(recs)):
     d = parse(F(i))
     t = rel(i) - rel(1124)
@@ -283,66 +256,3 @@ with open(OUT + "ch11-tl2.dat", "w") as fh:
             for b in range(n2)
         )
     )
-num(
-    "last frame rel to T0",
-    rel(len(recs) - 1),
-    "run6 start",
-    rel(1124),
-    "span of last run",
-    rel(len(recs) - 1) - rel(1124),
-)
-for a in (109, 568, 603, 865, 898, 992, 1124):
-    num("run start", a, rel(a))
-
-cardf = [i for i in range(1124, len(recs)) if F(i)[6:12] == bytes.fromhex("025342450002")]
-g = [(recs[b].time_ns - recs[a].time_ns) / 1e6 for a, b in pairwise(cardf)]
-g2 = sorted(x for x in g if x > 1)
-num(
-    "card frames",
-    len(cardf),
-    "gaps>1ms n",
-    len(g2),
-    "median",
-    g2[len(g2) // 2],
-    "min",
-    g2[0],
-    "max",
-    g2[-1],
-    "mean",
-    sum(g2) / len(g2),
-)
-# icmp card-sent request spacing
-num(
-    "icmp card req gaps ms",
-    [(recs[b].time_ns - recs[a].time_ns) / 1e6 for a, b in ((1126, 1128), (1128, 1130))],
-)
-num(
-    "icmp exch req gaps ms",
-    [(recs[b].time_ns - recs[a].time_ns) / 1e6 for a, b in ((1134, 1136), (1136, 1138))],
-)
-num(
-    "ping replies",
-    [
-        (recs[b].time_ns - recs[a].time_ns) / 1e6
-        for a, b in ((1134, 1135), (1136, 1137), (1138, 1139))
-    ],
-)
-num(
-    "card ping rtts us",
-    [
-        (recs[b].time_ns - recs[a].time_ns) / 1e3
-        for a, b in ((1126, 1127), (1128, 1129), (1130, 1131))
-    ],
-)
-num(
-    "1006..1009",
-    rel(1143) - rel(1140),
-    "handshake total ms",
-    (recs[1142].time_ns - recs[1140].time_ns) / 1e6,
-)
-num("fin seq", [(i, rel(i) - rel(1124)) for i in (1222, 1224, 1225, 1226, 1227, 1228, 1229, 1230)])
-num(
-    "frames after 660.3",
-    [(i, round(rel(i) - rel(1124), 3), parse(F(i))["kind"]) for i in range(1090, len(recs))][:8],
-)
-num("frame1016..: 1147->1014 ms", (recs[1014].time_ns - recs[1147].time_ns) / 1e6)

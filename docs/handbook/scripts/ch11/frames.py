@@ -1,3 +1,5 @@
+"""Write data/ch11-{runs,arp1-4,icmp1-4,syn,synack,ack3,login,accepted,ord-host,ord-card,stampcmp,acc,canc,cancd,hbs,hbc,logout}.tex, the capture tables of the TCP session."""
+
 import struct
 from collections import Counter
 
@@ -7,7 +9,6 @@ from common import (
     frame_end,
     l4pay,
     msg_rows,
-    num,
     pad_row,
     rel,
     soup_rows,
@@ -15,7 +16,7 @@ from common import (
     val_alpha,
     w,
 )
-from lib import R, cks, eth_rows, ip_rows, macv, table, tcp_rows
+from lib import R, Row, cks, eth_rows, ip_rows, macv, table, tcp_rows
 
 from sw.proto.fields.sgx_titan_ouch import PROTOCOL as OP
 from sw.proto.fields.soupbintcp import PROTOCOL as SP
@@ -28,7 +29,7 @@ L = [
     r"\toprule Run & Start (s) & First frame & ARP & ICMP & TCP & Feed & Order session \\ \midrule",
 ]
 for k, (a, b) in enumerate(zip(starts, bounds[1:], strict=True), 1):
-    c = Counter()
+    c: Counter[str] = Counter()
     port = None
     syn = 0
     fin = 0
@@ -50,7 +51,7 @@ w("runs", "\n".join(L))
 
 
 # ---------------- ARP
-def arp_rows(i):
+def arp_rows(i: int) -> list[Row]:
     f = F(i)
     rows = eth_rows(f)
     op = int.from_bytes(f[20:22], "big")
@@ -103,16 +104,10 @@ w(
         "tab:cap-arp-crep",
     ),
 )
-num(
-    "arp 1124->1125 us",
-    (recs[1125].time_ns - recs[1124].time_ns) / 1e3,
-    "1132->1133 ms",
-    (recs[1133].time_ns - recs[1132].time_ns) / 1e6,
-)
 
 
 # ---------------- ICMP
-def icmp_rows(i):
+def icmp_rows(i: int) -> list[Row]:
     f = F(i)
     e = frame_end(i)
     ic = f[34:e]
@@ -162,12 +157,6 @@ for i, nm, cap in (
     (1135, "icmp4", "The card host's reply (frame 1135)."),
 ):
     w(nm, table(F(i), icmp_rows(i), cap, "tab:cap-" + nm))
-num(
-    "icmp 1126->1127 us",
-    (recs[1127].time_ns - recs[1126].time_ns) / 1e3,
-    "1134->1135 ms",
-    (recs[1135].time_ns - recs[1134].time_ns) / 1e6,
-)
 # ---------------- TCP handshake
 w(
     "syn",
@@ -193,35 +182,13 @@ w(
         "tab:cap-ack3",
     ),
 )
-num(
-    "syn->synack us",
-    (recs[1141].time_ns - recs[1140].time_ns) / 1e3,
-    "synack->ack ms",
-    (recs[1142].time_ns - recs[1141].time_ns) / 1e6,
-)
 
 
 # ---------------- login
-def soup_msg_rows(i, start=None):
-    f = F(i)
-    p = l4pay(i)
-    body = f[p + 2 : p + 2 + int.from_bytes(f[p : p + 2], "big")]
-    return soup_rows(p, f[p:]), body
-
-
 f = F(1143)
 p = l4pay(1143)
-rows = list(soup_rows(p, f[p:]))
 body = f[p + 2 : p + 2 + int.from_bytes(f[p : p + 2], "big")]
 lr = SP.message("login_request")
-for fl in lr.fields:
-    raw = body[fl.offset : fl.end]
-    v = (
-        val_alpha(raw)
-        if fl.kind.value == "alpha"
-        else f"{fl.decode(body):d} (right-justified, space padded)"
-    )
-    rows.append((p + 2 + fl.offset - 1, fl.size, fl.name, v))
 # the type byte sits at body[0]; fields offsets count from type at 0 so p+2+offset is correct
 rows = soup_rows(p, f[p:]) + [
     (
@@ -268,36 +235,28 @@ w(
     "accepted",
     table(
         f,
-        tcp_all(1145, [])[:0] + eth_rows(f) + ip_rows(f) + tcp_rows(f)[0] + rows,
+        eth_rows(f) + ip_rows(f) + tcp_rows(f)[0] + rows,
         "Login accepted (frame 1145): headers and the first SoupBinTCP packet.",
         "tab:cap-accepted",
     ),
 )
-num(
-    "login 1143->1145 ms",
-    (recs[1145].time_ns - recs[1143].time_ns) / 1e3,
-    "us; 1144 ack us",
-    (recs[1144].time_ns - recs[1143].time_ns) / 1e3,
-)
 
 
 # ---------------- order frames
-def order_rows(i):
+def order_rows(i: int) -> list[Row]:
     f = F(i)
     p = l4pay(i)
     n = int.from_bytes(f[p : p + 2], "big")
     body = f[p + 2 : p + 2 + n]
     rows = soup_rows(p, f[p:])
     rows[-1] = (p + 2, 1, "Packet type", '"U" (unsequenced data)')
-    rows.append((p + 3, 1, None, None))
-    rows.pop()
     ou = body[1:]
     name = {"O": "enter_order", "X": "cancel_order"}[chr(ou[0])]
     rows += msg_rows(p + 3, ou, OP, name)
     return rows
 
 
-def tokfield(i):
+def tokfield(i: int) -> str:
     f = F(i)
     p = l4pay(i)
     return f[p + 4 : p + 18].decode()
@@ -308,7 +267,6 @@ for i, nm, cap in (
     (1173, "ord-card", "Enter Order stamped by the card (frame 1173)."),
 ):
     rows = tcp_all(i, order_rows(i))
-    # fix the OUCH token row
     w(nm, table(F(i), rows, cap, "tab:cap-" + nm))
 # ---------------- stamp comparison
 cmp_rows = []
@@ -349,127 +307,10 @@ for r in cmp_rows:
     )
 L.append(r"\bottomrule\end{tabular}")
 w("stampcmp", "\n".join(L))
-# checksum arithmetic for 1173
-i = 1173
-f = F(i)
-e = frame_end(i)
-ipw = [int.from_bytes(f[14 + k : 16 + k], "big") for k in range(0, 20, 2)]
-ipsum_no = sum(ipw[:5] + ipw[6:])
-L = []
-tot = ipsum_no
-
-
-def fold(t):
-    return (t & 0xFFFF) + (t >> 16)
-
-
-s1 = fold(ipsum_no)
-s1 = fold(s1)
-num(
-    "ip words",
-    [hex(x) for x in ipw],
-    "sum excl cksum",
-    hex(ipsum_no),
-    "folded",
-    hex(s1),
-    "cks",
-    hex(~s1 & 0xFFFF),
-)
-# template for stamping: zero IP ID, seq and ack; the token is the host's own (sent with_token=False)
-tmpl = bytearray(f)
-tmpl[18:20] = b"\0\0"
-tmpl[38:46] = b"\0" * 8
-tmpl[24:26] = b"\0\0"
-tmpl[50:52] = b"\0\0"
-ip_t = ~cks(bytes(tmpl[14:34])) & 0xFFFF
-seg_t = bytes(tmpl[34:e])
-ps = bytes(tmpl[26:34]) + struct.pack("!BBH", 0, 6, len(seg_t))
-tcp_t = ~cks(ps + seg_t) & 0xFFFF
-ipid = struct.unpack("!H", f[18:20])[0]
-
-
-def addw(c, words):
-    t = (~c & 0xFFFF) + sum(words)
-    while t >> 16:
-        t = (t & 0xFFFF) + (t >> 16)
-    return ~t & 0xFFFF
-
-
-ip_s = addw(ip_t, [ipid])
-seq = struct.unpack("!I", f[38:42])[0]
-ack = struct.unpack("!I", f[42:46])[0]
-tokw = [int.from_bytes(f[58 + k : 60 + k], "big") for k in range(0, 14, 2)]
-twords = [seq >> 16, seq & 0xFFFF, ack >> 16, ack & 0xFFFF]
-tcp_s = addw(tcp_t, twords)
-num(
-    "template ip cks",
-    hex(ip_t),
-    "stamped via add",
-    hex(ip_s),
-    "actual",
-    hex(struct.unpack("!H", f[24:26])[0]),
-)
-num(
-    "template tcp cks",
-    hex(tcp_t),
-    "sum added",
-    hex(sum(twords)),
-    "stamped via add",
-    hex(tcp_s),
-    "actual",
-    hex(struct.unpack("!H", f[50:52])[0]),
-)
-num("tokw", [hex(x) for x in tokw], "seq", hex(seq), "ack", hex(ack), "ipid", hex(ipid))
-# full-sum arithmetic for TCP
-seg = f[34:e]
-pseudo = f[26:34] + struct.pack("!BBH", 0, 6, len(seg))
-ph = sum(int.from_bytes(pseudo[k : k + 2], "big") for k in range(0, 12, 2))
-hdr = seg[:20]
-hw = sum(int.from_bytes(hdr[k : k + 2], "big") for k in range(0, 20, 2) if k != 16)
-pw = seg[20:]
-pw += b"\0" * (len(pw) % 2)
-pws = sum(int.from_bytes(pw[k : k + 2], "big") for k in range(0, len(pw), 2))
-tot = ph + hw + pws
-num(
-    "pseudo",
-    hex(ph),
-    "hdr",
-    hex(hw),
-    "payload",
-    hex(pws),
-    "total",
-    hex(tot),
-    "fold",
-    hex(fold(fold(tot))),
-    "cks",
-    hex(~fold(fold(tot)) & 0xFFFF),
-    "seglen",
-    len(seg),
-)
-# timings
-num(
-    "orders: 1156 at",
-    rel(1156),
-    "1158 reply",
-    rel(1158),
-    "gap us",
-    (recs[1158].time_ns - recs[1156].time_ns) / 1e3,
-)
-num(
-    "stamped order gaps ms",
-    [(recs[b].time_ns - recs[a].time_ns) / 1e6 for a, b in ((1169, 1173), (1173, 1176))],
-)
-num(
-    "exch reply to stamped us",
-    [
-        (recs[b].time_ns - recs[a].time_ns) / 1e3
-        for a, b in ((1169, 1171), (1173, 1174), (1176, 1177))
-    ],
-)
 
 
 # replies
-def reply_rows(i, kind):
+def reply_rows(i: int, kind: str) -> list[Row]:
     f = F(i)
     p = l4pay(i)
     n = int.from_bytes(f[p : p + 2], "big")
@@ -509,10 +350,9 @@ w(
         "tab:cap-cancd",
     ),
 )
-num("cancel->canceled us", (recs[1202].time_ns - recs[1201].time_ns) / 1e3)
 
 
-def hb_rows(i):
+def hb_rows(i: int) -> list[Row]:
     f = F(i)
     p = l4pay(i)
     typ = chr(f[p + 2])
@@ -530,21 +370,3 @@ for i, nm, cap in (
     (1224, "logout", "Logout request (frame 1224)."),
 ):
     w(nm, table(F(i), tcp_all(i, hb_rows(i)), cap, "tab:cap-" + nm))
-hbs = [
-    i
-    for i in range(1124, len(recs))
-    if parse(F(i))["kind"] == "TCP"
-    and parse(F(i))["sp"] == 4000
-    and frame_end(i) - l4pay(i) == 3
-    and F(i)[l4pay(i) + 2] == 0x48
-]
-hbc = [
-    i
-    for i in range(1124, len(recs))
-    if parse(F(i))["kind"] == "TCP"
-    and parse(F(i))["sp"] == 45221
-    and F(i)[l4pay(i) + 2 : l4pay(i) + 3] == b"R"
-    and frame_end(i) - l4pay(i) == 3
-]
-num("hb server", [(i, round(rel(i) - rel(1124), 3)) for i in hbs])
-num("hb client", [(i, round(rel(i) - rel(1124), 3)) for i in hbc])

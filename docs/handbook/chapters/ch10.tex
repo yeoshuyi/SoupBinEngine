@@ -771,16 +771,16 @@ The percentages are of the XCKU3P's 162\,720 LUTs, 325\,440 flip-flops and 360 b
     \texttt{eth\_\allowbreak ll\_\allowbreak sync2} & 0.253 & 0.016 & 0.514 & 10\,944 & 8\,026 & 4.5 \\
     \texttt{eth\_\allowbreak ll\_\allowbreak sync2\_\allowbreak byp} & 0.213 & 0.014 & 0.514 & 11\,166 & 8\,100 & 4.5 \\
     \texttt{nic\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 0.221 & 0.016 & 0.514 & 23\,093 & 21\,944 & 116.5 \\
-    \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 0.128 & 0.010 & 0.000 & 43\,594 & 44\,002 & 171 \\
+    \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 0.203 & 0.010 & 0.000 & 43\,959 & 45\,623 & 171 \\
     \bottomrule
   \end{tabular}
 
   \medskip
-  Share of the device: JTAG NIC 14.2\,\% of LUTs, 6.7\,\% of flip-flops, 32.4\,\% of block RAM; PCIe NIC 26.8\,\%, 13.5\,\% and 47.5\,\%.
+  Share of the device: JTAG NIC 14.2\,\% of LUTs, 6.7\,\% of flip-flops, 32.4\,\% of block RAM; PCIe NIC 27.0\,\%, 14.0\,\% and 47.5\,\%.
 \end{table}
 
 Three observations follow from the table.
-First, every design meets timing at the 6.206 ns line clock with positive slack, but the margin is small: 0.128 ns for the PCIe top and 0.135 ns for the bring-up design with buffers bypassed and one flop.
+First, every design meets timing at the 6.206 ns line clock with positive slack, but the margin is small: 0.135 ns for the bring-up design with buffers bypassed and one flop and 0.203 ns for the PCIe top.
 Second, the WPWS of 0.000 ns in the PCIe design comes with zero failing endpoints, so the pulse-width requirement is met with no margin on at least one clock pin.
 The report summary does not say which pin, and it was not investigated.
 Third, the NIC with PCIe uses nearly twice the logic and 1.5 times the block RAM of the JTAG NIC.
@@ -800,10 +800,10 @@ The columns are the JTAG NIC (\texttt{nic}), the PCIe NIC (\texttt{pcie}), and t
     \toprule
     Rule and severity & \texttt{nic} & \texttt{pcie} & \texttt{eth\_\allowbreak ll\_\allowbreak sync1\_\allowbreak byp} & \texttt{eth\_\allowbreak ll\_\allowbreak sync2} \\
     \midrule
-    CDC-3 info & 2004 & 2068 & 392 & 388 \\
+    CDC-3 info & 2004 & 2072 & 392 & 388 \\
     CDC-6 warning & 14 & 14 & 12 & 16 \\
     CDC-9 info & 5 & 17 & 5 & 4 \\
-    CDC-15 warning & 1390 & 1017 & 572 & 572 \\
+    CDC-15 warning & 1390 & 1533 & 572 & 572 \\
     CDC-1 critical & 0 & 0 & 2 & 0 \\
     CDC-4 critical & 0 & 0 & 4 & 0 \\
     Waived CDC-1 & 464 & 464 & 372 & 372 \\
@@ -838,7 +838,7 @@ The CDC-15 warnings are mostly in the port logic (\texttt{nic\_i/g\_port}) and w
     Variant & Rows & Requirements (ns) & Smallest slack (ns) \\
     \midrule
     \texttt{nic\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 32 & 4.0, 5.0, 10.0 & 2.549 \\
-    \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 18 & 4.0, 5.0 & 2.979 \\
+    \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 20 & 4.0, 5.0 & 2.934 \\
     \texttt{eth\_\allowbreak ll\_\allowbreak sync1\_\allowbreak byp} & 24 & 5.0, 10.0 & 4.208 \\
     \bottomrule
   \end{tabular}
@@ -870,14 +870,14 @@ The word ``none'' marks a report without a summary line.
     \texttt{eth\_\allowbreak ll\_\allowbreak sync2} & 807 & $2.68\times10^{37}$ & 7.923 & $1.29\times10^{54}$ \\
     \texttt{eth\_\allowbreak ll\_\allowbreak sync2\_\allowbreak byp} & 819 & $9.44\times10^{37}$ & none & none \\
     \texttt{nic\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 2366 & $1.37\times10^{57}$ & 3.558 & $7.02\times10^{16}$ \\
-    \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 2497 & $1.12\times10^{32}$ & 3.488 & $1.79\times10^{16}$ \\
+    \texttt{nic\_\allowbreak pcie\_\allowbreak sync1\_\allowbreak byp\_\allowbreak flows16} & 2501 & $1.39\times10^{33}$ & 3.458 & $1.59\times10^{16}$ \\
     \bottomrule
   \end{tabular}
 \end{table}
 
 The one-flop receive pointers of both NIC builds have a worst settling time of about 3.5 ns, which gives an MTBF of $10^{16}$ years and more, against the requirement of 1000 years.
 The 3.2 ns bound on the post-flop path is what produces this.
-Vivado's own figure for the PCIe NIC is lower than for the JTAG NIC ($10^{32}$ against $10^{57}$ years).
+Vivado's own figure for the PCIe NIC is lower than for the JTAG NIC ($10^{33}$ against $10^{57}$ years).
 Its \file{mtbf.rpt} was written from the placed design, not the routed one (the report header says \texttt{Design State : Fully Placed}), so it uses estimated rather than routed delays; whether that explains the whole difference was not investigated.
 Both figures are far above any requirement.
 

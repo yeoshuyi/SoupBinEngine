@@ -1,3 +1,5 @@
+"""Assemble chapters/ch06.tex from ch06.tmpl and figures/ from figsrc/."""
+
 import re
 from pathlib import Path
 
@@ -7,7 +9,7 @@ here = Path(__file__).parent
 
 
 def fix_us(text: str) -> str:
-    def sub(m):
+    def sub(m: re.Match[str]) -> str:
         arg = re.sub(r"(?<!\\)_", r"\\_", m.group(2))
         arg = arg.replace("\\_\\allowbreak{}", "\\_").replace("\\_", "\\_\\allowbreak{}")
         arg = arg.replace("/", "/\\allowbreak{}")

@@ -1,9 +1,11 @@
+"""Write data/ch11-dump1143.tex and data/ch11-dump1173.tex, hex dumps of two frames."""
+
 from cap import DATA, recs
 
 OUT = str(DATA) + "/"
 
 
-def dump(i, cap, label, fn):
+def dump(i: int, cap: str, label: str, fn: str) -> None:
     f = recs[i].frame
     L = [
         f"\\begin{{lstlisting}}[caption={{{cap}}},label={label},basicstyle=\\ttfamily\\scriptsize]"
@@ -30,4 +32,3 @@ dump(
     "dump1173",
 )
 dump(1143, "The login request, frame 1143 (103 bytes).", "lst:cap-dump1143", "dump1143")
-print(len(recs[1173].frame), len(recs[1143].frame))

@@ -2,6 +2,7 @@
 
 import sys
 from pathlib import Path
+from typing import Any
 
 root = Path(__file__).resolve().parents[3]  # the repository
 sys.path.insert(0, str(root))
@@ -29,9 +30,9 @@ def esc(s: str) -> str:
     return s
 
 
-def units(m):
+def units(m: Any) -> list[tuple[str, int, int, str]]:
     """(name, offset, size, kind) pieces of the message, type byte first."""
-    items = []
+    items: list[tuple[str, int, int, str]] = []
     if m.type is not None:
         items.append(("type", 0, 1, "char"))
     for f in m.fields:
@@ -39,7 +40,7 @@ def units(m):
     return items
 
 
-def table(key: str, m, caption: str) -> str:
+def table(key: str, m: Any, caption: str) -> str:
     rows = []
     if m.type is not None:
         rows.append(f"0 & 1 & char & type & \\texttt{{'{m.type}'}} \\\\")
@@ -74,7 +75,7 @@ def label(name: str, width: int) -> str:
     return "\\footnotesize " + esc(name.replace("_", " "))
 
 
-def diagram(m, per_row: int = 8) -> str:
+def diagram(m: Any, per_row: int = 8) -> str:
     cells = []  # (row, col, width, text)
     for name, off, size, _kind in units(m):
         pos, left = off, size

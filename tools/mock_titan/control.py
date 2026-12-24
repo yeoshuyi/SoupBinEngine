@@ -11,6 +11,7 @@ Each request is one JSON object on a line with a `cmd`; each answer is one line,
 | `cancel` | `token` | Cancels a manual order by the token `order` gave |
 | `mid` | `order_book_id`, `price` | Where the bots centre their orders |
 | `poll` | `fills`?, `frames`?, `depth`? | Books, bots, fills and wire frames after the cursors |
+| `feed` | `from`, `max_bytes`? | The feed's messages already sent, from sequence number `from` |
 | `tap` | | The TAP device's file descriptor, passed with the answer (`--tap`) |
 | `stop` | | Ends the daemon after answering |
 
@@ -266,6 +267,11 @@ class ControlServer:
                 _int(r, "frames", 0, 2**63 - 1) if "frames" in r else 0,
                 _int(r, "depth", *DEPTH) if "depth" in r else 5,
             )
+        if cmd == "feed":
+            return self.feed(
+                _int(r, "from", 1, 2**63 - 1),
+                _int(r, "max_bytes", 1, FRAME_BYTES) if "max_bytes" in r else FRAME_BYTES,
+            )
         if cmd == "tap":
             if self.tap is None:
                 raise ControlError("this daemon has no TAP device (--tap)")
@@ -311,6 +317,20 @@ class ControlServer:
             out["capture_errors"] = self.capture.errors
             out["capture_truncated"] = self.capture.truncated
         return out
+
+    def feed(self, first: int, max_bytes: int) -> dict[str, object]:
+        """As a retransmission server answers: the messages sent from `first` on, up to
+        `max_bytes` of them (at least one), for a host that joins after the start."""
+        publisher = self.kx.exchange.publisher
+        sent = publisher.history[first - 1 : publisher.next_sequence - 1]
+        out: list[str] = []
+        size = 0
+        for m in sent:
+            if out and size + len(m) > max_bytes:
+                break
+            out.append(m.hex())
+            size += len(m)
+        return {"session": publisher.session, "first": first, "messages": out}
 
     def status(self) -> dict[str, object]:
         ex = self.kx.exchange

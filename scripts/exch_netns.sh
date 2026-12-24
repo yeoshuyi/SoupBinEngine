@@ -7,11 +7,12 @@
 # up moves IFACE (ens16f0, a TAP, or a veth end) into the namespace and gives it the exchange's
 # address and a route for the feed's multicast group. IPv6 is switched off, so nothing but the
 # lab's traffic goes out, and rx-all must be off: a kernel that took bad-FCS frames would execute
-# an order the card poisoned. down deletes the namespace, which hands a physical interface back
-# to the root namespace and deletes a veth pair.
+# an order the card poisoned. up refuses the interface that carries the default route. down
+# deletes the namespace, which hands a physical interface back to the root namespace and deletes a
+# veth pair; it refuses while anything still runs in there.
 #
 # Run it as root. The defaults are the lab profile's: namespace exch, 10.10.0.1/24, 239.1.1.1.
-set -euo pipefail
+set -Eeuo pipefail # -E: the ERR trap below covers failures inside functions too
 
 ns=exch
 addr=10.10.0.1/24
@@ -52,7 +53,7 @@ rx_all_off() {
 	# bad-FCS frames on it anyway.
 	command -v ethtool >/dev/null || return 0
 	local state
-	state=$(in_ns ethtool -k "$iface" 2>/dev/null | awk '$1 == "rx-all:" {print $2}')
+	state=$(in_ns ethtool -k "$iface" 2>/dev/null | awk '$1 == "rx-all:" {print $2}') || true
 	[[ -z $state ]] && return 0
 	[[ $state == off ]] || in_ns ethtool -K "$iface" rx-all off
 	state=$(in_ns ethtool -k "$iface" | awk '$1 == "rx-all:" {print $2}')
@@ -65,6 +66,10 @@ rx_all_off() {
 case $cmd in
 up)
 	ip link show "$iface" >/dev/null
+	if ip route show default | grep -qw "dev $iface"; then
+		echo "exch_netns: $iface carries the default route; not moving it" >&2
+		exit 1
+	fi
 	ip netns add "$ns"
 	trap 'ip netns del "$ns"' ERR # leave nothing half set up
 	ip link set "$iface" netns "$ns"
@@ -79,6 +84,11 @@ up)
 	echo "exch_netns: $iface in $ns at $addr, feed $group"
 	;;
 down)
+	# a namespace with processes in it outlives its name, and keeps the interface with it
+	if [[ -n $(ip netns pids "$ns") ]]; then
+		echo "exch_netns: stop what runs in $ns first (pids $(ip netns pids "$ns" | xargs))" >&2
+		exit 1
+	fi
 	ip netns del "$ns"
 	echo "exch_netns: $ns removed"
 	;;

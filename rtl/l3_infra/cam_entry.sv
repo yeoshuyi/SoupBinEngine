@@ -47,7 +47,7 @@ module cam_entry (
         end
         if (rst) begin
             match <= 1'b0;
-            seen  <= '0;  // an ID cut by a reset never completes without a new in_first
+            seen  <= '0;  // an ID cut by a reset needs all four bytes again to match
         end
     end
 

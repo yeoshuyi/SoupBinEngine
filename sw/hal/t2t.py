@@ -222,7 +222,7 @@ def word(register: str, **fields: int) -> int:
     return out
 
 
-def cam_conflicts(entries: Sequence[CamEntry | None], type_masks: Sequence[int], rows: int) -> None:
+def check_cam(entries: Sequence[CamEntry | None], type_masks: Sequence[int], rows: int) -> None:
     """Raise T2tError if the image does not fit `rows`, or if a later valid entry for a book
     takes a message type an earlier one takes: the card fires the first, so it never would."""
     if len(entries) > rows or len(type_masks) != len(entries):
@@ -279,7 +279,7 @@ class T2t:
         valid entry for a book whose rule takes the message's type, so a later entry for the same
         book that takes one of the same types could never fire on it: such an image is refused
         before any row is written."""
-        cam_conflicts(entries, type_masks, self.cam_entries)
+        check_cam(entries, type_masks, self.cam_entries)
         for row in range(self.cam_entries):
             e = entries[row] if row < len(entries) else None
             self.write_row(Table.CAM, row, e.words() if e else [0, 0])

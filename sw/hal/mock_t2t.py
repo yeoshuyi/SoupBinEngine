@@ -158,7 +158,9 @@ class Bucket:
             self.level, self.stamp, self.wait = burst, now, period
             return self.level
         self.level = min(self.level, burst)  # a lower burst drops tokens at once
-        while self.level < burst and self.wait and now - self.stamp >= self.wait:
+        if self.level < burst and self.wait == 0:  # the period was off: a token is due at once
+            self.level, self.stamp, self.wait = self.level + 1, now, period
+        while self.level < burst and now - self.stamp >= self.wait:
             self.level += 1
             self.stamp += self.wait
             self.wait = period

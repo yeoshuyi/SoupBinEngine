@@ -319,3 +319,11 @@ def test_a_new_bucket_period_counts_from_the_next_token() -> None:
     bucket.take(5)
     assert bucket.refill(19, 1000, 4) == 3, "taken from full at 15: that wait is under 5"
     assert bucket.refill(20, 1000, 4) == 4
+
+
+def test_a_bucket_turned_on_with_room_gains_at_once() -> None:
+    bucket = Bucket()
+    assert bucket.refill(0, 0, 4) == 4  # no limit: full
+    assert bucket.refill(10, 10, 8) == 5, "turned on with a higher burst: a token at once"
+    assert bucket.refill(19, 10, 8) == 5
+    assert bucket.refill(20, 10, 8) == 6

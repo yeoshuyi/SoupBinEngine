@@ -2,9 +2,9 @@
 
 The module puts `csr_axil` in front of the registers. Every field becomes a port: rw fields are
 outputs, ro fields inputs, w1c fields an output plus a `_set` input, wo fields an output plus one
-`<register>_wr` strobe per register. A register with copies (`count` > 1) gets packed array ports,
-`[count-1:0][width-1:0]`. Unmapped addresses answer SLVERR; writes to read-only registers are
-ignored.
+`<register>_wr` strobe per register (so does a register marked `strobe`). A register with copies
+(`count` > 1) gets packed array ports, `[count-1:0][width-1:0]`. Unmapped addresses answer SLVERR;
+writes to read-only registers are ignored.
 """
 
 from __future__ import annotations

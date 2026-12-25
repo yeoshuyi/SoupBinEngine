@@ -19,7 +19,9 @@ Format (byte offsets; bits are [msb, lsb], or one bit number):
           - {name: value, bits: [31, 0], access: ro}
 
 Access types are those of `sw.hal.csr.Access`. A `const` field may set `param: true` to become a
-module parameter with `reset` as its default.
+module parameter with `reset` as its default. A register may set `strobe: true` to give the RTL a
+`<name>_wr` pulse on every write, as a register with wo fields always has: the logic behind an rw
+register can then tell a write of the same value from no write.
 """
 
 from __future__ import annotations
@@ -36,7 +38,7 @@ from sw.hal.csr import WORD_BITS, WORD_BYTES, Access, Block, Field, Register
 
 _NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 _BLOCK_KEYS = {"block", "description", "address_bits", "registers"}
-_REGISTER_KEYS = {"name", "offset", "count", "stride", "description", "fields"}
+_REGISTER_KEYS = {"name", "offset", "count", "stride", "description", "fields", "strobe"}
 _FIELD_KEYS = {"name", "bits", "access", "reset", "param", "description"}
 # Arguments of `CsrBlock.update(register, index, **fields)`: a field with one of these names, or a
 # Python keyword, could not be passed to it.
@@ -139,7 +141,13 @@ def _register(where: str, data: Any, address_bits: int) -> Register:
     names = [f.name for f in fields]
     if len(set(names)) != len(names):
         raise CsrError(f"{where}: duplicate field names")
-    return Register(name, offset, fields, count, stride, str(data.get("description", "")))
+    strobe = data.get("strobe", False)
+    if not isinstance(strobe, bool):
+        raise CsrError(f"{where}: strobe must be true or false")
+    if strobe and not any(f.access in (Access.RW, Access.W1C, Access.WO) for f in fields):
+        raise CsrError(f"{where}: strobe on a register software cannot write")
+    description = str(data.get("description", ""))
+    return Register(name, offset, fields, count, stride, description, strobe)
 
 
 def parse(data: Any, source: str = "<yaml>") -> Block:

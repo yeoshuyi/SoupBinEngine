@@ -77,7 +77,7 @@
 //        that many cycles: every entry is disarmed and triggers stop until the next kick.
 //        wo    [0]     kick
 //        ro    [8]     expired
-//   0x0d0 hb_timeout: Watchdog timeout in cycles; 0 turns it off.
+//   0x0d0 hb_timeout: Watchdog timeout in cycles; 0 turns it off. A write restarts the count.
 //        rw    [31:0]  value = 0x0
 //   0x0d4 bucket_period: Each flow's token bucket gains a token every this many cycles; 0 turns it
 //        off. At reset, a token every 1/42 s, which with a burst of 8 keeps a flow at or under 50
@@ -197,6 +197,7 @@ module t2t_csr #(
     output logic              hb_wr,
 
     output logic [31:0]       hb_timeout,
+    output logic              hb_timeout_wr,
 
     output logic [31:0]       bucket_period,
 
@@ -601,11 +602,13 @@ module t2t_csr #(
     wire wr_hb_timeout = reg_wr && reg_waddr == 9'h0d0;
 
     always_ff @(posedge clk) begin
+        hb_timeout_wr <= wr_hb_timeout;
         if (wr_hb_timeout) begin
             hb_timeout <= (hb_timeout & ~wmask[31:0]) | wbits[31:0];
         end
         if (rst) begin
             hb_timeout <= 32'h00000000;
+            hb_timeout_wr <= 1'b0;
         end
     end
 

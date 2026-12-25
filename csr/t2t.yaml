@@ -159,7 +159,8 @@ registers:
       - {name: expired, bits: 8, access: ro}
   - name: hb_timeout
     offset: 0xD0
-    description: Watchdog timeout in cycles; 0 turns it off.
+    strobe: true  # a write restarts the count, even of the same value
+    description: Watchdog timeout in cycles; 0 turns it off. A write restarts the count.
     fields:
       - {name: value, bits: [31, 0], access: rw}
   - name: bucket_period

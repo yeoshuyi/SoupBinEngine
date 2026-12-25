@@ -82,6 +82,11 @@ def test_the_self_test_yaml_loads() -> None:
         (_block(registers=[_reg("a", 0, count=2, stride=8), _reg("b", 8)]), "share"),
         (_block(registers=[_reg("a", 0), _reg("a", 4)]), "duplicate register"),
         (_block(registers=[_reg("r", 0, _rw("a", 0), _rw("a", 1))]), "duplicate field"),
+        (_block(registers=[_reg("r", 0, _rw("a", 0), strobe="yes")]), "true or false"),
+        (
+            _block(registers=[_reg("r", 0, {"name": "v", "bits": 0, "access": "ro"}, strobe=True)]),
+            "cannot write",
+        ),
     ],
 )
 def test_parse_rejects(data: dict[str, Any], message: str) -> None:
@@ -167,6 +172,17 @@ def test_sv_declares_ports_parameters_and_decode() -> None:
     assert "wire wr_lane_2 = reg_wr && reg_waddr == 6'h20;" in text
     assert "default: reg_rerr = 1'b1;" in text
     assert all(len(line) <= 100 for line in text.splitlines())
+
+
+def test_a_strobed_register_pulses_on_every_write() -> None:
+    block = parse(_block(registers=[_reg("timeout", 0, _rw("value", [31, 0]), strobe=True)]))
+    assert block.register("timeout").strobe
+    text = gen_sv.generate(block, "demo.yaml")
+    assert "output logic        timeout_wr" in text
+    assert "timeout_wr <= wr_timeout;" in text
+    namespace: dict[str, Any] = {}
+    exec(gen_py.regmap(block, "demo.yaml"), namespace)
+    assert namespace["BLOCK"] == block
 
 
 def test_python_map_round_trips(tmp_path: Path) -> None:

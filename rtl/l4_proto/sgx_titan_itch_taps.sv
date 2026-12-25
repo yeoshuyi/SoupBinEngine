@@ -4,8 +4,7 @@
 //
 // msg_framer finds the messages after the MoldUDP64 header and msg_head gives each one's type byte
 // in its beat; a cycle later it picks the offset set. Messages take three byte_tap_msg in turn, so a
-// message's
-// fields are still read while the next ones start. A tap is re-armed three messages later: with
+// message's fields are still read while the next ones start. A tap is re-armed three messages later: with
 // messages of at least 4 bytes, that type byte is 18 or more bytes on, at least 2 beats, and
 // after the beat with the last tapped byte, so the record it holds is out by then. Three cycles
 // after a frame's last beat every record of the frame is out; a message still waiting then (a
@@ -16,8 +15,10 @@
 // beat from the block they keep, and a new frame's beat in between would replace it.
 // m_valid gives up to two messages a cycle, in stream order, slot 0 first (slot 1 only with slot
 // 0). m_present says which taps the message has (TAP_<NAME> bits); a tap it lacks reads 0.
-// m_state marks an Order Book State message: it disarms the entries armed on its book. lost pulses
-// for a message dropped by msg_head (a third in one beat), dropped for one cut short, and error is
+// m_state marks an Order Book State message that holds its Order Book ID: it disarms the entries
+// armed on that book. lost pulses for a message dropped by msg_head (a third in one beat), dropped
+// for one cut short (or re-armed early by messages under 4 bytes, which only malformed input has;
+// the records left stay in order), and error is
 // msg_framer's (a record past the payload). A frame's verdict is checked downstream: in a frame
 // cut short, a field past its end reads the last beat's unkept lanes, and the bad verdict rejects
 // the frame.
@@ -65,6 +66,14 @@ module sgx_titan_itch_taps
 );
 
     localparam int unsigned SW = $clog2(TAP_SETS);
+
+    // The output ports' widths are the taps' sizes in the YAML.
+    if (TAP_WIDTHS[TAP_ORDER_BOOK_ID] != 4 || TAP_WIDTHS[TAP_SIDE] != 1
+        || TAP_WIDTHS[TAP_QUANTITY] != 8 || TAP_WIDTHS[TAP_PRICE] != 4
+        || TAP_WIDTHS[TAP_TIMESTAMP_NS] != 4 || TAP_WIDTHS[TAP_SECOND] != 4
+        || TAP_WIDTHS[TAP_PRINTABLE] != 1) begin : g_bad_widths
+        $error("sgx_titan_itch_taps: a tap's size no longer matches its port");
+    end
 
     // ------------------------------------------------------------------ messages and type bytes
     logic [1:0]       rec_valid;
@@ -184,7 +193,8 @@ module sgx_titan_itch_taps
             m_timestamp_ns[k]  = val[TAP_TIMESTAMP_NS][31:0];
             m_second[k]        = val[TAP_SECOND][31:0];
             m_printable[k]     = val[TAP_PRINTABLE][7:0];
-            m_state[k]         = m_valid[k] && m_type[k] == ORDER_BOOK_STATE_TYPE;
+            m_state[k]         = m_valid[k] && m_type[k] == ORDER_BOOK_STATE_TYPE
+                                 && m_present[k][TAP_ORDER_BOOK_ID];
         end
     end
 

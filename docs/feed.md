@@ -80,8 +80,9 @@ in the module names an offset.
 3. Three `byte_tap_msg` take the messages in turn and give one record each.
 
 The record has the type, `m_present` (which taps the message has and holds), and the values. A
-tap the message lacks reads 0. `m_state` marks an Order Book State (`O`) message. The trigger
-disarms the CAM entries armed on that book. Up to two records come in a cycle, in stream order.
+tap the message lacks reads 0. `m_state` marks an Order Book State (`O`) message that holds its
+Order Book ID, so a truncated one can't disarm book 0. The trigger disarms the CAM entries armed
+on that book. Up to two records come in a cycle, in stream order.
 
 **Why three taps.** A message's fields are still being read when the next message starts, so one
 tap is not enough. Two are not enough either. Take a Seconds message followed by two more: the

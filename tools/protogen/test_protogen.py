@@ -161,6 +161,12 @@ def test_sv_package_has_the_tap_tables() -> None:
     assert all(len(line) <= 100 for line in text.splitlines())
 
 
+def test_sv_tap_name_clash_is_an_error() -> None:
+    protocol = parse(_proto(taps=[{"name": "offs", "fields": ["a"]}]))
+    with pytest.raises(ProtoError, match=r"TAP_OFFS.*clash"):
+        gen_sv.generate(protocol, "demo.yaml")
+
+
 def test_sv_constant_name_clash_is_an_error() -> None:
     protocol = parse(
         _proto(

@@ -81,6 +81,10 @@ def _tap_lines(protocol: Protocol) -> list[str]:
         ("int unsigned", "TAP_SETS", str(len(rows))),
         *[("int unsigned", f"TAP_{t.name.upper()}", str(i)) for i, t in enumerate(taps)],
     ]
+    names = [n for _, n, _ in consts] + ["TAP_TYPES", "TAP_WIDTHS", "TAP_OFFS"]
+    clashes = sorted({n for n in names if names.count(n) > 1})
+    if clashes:
+        raise ProtoError(f"tap constant name(s) {clashes} clash in the generated package")
     width = max(len(name) for _, name, _ in consts)
     lines += [f"{INDENT}localparam int unsigned {n:<{width}} = {v};" for _, n, v in consts]
     inner = INDENT * 2

@@ -8,7 +8,7 @@ and holds: the values the decoder reads, an Order Book State message marked. A r
 after the beat with the message's last tapped byte, and no sooner than 3 cycles after the beat with
 its type byte. In a frame cut short, a message whose type byte is gone gives nothing, a field in
 the last beat's unkept lanes reads them, and a message with a field past the last beat is dropped
-when the next frame starts.
+three cycles after it.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from tb.l4_proto.test_mold_hdr_tap import HEADER, Bench, now
 from tb.runner import run
 
 TAPS = PROTOCOL.taps
+IDX = {t.name: i for i, t in enumerate(TAPS)}
 TYPED = [m for m in PROTOCOL.messages if m.type is not None]
 UNKNOWN = sorted(set(range(256)) - {ord(m.type) for m in TYPED if m.type})
 PORT = {  # tap name -> output port
@@ -110,7 +111,8 @@ def tapped(data: bytes, whole: bool = True) -> tuple[Rec, int | None]:
         present |= 1 << i
         values.append(raw)
         last = max(last or 0, f.end - 1)
-    return Rec(data[0], present, tuple(values), chr(data[0]) == "O"), last
+    state = chr(data[0]) == "O" and bool(present & 1 << IDX["order_book_id"])
+    return Rec(data[0], present, tuple(values), state), last
 
 
 async def watch(dut: Any, got: list[tuple[int, Rec]], flags: list[str]) -> None:

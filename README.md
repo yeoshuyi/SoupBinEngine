@@ -212,7 +212,7 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 | [exchange_sim.md](docs/exchange_sim.md) | The lab exchange: matching engine, market data, order sessions, other players |
 | [order_session.md](docs/order_session.md) | The host's order sessions: login, hand-off to the card, tokens, order state |
 | [packet.md](docs/packet.md) | Packet helpers for the hot path: parser, framer, taps, checksums, ASCII counter, stamper, template emitter |
-| [feed.md](docs/feed.md) | Feed receive on the card: MoldUDP64 sequence tracking, the ITCH field taps and the decode on the feed port (`top_feed`) |
+| [feed.md](docs/feed.md) | Feed receive on the card: MoldUDP64 sequence tracking, the ITCH field taps, the decode on the feed port (`top_feed`) and pcap replay |
 | [registers.md](docs/registers.md) | Register map format, the generator and access from Python |
 | [protocols.md](docs/protocols.md) | Protocol layouts, generated offsets and field tables, codecs, the synthetic feed |
 | [order_book.md](docs/order_book.md) | The host order book: why it lives on the host, sequencing, snapshots, updates for strategy logic |
@@ -222,8 +222,10 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 ## Test data
 
 Market data captures are licensed and are never committed. Point `TESTDATA_DIR` at them; tests that
-need them are skipped when it is unset, and everything else runs on synthetic data. Orders go to
-the SGX test environment only after a mock exchange, and never to production without sign-off.
+need them are skipped when it is unset, and everything else runs on synthetic data. A nightly job on
+a self-hosted runner replays the captures through the decode
+([pcap replay](docs/feed.md#replaying-pcap-files)). Orders go to the SGX test environment only
+after a mock exchange, and never to production without sign-off.
 
 ## Acknowledgements
 

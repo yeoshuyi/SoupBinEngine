@@ -86,6 +86,62 @@ def beat(byte: int) -> int:
     return byte // BYTES_PER_CYCLE
 
 
+@dataclass(frozen=True)
+class FeedMessage:
+    seq: int  # MoldUDP64 sequence number
+    at: int  # frame offset of the message's type byte
+    end: int  # frame offset just past its last byte
+
+
+@dataclass(frozen=True)
+class FeedPacket:
+    sequence: int
+    count: int
+    messages: tuple[FeedMessage, ...]  # those that fit in the frame, in order
+
+
+def feed_packet(frame: bytes) -> FeedPacket | None:
+    """The MoldUDP64 packet in a feed frame as the card reads it: IPv4 without options, UDP. None
+    for any other frame. A message that runs past the frame ends the list."""
+    if len(frame) < UDP_PAYLOAD_AT + MOLD_HEADER or frame[12:14] != b"\x08\x00":
+        return None
+    if frame[14] != 0x45 or frame[23] != 17:
+        return None
+    sequence = int.from_bytes(frame[UDP_PAYLOAD_AT + 10 : UDP_PAYLOAD_AT + 18], "big")
+    count = int.from_bytes(frame[UDP_PAYLOAD_AT + 18 : UDP_PAYLOAD_AT + 20], "big")
+    messages: list[FeedMessage] = []
+    at = UDP_PAYLOAD_AT + MOLD_HEADER
+    for i in range(count):
+        if at + 2 > len(frame):
+            break
+        size = int.from_bytes(frame[at : at + 2], "big")
+        if at + 2 + size > len(frame):
+            break
+        messages.append(FeedMessage(sequence + i, at + 2, at + 2 + size))
+        at += 2 + size
+    return FeedPacket(sequence, count, tuple(messages))
+
+
+def tap_fields(frame: bytes, at: int) -> tuple[int, int, int | None, int | None] | None:
+    """The trigger's fields of the message at `at` (Order Book ID, side, quantity, price; None where
+    its type has none), with `frame` cut at the message's end. None if its type is not tapped or it
+    is too short for its type's fields."""
+    tap = TAPS.get(frame[at])
+    if tap is None:
+        return None
+    reads = [(tap.order_book_id, 4), (tap.side, 1)]
+    reads += [(o, n) for o, n in ((tap.quantity, 8), (tap.price, 4)) if o is not None]
+    if max(at + o + n for o, n in reads) > len(frame):
+        return None
+    obid = int.from_bytes(frame[at + tap.order_book_id : at + tap.order_book_id + 4], "big")
+    quantity = price = None
+    if tap.quantity is not None:
+        quantity = int.from_bytes(frame[at + tap.quantity : at + tap.quantity + 8], "big")
+    if tap.price is not None:
+        price = int.from_bytes(frame[at + tap.price : at + tap.price + 4], "big", signed=True)
+    return obid, frame[at + tap.side], quantity, price
+
+
 @dataclass
 class Bucket:
     """A token bucket: one token every `period` cycles, up to `burst`; period 0 is no limit."""
@@ -336,34 +392,23 @@ class MockT2t:
     def on_frame(self, frame: bytes, sof: int, bad_fcs: bool) -> None:
         """A feed frame from the hot path, which started on the line at card cycle `sof`."""
         self._catch_up(sof)
-        if len(frame) < UDP_PAYLOAD_AT + MOLD_HEADER or frame[12:14] != b"\x08\x00":
+        packet = feed_packet(frame)
+        if packet is None:
             return
-        if frame[14] != 0x45 or frame[23] != 17:
-            return  # not IPv4 without options, or not UDP
         ingress_end = 14 + int.from_bytes(frame[16:18], "big") + FCS  # known early, from IPv4
         verdict = beat(ingress_end - 1) + VERDICT_DELAY
-        sequence = int.from_bytes(frame[UDP_PAYLOAD_AT + 10 : UDP_PAYLOAD_AT + 18], "big")
-        count = int.from_bytes(frame[UDP_PAYLOAD_AT + 18 : UDP_PAYLOAD_AT + 20], "big")
-        at = UDP_PAYLOAD_AT + MOLD_HEADER
-        for i in range(count):
-            if at + 2 > len(frame):
-                return
-            size = int.from_bytes(frame[at : at + 2], "big")
-            msg_at, at = at + 2, at + 2 + size
-            if at > len(frame):
-                return
-            seq = sequence + i
-            if self.mold_next and seq < self.mold_next:
-                self._disarm(Reason.MOLD_DUPLICATE, sof, sequence=seq)
+        for m in packet.messages:
+            if self.mold_next and m.seq < self.mold_next:
+                self._disarm(Reason.MOLD_DUPLICATE, sof, sequence=m.seq)
                 continue
-            if self.mold_next and seq > self.mold_next:
-                self._disarm(Reason.MOLD_GAP, sof, sequence=seq)
-            self.mold_next = seq + 1
-            self._message(frame[:at], msg_at, seq, sof, verdict, bad_fcs)
-        if count == 0 and sequence > self.mold_next:  # a heartbeat says where the feed is
+            if self.mold_next and m.seq > self.mold_next:
+                self._disarm(Reason.MOLD_GAP, sof, sequence=m.seq)
+            self.mold_next = m.seq + 1
+            self._message(frame[: m.end], m.at, m.seq, sof, verdict, bad_fcs)
+        if packet.count == 0 and packet.sequence > self.mold_next:  # a heartbeat: where the feed is
             if self.mold_next:
-                self._disarm(Reason.MOLD_GAP, sof, sequence=sequence)
-            self.mold_next = sequence
+                self._disarm(Reason.MOLD_GAP, sof, sequence=packet.sequence)
+            self.mold_next = packet.sequence
 
     def _message(
         self, frame: bytes, at: int, seq: int, sof: int, verdict: int, bad_fcs: bool
@@ -375,14 +420,12 @@ class MockT2t:
                 flow = CamEntry.from_words(rows[e]).flow
                 self._disarm(Reason.DISARM_STATE, sof, [e], flow, frame[at], obid, seq)
             return
-        tap = TAPS.get(frame[at])  # `frame` is cut at the message's end
-        if tap is None:
+        fields = tap_fields(frame, at)  # `frame` is cut at the message's end
+        if fields is None:
             return
+        tap = TAPS[frame[at]]
         obid_end = at + tap.order_book_id + 4
-        ends = [at + o + n for o, n in ((tap.quantity, 8), (tap.price, 4)) if o is not None]
-        if max([obid_end, at + tap.side + 1, *ends]) > len(frame):
-            return  # shorter than its type: not a trigger
-        obid = int.from_bytes(frame[at + tap.order_book_id : obid_end], "big")
+        obid, side, quantity, price = fields
         bank = self.banks[self.active]
         for entry, words in enumerate(bank[Table.CAM]):
             cam = CamEntry.from_words(words)
@@ -391,15 +434,10 @@ class MockT2t:
                 break
         else:
             return
-        side = frame[at + tap.side]
-        quantity = price = None
         last = at + tap.side
-        if tap.quantity is not None:
-            quantity = int.from_bytes(frame[at + tap.quantity : at + tap.quantity + 8], "big")
-            last = max(last, at + tap.quantity + 7)
-        if tap.price is not None:
-            price = int.from_bytes(frame[at + tap.price : at + tap.price + 4], "big", signed=True)
-            last = max(last, at + tap.price + 3)
+        for offset, size in ((tap.quantity, 8), (tap.price, 4)):
+            if offset is not None:
+                last = max(last, at + offset + size - 1)
         confirmed = bool(self._field("flow_mode", "confirmed", cam.flow))
         passes = rule.passes(side, quantity, price)
         fire = beat(last if confirmed else obid_end - 1) + FIRE_DELAY

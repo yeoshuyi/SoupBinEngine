@@ -166,6 +166,13 @@ takes, and check each cycle against the card model, which is looked at every cyc
   with. Going from a long period to a short one, a bucket that is refilling waits out the long
   one first.
 
+In RTL the gate is `rtl/l3_infra/risk_gate.sv`. Each cycle it registers every entry's first
+stopping gate, so at fire the answer is one lookup by the matched entry, and the bucket's take
+never waits on that cycle's tokens. `poison_limiter.sv` is a `token_bucket` with the sticky
+`poison_limited` flag. The flag rises on a `POISON_RATE` stop, or when a poison leaves the
+limiter empty, and a rise wins over the host's clear in the same cycle. `outstanding.sv` keeps
+each flow's count. In a cycle the host's report comes first, then the commit, as in the model.
+
 ### Auto-disarm
 
 These events take the credits of the entries they cover. Each is counted and logged; re-arming

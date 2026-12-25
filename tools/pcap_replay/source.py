@@ -53,6 +53,8 @@ def beat_lines(port: int, frame: bytes, idle: int = 1, bad: bool = False) -> lis
 def write_beats(path: Path, frames: Iterable[bytes], port: int = 0, idle: int = 1) -> int:
     """The beats file for `frames` on `port`, frames `idle` cycles apart; returns the frame
     count. The decode needs at least one idle cycle between frames."""
+    if idle < 1:
+        raise ValueError(f"frames must be at least a cycle apart, not {idle}")
     n = 0
     with path.open("w") as out:
         for frame in frames:
@@ -79,7 +81,7 @@ class AxisSource:
         self.tlast = getattr(dut, f"{prefix}_tlast")
         self.tuser = getattr(dut, f"{prefix}_tuser", None)
         self.tready = getattr(dut, f"{prefix}_tready", None)
-        self.cycle = 0  # rising edges since the first play() started
+        self.cycle = 0  # clock cycles play() has counted; starts are relative to each call
         self._idle()
 
     def _idle(self) -> None:
@@ -106,6 +108,8 @@ class AxisSource:
         origin = self.cycle
         starts = []
         for i, frame in enumerate(frames):
+            if not frame:
+                raise ValueError(f"frame {i} is empty")
             gap = idle if i else 0
             target = max(self.cycle - origin + gap, due[i] if due is not None else 0)
             while self.cycle - origin < target:

@@ -23,7 +23,7 @@ T0 = 1_000_000_000_000
 
 
 def recs(*times: int) -> list[pcap.Record]:
-    return [pcap.Record(T0 + t, bytes([i]) * 60) for i, t in enumerate(times)]
+    return [pcap.Record(T0 + t, bytes([i % 256]) * 60) for i, t in enumerate(times)]
 
 
 def test_the_schedule_keeps_the_capture_spacing_divided_by_the_multiplier() -> None:
@@ -129,6 +129,13 @@ def test_a_frame_sent_past_the_slack_is_counted_late() -> None:
     assert report.late == 2
 
 
+def test_nothing_is_late_at_top_speed() -> None:
+    clock = FakeClock()
+    report = send_paced(recs(*range(0, 3000, 1)), Recorder(clock), Pace(topspeed=True),
+                        clock.now, clock.sleep)  # fmt: skip
+    assert (report.frames, report.late) == (3000, 0)
+
+
 def test_a_short_send_is_an_error() -> None:
     class Short:
         def send(self, frame: bytes, /) -> int:
@@ -174,6 +181,17 @@ def test_the_raw_command_passes_an_empty_namespace_as_one_argument() -> None:
     assert cmd[cmd.index("--netns") + 1] == ""
     assert cmd[cmd.index("--multiplier") + 1] == "4"
     assert cli.parser().parse_args(cmd[cmd.index("tools.pcap_replay") + 1 :]).netns == ""
+
+
+def test_a_missing_tcpreplay_is_a_clear_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def missing(*_: object, **__: object) -> None:
+        raise FileNotFoundError("tcpreplay")
+
+    monkeypatch.setattr("subprocess.run", missing)
+    assert cli.main(["f.pcap", "--backend", "tcpreplay", "--netns", ""]) == 127
+    assert "tcpreplay is not installed" in capsys.readouterr().err
 
 
 def test_the_rates_are_exclusive() -> None:

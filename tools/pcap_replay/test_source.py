@@ -19,7 +19,7 @@ import pytest
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 
-from sw.pktio import pcap
+from sw.pktio import pcap, udp
 from sw.proto.moldudp64 import Packet
 from tb.lib.feed_log import (
     H_PORTS,
@@ -29,19 +29,21 @@ from tb.lib.feed_log import (
     check_card,
     expected,
     first_difference,
-    is_udp,
+    first_difference_at,
     parse_log,
     watch,
     write_sessions,
 )
 from tb.lib.itch_taps import Rec
-from tb.lib.mold_rx import Tracker
+from tb.lib.mold_rx import Event, Tracker
 from tb.runner import ROOT, run
 from tools.pcap_replay.source import AxisSource, due_cycles, pcap_to_beats, play_pcap
 from tools.synth_titan_feed.feed import Config, build, records
 
 S = 4
 WRAP = ROOT / "tb" / "top" / "sim_wrap_feed.sv"
+FEED_PORT = Config.port
+SESSION_LEN = 10  # the MoldUDP64 header's session field
 SPEEDUP = 4.0  # the synthetic feed is microseconds apart; this keeps every gap above a frame
 
 
@@ -60,13 +62,17 @@ async def reset(dut: Any) -> None:
 
 
 def session_rows(path: Path) -> list[tuple[str, bool, int]]:
-    """The capture's busiest sessions, as many as the table holds, each learning its first
-    sequence number."""
-    seen: Counter[str] = Counter()
+    """The capture's busiest feed sessions (UDP to the feed's port), as many as the table holds,
+    each learning its first sequence number."""
+    seen: Counter[bytes] = Counter()
     for r in pcap.read(path):
-        if is_udp(r.frame) and len(r.frame) >= 62:
-            seen[r.frame[42:52].decode("ascii", "replace")] += 1
-    return [(name, True, 0) for name, _ in seen.most_common(S)]
+        try:
+            datagram = udp.parse(r.frame)
+        except udp.FrameError:
+            continue
+        if datagram.dst_port == FEED_PORT and len(datagram.payload) >= SESSION_LEN:
+            seen[datagram.payload[:SESSION_LEN]] += 1
+    return [(name.decode("ascii", "replace"), True, 0) for name, _ in seen.most_common(S)]
 
 
 # ---------------------------------------------------------------------- feed_rx, AxisSource
@@ -128,9 +134,23 @@ def test_axis_source_into_feed_rx() -> None:
 # ---------------------------------------------------------------------- sim_wrap_feed, beats file
 
 
+def check_redacted(log: list[Line], want: list[Line], flags: list[str], frames: list[Sent]) -> int:
+    """The checks of a licensed capture, failing with positions and counts only: the job log of
+    a public repository must not carry decoded market data."""
+    if (at := first_difference_at(log, want)) is not None:
+        raise AssertionError(f"decode log differs at line {at} of {len(log)} (want {len(want)})")
+    if flags:
+        raise AssertionError(f"{len(flags)} flag lines in the decode log")
+    try:
+        return check_card(frames, log)
+    except AssertionError:
+        raise AssertionError("the card model reads the capture differently") from None
+
+
 @cocotb.test()
 async def the_beats_file_replays_a_pcap_file(dut: Any) -> None:
     path, log_path = plusarg_path("pcap"), plusarg_path("log")
+    redact = "redact" in cocotb.plusargs
     rows = session_rows(path)
     await reset(dut)
     dut.start.value = 0
@@ -141,13 +161,16 @@ async def the_beats_file_replays_a_pcap_file(dut: Any) -> None:
     log, flags = parse_log(log_path)
     frames = [Sent(r.frame) for r in pcap.read(path)]
     want = list(expected(frames, tracker))
-    assert (diff := first_difference(log, want)) is None, diff
-    assert flags == [], flags[:5]
-    messages = check_card(frames, log)
+    if redact:
+        messages = check_redacted(log, want, flags, frames)
+    else:
+        assert (diff := first_difference(log, want)) is None, diff
+        assert flags == [], flags[:5]
+        messages = check_card(frames, log)
     dut._log.info("%s: %d messages in %d frames", path.name, messages, len(frames))
 
 
-def wrap_run(path: Path, tag: str) -> None:
+def wrap_run(path: Path, tag: str, redact: bool = False) -> None:
     beats = path.with_suffix(".beats")
     log = path.with_suffix(".log")
     pcap_to_beats(path, beats)
@@ -157,7 +180,8 @@ def wrap_run(path: Path, tag: str) -> None:
             __file__,
             {"FEED_PORT": 0, "S": S},
             extra_sources=[WRAP],
-            plusargs=[f"+beats={beats}", f"+log={log}", f"+pcap={path}"],
+            plusargs=[f"+beats={beats}", f"+log={log}", f"+pcap={path}"]
+            + (["+redact"] if redact else []),
             tag=tag,
             test_filter="the_beats_file_replays_a_pcap_file",
         )
@@ -180,19 +204,32 @@ def captures() -> list[Path]:
 def test_capture_day_into_sim_wrap_feed(path: Path) -> None:
     """The licensed capture never leaves TESTDATA_DIR: the beats and log files are written next
     to it and deleted afterwards."""
-    wrap_run(path, f"t2_{path.stem}")
+    wrap_run(path, f"t2_{path.stem}", redact=True)
 
 
 def test_session_rows_are_the_busiest_sessions(tmp_path: Path) -> None:
-    config = Config(events=10)
-    base = next(records(build(config), config)).frame
-
-    def frame(session: str) -> pcap.Record:
-        return pcap.Record(0, base[:42] + Packet(session, 1).encode()[:10] + base[52:])
+    def frame(session: str, port: int = FEED_PORT) -> pcap.Record:
+        d = udp.Datagram(
+            src_mac=Config.src_mac, dst_mac=udp.multicast_mac(Config.group), src_ip=Config.src_ip,
+            dst_ip=Config.group, src_port=Config.src_port, dst_port=port,
+            payload=Packet(session, 1).encode(),
+        )  # fmt: skip
+        return pcap.Record(0, udp.build(d))
 
     path = tmp_path / "f.pcap"
     names = ["A", "B", "B", "C", "C", "C", "D", "E", "E", "E", "E"]
-    pcap.write(path, [frame(f"SESSION{n}00") for n in names])
+    other = [frame("SESSIONZ00", FEED_PORT + 1)] * 9  # not the feed: never counted
+    pcap.write(path, [frame(f"SESSION{n}00") for n in names] + other)
     assert [n for n, _, _ in session_rows(path)] == [
         "SESSIONE00", "SESSIONC00", "SESSIONB00", "SESSIONA00",
     ]  # fmt: skip
+
+
+def test_a_redacted_failure_carries_no_market_data() -> None:
+    secret = Event(1, 2, 0x5EC2E7, 3, 0, 0, 0)
+    with pytest.raises(AssertionError) as failed:
+        check_redacted([secret], [], [], [])
+    assert str(failed.value) == "decode log differs at line 0 of 1 (want 0)"
+    with pytest.raises(AssertionError) as failed:
+        check_redacted([], [], ["M 41 1 5ec2e7"], [])
+    assert str(failed.value) == "1 flag lines in the decode log"

@@ -77,7 +77,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         print(" ".join(cmd))
         return 0
-    return subprocess.run(cmd, check=False).returncode
+    try:
+        return subprocess.run(cmd, check=False).returncode
+    except FileNotFoundError:
+        print(f"pcap_replay: {cmd[0]} is not installed (try --backend raw)", file=sys.stderr)
+        return 127
 
 
 if __name__ == "__main__":

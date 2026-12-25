@@ -152,11 +152,18 @@ async def watch(dut: Any, got: list[tuple[int, Line]], flags: list[str]) -> None
                 got.append((cycle(), read_slot(dut, k)))
 
 
-def first_difference(got: list[Line], want: list[Line]) -> str | None:
+def first_difference_at(got: list[Line], want: list[Line]) -> int | None:
+    """The index of the first line that differs (or is missing from one), or None."""
     bad = next((i for i, (g, w) in enumerate(zip(got, want, strict=False)) if g != w), None)
     if bad is None and len(got) == len(want):
         return None
-    at = bad if bad is not None else min(len(got), len(want))
+    return bad if bad is not None else min(len(got), len(want))
+
+
+def first_difference(got: list[Line], want: list[Line]) -> str | None:
+    at = first_difference_at(got, want)
+    if at is None:
+        return None
     return f"line {at} of {len(got)} (want {len(want)}): {got[at : at + 2]} != {want[at : at + 2]}"
 
 

@@ -102,7 +102,7 @@ class Report:
     frames: int
     octets: int
     seconds: float
-    late: int  # frames sent after their due time by more than the slack
+    late: int  # frames sent after their due time by more than the slack (none at top speed)
 
     def line(self) -> str:
         mbps = self.octets * 8 / self.seconds / 1e6 if self.seconds > 0 else 0.0
@@ -132,7 +132,7 @@ def send_paced(
             sleep(wait - slack)
         while clock() < start + at:
             pass
-        if clock() - (start + at) > slack:
+        if not pace.topspeed and clock() - (start + at) > slack:
             late += 1
         if sender.send(r.frame) != len(r.frame):
             raise OSError(f"short send of a {len(r.frame)}-byte frame")

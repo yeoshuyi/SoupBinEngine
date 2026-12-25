@@ -175,5 +175,23 @@ async def a_burst_past_the_queue_loses_records_not_clears(dut: Any) -> None:
     assert len(got) < len(want)
 
 
+@cocotb.test()
+async def the_first_record_comes_two_cycles_after_its_event(dut: Any) -> None:
+    card = Card(random.Random(4505))
+    await start(dut, card)
+    dut.now.value = 77
+    dut.wd_expire.value = 1
+    await RisingEdge(dut.clk)
+    assert int(dut.clr.value) and not int(dut.rec_valid.value)
+    await FallingEdge(dut.clk)
+    dut.wd_expire.value = 0
+    assert not int(dut.rec_valid.value), "queued"
+    await FallingEdge(dut.clk)
+    assert int(dut.rec_valid.value), "the record, two cycles after the event"
+    assert rec(dut)[:2] == (Reason.WATCHDOG, 0xFF) and rec(dut)[-1] == 77
+    await FallingEdge(dut.clk)
+    assert not int(dut.rec_valid.value)
+
+
 def test_disarm_events() -> None:
     run("disarm_events", __file__, {"N": N, "D": 2})

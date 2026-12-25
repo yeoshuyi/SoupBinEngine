@@ -17,7 +17,8 @@
 // The credits clear in the event's cycle, whatever the queue holds. A group that finds the queue
 // full loses its records (lost pulses); disarm events are rare, so D 2 is plenty.
 // Parameters : N (entries, up to 64), D (groups queued)
-// Latency    : clr in the event's cycle (combinational); the first record 1 cycle after it
+// Latency    : clr in the event's cycle (combinational); the first record 2 cycles after it
+//              (queued, then given)
 // Back-press.: none (records are taken as they come; the log ring counts what it drops)
 // Resources  : D x (6N + about 430) flip-flops; 1.9k FFs and 3.2k LUTs at N 64, D 2
 

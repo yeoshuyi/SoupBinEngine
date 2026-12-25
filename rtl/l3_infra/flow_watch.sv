@@ -11,7 +11,8 @@
 // options: the data offset, taken as at least 5 words) to the end the IPv4 total length gives, or
 // the frame's end if that comes first. Each packet is a 2-byte length and a type byte; a packet
 // counts when its type byte is there. The walk handles up to four packet starts per beat, the most
-// an 8-byte beat can hold, so it keeps up with the line. The FCS verdict is not waited for: a
+// an 8-byte beat can hold, so it keeps up with the line. The input comes after the FCS strip
+// (eth_rx_strip_fcs), so no FCS byte is walked as data. The FCS verdict is not waited for: a
 // damaged frame that looks like a session end disarms too, which is the safe way to be wrong.
 //
 // The input is registered first. The walk carries the next packet's start as an offset from the

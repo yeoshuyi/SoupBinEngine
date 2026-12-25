@@ -203,6 +203,12 @@ in the same cycle logs nothing and a state message logs no entries. Two cycles' 
 in its queue. A cycle that finds the queue full still clears its entries, but loses its records
 and raises `lost`.
 
+The events pick their entries from the credits as they stand at the start of the cycle, before
+that cycle's commit and host write. An entry whose last credit commits in the cycle of a session
+end is still cleared and logged. Credits the host gives an unarmed entry in the cycle of an
+event on it survive, as if the host wrote one cycle later. Credits it gives an armed entry are
+cleared.
+
 ### Rules
 
 A rule passes if all of these hold:

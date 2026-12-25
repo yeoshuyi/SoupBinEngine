@@ -186,6 +186,23 @@ is always the host's.
 The model brings its timers up to date whenever the host or a frame touches the block. Each
 event is stamped with the cycle it happened in: last kick + timeout for the watchdog.
 
+In RTL the credits are `rtl/l3_infra/arm_credit.sv`. In one cycle a committed order takes its
+credit (never below 0), then the host's set or saturating add lands, then a disarm clears. The
+session watch is `flow_watch.sv`, on the order port's receive stream:
+- It walks the SoupBinTCP packets of a segment eight bytes a beat, up to four packet starts a
+  beat, the most an 8-byte beat can hold.
+- A packet counts only when its type byte is inside both the frame and the IPv4 length.
+- It reports a flow's end three cycles after the segment's last beat, stamped with its start of
+  frame.
+
+`disarm_events.sv` takes every event of a cycle at once and clears its entries in that cycle. It
+then gives the records one a cycle, in the model's order: watchdog, port 0, port 1, session,
+Mold, then the state message's entries from the lowest. An event sees what the ones before it in
+the cycle left armed. After a watchdog expiry or a link loss nothing is armed, so a session end
+in the same cycle logs nothing and a state message logs no entries. Two cycles' records can wait
+in its queue. A cycle that finds the queue full still clears its entries, but loses its records
+and raises `lost`.
+
 ### Rules
 
 A rule passes if all of these hold:

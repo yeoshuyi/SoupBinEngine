@@ -9,7 +9,9 @@
 // write, so the count restarts then.
 // Within a cycle the card model looks at the timer before it takes a write, so the compare uses
 // the timeout of the cycle before: a restart in the cycle the old timeout runs out still lets
-// that expiry through, and so does a kick. The count wraps after 2^32 cycles; with the watchdog on, it expires long before.
+// that expiry through, and so does a kick. The compare is `>=`, as the model's is, though every
+// timeout change comes with a restart. The count wraps after 2^32 cycles; with the watchdog on,
+// it expires long before.
 // Parameters : none
 // Latency    : expire combinational from the count, `timeout` cycles after kick or restart
 // Back-press.: none
@@ -31,7 +33,7 @@ module hb_watchdog (
     logic        expired_q;
     logic [31:0] timeout_q;  // differs from timeout only in the cycle of a write
 
-    assign expire  = timeout_q != 32'd0 && !expired_q && elapsed == timeout_q;
+    assign expire  = timeout_q != 32'd0 && !expired_q && elapsed >= timeout_q;
     assign expired = expired_q || expire;
 
     always_ff @(posedge clk) begin

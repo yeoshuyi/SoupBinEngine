@@ -144,21 +144,25 @@ def tap_fields(frame: bytes, at: int) -> tuple[int, int, int | None, int | None]
 
 @dataclass
 class Bucket:
-    """A token bucket: one token every `period` cycles, up to `burst`; period 0 is no limit."""
+    """A token bucket: one token every `period` cycles, up to `burst`; period 0 is no limit.
+    Each wait for a token keeps the period it started with, as the card's down-counter does: a
+    new period counts from the next token, or at once while the bucket is full."""
 
     level: int = -1  # full on first use
-    stamp: int = 0
+    stamp: int = 0  # when the wait under way started
+    wait: int = 0  # the period it started with
 
     def refill(self, now: int, period: int, burst: int) -> int:
         if self.level < 0 or period == 0:
-            self.level, self.stamp = burst, now
-        else:  # events come stamped in order, but not every look is later
-            gained = max(0, now - self.stamp) // period
-            self.level = min(burst, self.level + gained)  # a lower burst drops tokens at once
-            if self.level == burst:
-                self.stamp = max(self.stamp, now)
-            else:
-                self.stamp += gained * period
+            self.level, self.stamp, self.wait = burst, now, period
+            return self.level
+        self.level = min(self.level, burst)  # a lower burst drops tokens at once
+        while self.level < burst and self.wait and now - self.stamp >= self.wait:
+            self.level += 1
+            self.stamp += self.wait
+            self.wait = period
+        if self.level == burst:  # events come stamped in order, but not every look is later
+            self.stamp, self.wait = max(self.stamp, now), period
         return self.level
 
     def take(self, period: int) -> None:

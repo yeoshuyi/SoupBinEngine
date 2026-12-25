@@ -1,7 +1,7 @@
 """cocotb tests for token_bucket against the card model's Bucket (sw/hal/mock_t2t.py), looked at
-every cycle: random takes in bursts and quiet stretches, burst changes at any time and period
-changes while the bucket is full (where the module header says the two agree), including no
-limit (period 0) and a token every cycle. `tokens` equals the model's level in every cycle."""
+every cycle: random takes in bursts and quiet stretches, burst and period changes at any time,
+including no limit (period 0) and a token every cycle. `tokens` equals the model's level in
+every cycle."""
 
 from __future__ import annotations
 
@@ -41,8 +41,8 @@ async def tokens_follow_the_card_model(dut: Any) -> None:
             busy = rng.choice([0.0, 0.05, 0.3, 0.9])
         if rng.random() < 0.001:
             burst = rng.choice([0, 1, 2, 8, 8, 8, 12, 255])
-        if bucket.level == burst and rng.random() < 0.01:
-            period = rng.choice([0, 1, 2, 5, 7, 7, 30])
+        if rng.random() < 0.003:
+            period = rng.choice([0, 1, 2, 5, 7, 7, 30, 200])
         take = rng.random() < busy
         dut.period.value, dut.burst.value, dut.take.value = period, burst, take
         await RisingEdge(dut.clk)

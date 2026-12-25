@@ -155,10 +155,10 @@ takes, and check each cycle against the card model, which is looked at every cyc
   previous cycle's timeout. A kick or a timeout write in the cycle the old timeout runs out still
   lets that expiry through.
 - A bucket that is full stays a whole period from its next token, so a take from a full bucket
-  gets its token back `bucket_period` cycles later. A new `bucket_period` written while a bucket
-  refills takes effect from its next token, where the model recounts the current wait under the
-  new period. The two agree when the period is set with the buckets full, as the host does while
-  it configures the block.
+  gets its token back `bucket_period` cycles later. A new `bucket_period` takes effect from each
+  bucket's next token, or at once for a full bucket: a wait under way keeps the period it started
+  with. Going from a long period to a short one, a bucket that is refilling waits out the long
+  one first.
 
 ### Auto-disarm
 

@@ -21,7 +21,7 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 from cocotbext.axi import AxiLiteBus, AxiLiteMaster
 
 from sw.hal.csr import WORD_BYTES, Access, Block, Field, Register
-from tools.csrgen.naming import set_port, strobe_port, value_port
+from tools.csrgen.naming import has_strobe, set_port, strobe_port, value_port
 
 OKAY = 0
 SLVERR = 2
@@ -151,8 +151,11 @@ class _Checker:
             await ClockCycles(self.dut.clk, 2)
 
     async def wo_fields(self, reg: Register, index: int) -> None:
-        wo = [f for f in reg.fields if f.access is Access.WO]
-        if not wo:
+        # The strobe's fields: the wo ones, and the rw ones of a register marked strobe, whose
+        # new value must be there in the strobe's cycle.
+        wo = [f for f in reg.fields
+              if f.access is Access.WO or (reg.strobe and f.access is Access.RW)]  # fmt: skip
+        if not has_strobe(reg):
             return
         pulses: list[dict[str, int]] = []
 

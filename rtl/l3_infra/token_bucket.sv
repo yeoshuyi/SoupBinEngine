@@ -7,9 +7,8 @@
 // model's (sw/hal/mock_t2t.py, Bucket, looked at every cycle): while the bucket is full the next
 // token is a whole period away, so a take from a full bucket gets its token back `period` cycles
 // later. Lowering `burst` drops the extra tokens at once.
-// A new `period` takes effect from the next token, or at once while the bucket is full: the model
-// instead recounts the current wait under the new period. The host sets the period while
-// configuring, with the buckets full, where the two agree.
+// A new `period` takes effect from the next token, or at once while the bucket is full: the wait
+// under way keeps the period it started with, in the model too.
 // Parameters : LW (level bits)
 // Latency    : tokens combinational from the state and burst; a take shows 1 cycle later
 // Back-press.: none

@@ -282,3 +282,18 @@ def test_a_bucket_ignores_a_look_from_before_its_stamp() -> None:
     bucket.take(100)
     assert bucket.refill(900, 100, 4) == 3
     assert bucket.refill(1100, 100, 4) == 4
+
+
+def test_a_new_bucket_period_counts_from_the_next_token() -> None:
+    bucket = Bucket()
+    bucket.refill(0, 10, 4)
+    bucket.take(10)
+    bucket.take(10)  # 2 left; the wait for the next token started at 0, under period 10
+    assert bucket.refill(3, 5, 4) == 2, "period 5 from cycle 3: the wait under way keeps 10"
+    assert bucket.refill(9, 5, 4) == 2
+    assert bucket.refill(10, 5, 4) == 3
+    assert bucket.refill(14, 5, 4) == 3
+    assert bucket.refill(15, 5, 4) == 4, "the next wait is the new period"
+    bucket.take(5)
+    assert bucket.refill(19, 1000, 4) == 3, "taken from full at 15: that wait is under 5"
+    assert bucket.refill(20, 1000, 4) == 4

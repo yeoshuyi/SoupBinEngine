@@ -138,14 +138,34 @@ class Message:
 
 
 @dataclass(frozen=True)
+class Tap:
+    """A field the hot path reads from every typed message that has one of `fields` (a message has
+    at most one of them; all are `size` bytes). `quantity` can be `quantity` in one message and
+    `executed_quantity` in another, for example."""
+
+    name: str
+    fields: tuple[str, ...]
+    size: int
+
+    def field(self, message: Message) -> Field | None:
+        """The message's field for this tap, or None if it has none."""
+        for f in message.fields:
+            if f.name in self.fields:
+                return f
+        return None
+
+
+@dataclass(frozen=True)
 class Protocol:
-    """A protocol's message layouts, and whether they are checked against its specification."""
+    """A protocol's message layouts, and whether they are checked against its specification.
+    `taps` are the fields the RTL reads from each typed message (see `Tap`)."""
 
     name: str
     status: Status
     source: str
     messages: tuple[Message, ...]
     description: str = ""
+    taps: tuple[Tap, ...] = ()
 
     def message(self, name: str) -> Message:
         for m in self.messages:

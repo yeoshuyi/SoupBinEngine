@@ -16,8 +16,16 @@ messages:
       - {name: price, offset: 5, size: 4, kind: int, none: 0x80000000}
       - {name: symbol, offset: 9, size: 6, kind: alpha}
       - {name: count, offset: 15, size: 5, kind: numeric}
+  - name: trade
+    type: T
+    description: The amount tap reads another field here.
+    fields:
+      - {name: count_low, offset: 1, size: 4, kind: uint}
   - name: data
     type: D
     variable: true
     description: A payload follows.
     fields: []
+taps:
+  - {name: book, fields: [book]}
+  - {name: amount, fields: [price, count_low]}

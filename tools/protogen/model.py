@@ -14,6 +14,12 @@ Format (byte offsets from the start of the message; a typed message has its type
         fields:
           - {name: order_book_id, offset: 13, size: 4, kind: uint, description: ...}
           - {name: price, offset: 30, size: 4, kind: int, none: 0x80000000}
+    taps:                     # optional: the fields the RTL reads from each typed message
+      - {name: price, fields: [price, trade_price]}
+
+A tap names, for each typed message, the one field it reads there (or none). The fields of a tap
+have one size, at most 8 bytes. There are at most 16 taps, and at most 15 typed messages when
+there are taps (each typed message is an offset set, and one more set is for any other type).
 
 Fields must cover the message with no gaps or overlaps, in order, so every byte of a layout is
 accounted for (name unknown bytes `reserved_<n>`). Kinds are those of `sw.proto.model.Kind`;
@@ -29,13 +35,15 @@ from typing import Any
 
 import yaml
 
-from sw.proto.model import Field, Kind, Message, Protocol, Status
+from sw.proto.model import Field, Kind, Message, Protocol, Status, Tap
 
 _NAME = re.compile(r"^[a-z][a-z0-9_]*$")
-_PROTOCOL_KEYS = {"protocol", "description", "status", "source", "messages"}
+_PROTOCOL_KEYS = {"protocol", "description", "status", "source", "messages", "taps"}
 _MESSAGE_KEYS = {"name", "type", "variable", "description", "fields"}
 _FIELD_KEYS = {"name", "offset", "size", "kind", "none", "description"}
+_TAP_KEYS = {"name", "fields"}
 MAX_INT_BYTES = 8
+MAX_TAPS = 16  # byte_tap: fields and offset sets
 
 
 class ProtoError(ValueError):
@@ -122,6 +130,44 @@ def _message(where: str, data: Any) -> Message:
     return Message(name, type_byte, fields, variable, str(data.get("description", "")))
 
 
+def _tap(where: str, data: Any, messages: tuple[Message, ...]) -> Tap:
+    if not isinstance(data, dict):
+        raise ProtoError(f"{where}: a tap must be a mapping")
+    _check_keys(where, data, _TAP_KEYS, _TAP_KEYS)
+    name = _name(where, data["name"])
+    where = f"{where} ({name})"
+    raw = data["fields"]
+    if not isinstance(raw, list) or not raw:
+        raise ProtoError(f"{where}: fields must be a non-empty list of field names")
+    names = tuple(_name(where, f) for f in raw)
+    typed = [m for m in messages if m.type is not None]
+    sizes: set[int] = set()
+    for field_name in names:
+        found = [f for m in typed for f in m.fields if f.name == field_name]
+        if not found:
+            raise ProtoError(f"{where}: no typed message has a field {field_name!r}")
+        sizes |= {f.size for f in found}
+    for m in typed:
+        if sum(f.name in names for f in m.fields) > 1:
+            raise ProtoError(f"{where}: {m.name} has more than one of its fields")
+    if len(sizes) != 1 or max(sizes) > MAX_INT_BYTES:
+        raise ProtoError(f"{where}: its fields must share one size of at most {MAX_INT_BYTES}")
+    return Tap(name, names, sizes.pop())
+
+
+def _taps(source: str, raw: Any, messages: tuple[Message, ...]) -> tuple[Tap, ...]:
+    if not isinstance(raw, list) or not raw:
+        raise ProtoError(f"{source}: taps must be a non-empty list")
+    taps = tuple(_tap(f"{source} tap {i}", t, messages) for i, t in enumerate(raw))
+    if len({t.name for t in taps}) != len(taps):
+        raise ProtoError(f"{source}: duplicate tap names")
+    if len(taps) > MAX_TAPS:
+        raise ProtoError(f"{source}: at most {MAX_TAPS} taps")
+    if sum(m.type is not None for m in messages) >= MAX_TAPS:
+        raise ProtoError(f"{source}: taps allow at most {MAX_TAPS - 1} typed messages")
+    return taps
+
+
 def parse(data: Any, source: str = "<yaml>") -> Protocol:
     """A checked `Protocol` from the parsed YAML of one protocol."""
     if not isinstance(data, dict):
@@ -147,7 +193,8 @@ def parse(data: Any, source: str = "<yaml>") -> Protocol:
     if len(set(types)) != len(types):
         raise ProtoError(f"{source}: two messages share a type byte")
     description = str(data.get("description", ""))
-    return Protocol(name, status, " ".join(spec.split()), messages, description)
+    taps = _taps(source, data["taps"], messages) if "taps" in data else ()
+    return Protocol(name, status, " ".join(spec.split()), messages, description, taps)
 
 
 def load(path: Path) -> Protocol:

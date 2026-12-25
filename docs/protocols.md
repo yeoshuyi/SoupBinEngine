@@ -68,6 +68,21 @@ messages:
 `none` gives the raw bit pattern that means "no value" (for example `0x80000000` for a price that
 is not set). Python decodes it as `None`.
 
+**Taps.** A protocol the hot path reads also lists its taps: the fields the RTL takes from each
+typed message. A tap names the field it reads in each message, since the same value has different
+names in different messages:
+
+```yaml
+taps:
+  - {name: order_book_id, fields: [order_book_id]}
+  - {name: quantity, fields: [quantity, executed_quantity]}
+  - {name: price, fields: [price, trade_price]}
+```
+
+A message has at most one of a tap's fields, or none, and a tap's fields share one size of at most
+8 bytes. There are at most 16 taps. With taps, at most 15 messages may have a type byte, since
+`byte_tap` holds 16 offset sets and one is for any other type.
+
 ## What is generated
 
 For every message the package has:
@@ -77,6 +92,17 @@ For every message the package has:
 
 For example, `ADD_ORDER_ORDER_BOOK_ID_OFF = 13`. `make gen` rejects a description whose names would
 give two constants the same name.
+
+With taps, the package also holds `byte_tap`'s parameters:
+- `TAP_N` (the taps) and `TAP_<TAP>` (each tap's index);
+- `TAP_SETS`: one offset set per typed message, in YAML order, then one for any other type, which
+  taps nothing;
+- `TAP_TYPES[s]`, set s's type byte;
+- `TAP_WIDTHS[i]`, tap i's size;
+- `TAP_OFFS[s][i]`, tap i's offset in set s, or `16'hffff` where the message lacks it.
+
+The Python module carries the same taps (`PROTOCOL.taps`), and `Tap.field(message)` gives a
+message's field for a tap.
 
 In Python, every message encodes and decodes through the field model:
 

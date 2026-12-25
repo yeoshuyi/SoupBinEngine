@@ -136,3 +136,14 @@ messages:
       GLIMPSE only: the snapshot is complete; the live feed continues from this sequence number.
     fields:
       - {name: sequence_number, offset: 1, size: 20, kind: numeric}
+
+# The fields the hot path reads from each message: the trigger compares the Order Book ID with the
+# armed books and checks side, quantity and price against the rule; the rest time-stamp the event.
+taps:
+  - {name: order_book_id, fields: [order_book_id]}
+  - {name: side, fields: [side]}
+  - {name: quantity, fields: [quantity, executed_quantity]}
+  - {name: price, fields: [price, trade_price]}
+  - {name: timestamp_ns, fields: [timestamp_ns]}
+  - {name: second, fields: [second]}
+  - {name: printable, fields: [printable]}

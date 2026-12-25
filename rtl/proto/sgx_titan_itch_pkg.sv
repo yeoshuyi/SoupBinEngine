@@ -204,4 +204,107 @@ package sgx_titan_itch_pkg;
     localparam int unsigned END_OF_SNAPSHOT_SEQUENCE_NUMBER_OFF  = 1;
     localparam int unsigned END_OF_SNAPSHOT_SEQUENCE_NUMBER_SIZE = 20;
 
+    // byte_tap's parameters: an offset set per typed message (TAP_TYPES[s] is its type byte), then
+    // one for any other type, which taps nothing. TAP_OFFS[s][i] is tap i's offset in set s, or
+    // 16'hffff if the message lacks it.
+    localparam int unsigned TAP_N             = 7;
+    localparam int unsigned TAP_SETS          = 11;
+    localparam int unsigned TAP_ORDER_BOOK_ID = 0;
+    localparam int unsigned TAP_SIDE          = 1;
+    localparam int unsigned TAP_QUANTITY      = 2;
+    localparam int unsigned TAP_PRICE         = 3;
+    localparam int unsigned TAP_TIMESTAMP_NS  = 4;
+    localparam int unsigned TAP_SECOND        = 5;
+    localparam int unsigned TAP_PRINTABLE     = 6;
+    localparam logic [15:0][7:0] TAP_TYPES = {
+        8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h47, 8'h50,
+        8'h44, 8'h43, 8'h45, 8'h41, 8'h4f, 8'h52, 8'h53, 8'h54
+    };
+    localparam logic [15:0][3:0] TAP_WIDTHS = {
+        4'd0, 4'd0, 4'd0, 4'd0, 4'd0, 4'd0, 4'd0, 4'd0,
+        4'd0, 4'd1, 4'd4, 4'd4, 4'd4, 4'd8, 4'd1, 4'd4
+    };
+    localparam logic [15:0][15:0][15:0] TAP_OFFS = {
+        // set 15
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff
+        },
+        // set 14
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff
+        },
+        // set 13
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff
+        },
+        // set 12
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff
+        },
+        // set 11
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff
+        },
+        // set 10
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff
+        },
+        // set 9: 'G'
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff
+        },
+        // set 8: 'P'
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'd48, 16'hffff, 16'd1, 16'd30, 16'd18, 16'd17, 16'd26
+        },
+        // set 7: 'D'
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'd1, 16'hffff, 16'hffff, 16'd17, 16'd13
+        },
+        // set 6: 'C'
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'd57, 16'hffff, 16'd1, 16'd52, 16'd18, 16'd17, 16'd13
+        },
+        // set 5: 'E'
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'd1, 16'hffff, 16'd18, 16'd17, 16'd13
+        },
+        // set 4: 'A'
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'd1, 16'd30, 16'd22, 16'd17, 16'd13
+        },
+        // set 3: 'O'
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'd1, 16'hffff, 16'hffff, 16'hffff, 16'd5
+        },
+        // set 2: 'R'
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'd1, 16'hffff, 16'hffff, 16'hffff, 16'd5
+        },
+        // set 1: 'S'
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'hffff, 16'd1, 16'hffff, 16'hffff, 16'hffff, 16'hffff
+        },
+        // set 0: 'T'
+        {
+            16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff,
+            16'hffff, 16'hffff, 16'd1, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff
+        }
+    };
+
 endpackage

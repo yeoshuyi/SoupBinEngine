@@ -71,6 +71,43 @@ def test_parse_builds_the_model() -> None:
         (_proto(_msg("m", _field("a", 1, 1, none=0x100), type="M")), "does not fit"),
         (_proto(_msg("m", _field("a", 1, 1, "bcd"), type="M")), "kind"),
         (_proto(_msg("m", _field("a", 1, 0), type="M")), "at least 1"),
+        (_proto(taps=[]), "taps must be a non-empty list"),
+        (_proto(taps=[{"name": "t", "fields": ["x"]}]), "no typed message has a field 'x'"),
+        (_proto(taps=[{"name": "t"}]), "missing key"),
+        (_proto(taps=[{"name": "t", "fields": ["a"]}] * 2), "duplicate tap names"),
+        (
+            _proto(
+                _msg("m", _field("a", 1), _field("b", 2), type="M"),
+                taps=[{"name": "t", "fields": ["a", "b"]}],
+            ),
+            "more than one of its fields",
+        ),
+        (
+            _proto(
+                _msg("m", _field("a", 1), type="M"),
+                _msg("n", _field("b", 1, 2), type="N"),
+                taps=[{"name": "t", "fields": ["a", "b"]}],
+            ),
+            "share one size",
+        ),
+        (
+            _proto(
+                _msg("m", _field("a", 1, 9, "alpha"), type="M"),
+                taps=[{"name": "t", "fields": ["a"]}],
+            ),
+            "at most 8",
+        ),
+        (
+            _proto(
+                *[_msg(f"m{i}", _field("a", 1), type=chr(65 + i)) for i in range(16)],
+                taps=[{"name": "t", "fields": ["a"]}],
+            ),
+            "at most 15 typed messages",
+        ),
+        (
+            _proto(taps=[{"name": f"t{i}", "fields": ["a"]} for i in range(17)]),
+            "at most 16 taps",
+        ),
     ],
 )
 def test_parse_rejects(data: dict[str, Any], message: str) -> None:
@@ -96,6 +133,29 @@ def test_sv_package_has_every_offset() -> None:
         "localparam int unsigned QUOTE_PRICE_SIZE  = 4;",
         "localparam int unsigned HEADER_SEQUENCE_OFF  = 10;",
         "localparam int unsigned DATA_LEN  = 1;",
+    ]:
+        assert line in text, line
+    assert all(len(line) <= 100 for line in text.splitlines())
+
+
+def test_taps_name_a_field_per_typed_message() -> None:
+    protocol = load(TESTDATA / "demo.yaml")
+    book, amount = protocol.taps
+    assert (book.size, amount.size) == (4, 4)
+    assert amount.field(protocol.by_type("T")) == protocol.by_type("T").field("count_low")
+    assert book.field(protocol.by_type("T")) is None
+    assert gen_sv.tap_offsets(protocol) == [[1, 5], [None, 1], [None, None], [None, None]]
+
+
+def test_sv_package_has_the_tap_tables() -> None:
+    text = gen_sv.generate(load(TESTDATA / "demo.yaml"), "demo.yaml")
+    for line in [
+        "localparam int unsigned TAP_N      = 2;",
+        "localparam int unsigned TAP_SETS   = 4;",
+        "localparam int unsigned TAP_AMOUNT = 1;",
+        "8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h44, 8'h54, 8'h51",
+        "16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'hffff, 16'd5, 16'd1",
+        "        // set 1: 'T'",
     ]:
         assert line in text, line
     assert all(len(line) <= 100 for line in text.splitlines())

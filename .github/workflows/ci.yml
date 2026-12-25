@@ -35,5 +35,7 @@ jobs:
         run: make gen-check
       - name: Simulation
         run: make sim
+        env:
+          FEED_MESSAGES: "100000"  # the feed decode's long run; 1,000,000 by default
       - name: Tool and host software tests
         run: make test-sw

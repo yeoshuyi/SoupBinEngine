@@ -116,3 +116,36 @@ seen in every lane.
   The values must be the ones `sw/proto/itch.py` decodes.
 - With no gaps inside frames, frames one cycle apart and some frames cut short, the records must
   still match, and the messages cut inside their fields must be dropped.
+
+## The decode on the feed port
+
+`rtl/l4_proto/feed_rx.sv` is the whole decode for one hot receive stream. `hdr_parse_l2l4` reads
+the Ethernet, IPv4 and UDP headers and gives the UDP payload's offset and length a cycle after the
+beat with the UDP header's last byte. Both the MoldUDP64 receive and the ITCH taps take the payload
+from there. A frame that is not UDP over IPv4, such as a SoupBinTCP session frame, gives no
+payload, so neither block sees it. The frame's last beat carries the verdict: `tuser` set (a bad
+FCS) keeps the session entry where it was. The records don't wait for the verdict; whatever acts
+on them holds them against it.
+
+`rtl/top/top_feed.sv` is `nic_core` with `feed_rx` on `hot_rx[FEED_PORT]`. `FEED_PORT` is a build
+parameter, 0 by default; the match table decides which frames of that port reach the hot path, and
+the other port's hot stream is unused. The session table's write and read ports and the decode's
+events and records are plain ports, for the trigger that follows. The `feed_port` register field
+of the tick-to-trade block (`csr/t2t.yaml`) reports the same parameter once that block's registers
+join the top.
+
+**Tests.** `tb/top/test_top_feed.py` checks the decode log against the host software: for every
+packet, the event the MoldUDP64 sequence model gives, and for every message, the record built from
+`sw/proto/itch.py`'s decode. The card model (`sw/hal/mock_t2t.py`, `feed_packet` and `tap_fields`)
+must read the same messages and trigger fields.
+- `top_feed`, with FEED_PORT 0 and 1: the host sends a synthetic feed out of the other port, with
+  gaps, duplicates, reordering and heartbeats, mixed with TCP and other frames the match table
+  leaves to the host. The decoder must see exactly the feed.
+- `tb/top/sim_wrap_feed.sv`, with FEED_PORT 0 and 1: the same decode behind plain AXI-Stream ports.
+  It replays the beats from a file and writes the log itself, so no testbench code runs per
+  cycle. Three sessions (one not in the session table), frames with a bad FCS, TCP and other frames
+  share the feed port; another feed on the other port must not be decoded. `FEED_MESSAGES` sets
+  the length: 1,000,000 by default, about 10 minutes per port; CI runs 100,000.
+
+`tb/l4_proto/test_feed_rx.py` drives `feed_rx` alone with gaps between beats and also checks that
+each event comes 4 cycles after the beat holding the MoldUDP64 header's last byte.

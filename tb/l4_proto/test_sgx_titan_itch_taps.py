@@ -21,35 +21,16 @@ from typing import Any
 import cocotb
 from cocotb.triggers import FallingEdge, RisingEdge
 
-from sw.proto import itch
 from sw.proto.fields.sgx_titan_itch import PROTOCOL
 from sw.proto.model import Field, Kind, Message, Value
 from sw.proto.moldudp64 import Packet
 from tb.l4_proto.test_mold_hdr_tap import HEADER, Bench, now
+from tb.lib.itch_taps import Rec, read_slot, tapped
 from tb.runner import run
 
-TAPS = PROTOCOL.taps
-IDX = {t.name: i for i, t in enumerate(TAPS)}
 TYPED = [m for m in PROTOCOL.messages if m.type is not None]
 UNKNOWN = sorted(set(range(256)) - {ord(m.type) for m in TYPED if m.type})
-PORT = {  # tap name -> output port
-    "order_book_id": "m_order_book_id",
-    "side": "m_side",
-    "quantity": "m_quantity",
-    "price": "m_price",
-    "timestamp_ns": "m_timestamp_ns",
-    "second": "m_second",
-    "printable": "m_printable",
-}
 MIN_LEN = 4  # shorter records can put three type bytes in one beat (msg_head drops the third)
-
-
-@dataclass(frozen=True)
-class Rec:
-    type: int
-    present: int
-    values: tuple[int, ...]  # per tap, 0 where absent
-    state: bool
 
 
 @dataclass(frozen=True)
@@ -85,36 +66,6 @@ def message(rng: random.Random) -> bytes:
     return data + (rng.randbytes(rng.randrange(1, 6)) if roll < 0.2 else b"")
 
 
-def tapped(data: bytes, whole: bool = True) -> tuple[Rec, int | None]:
-    """The record the message gives, from the decoder (if `whole`: not cut by the frame's end),
-    and the offset of its last tapped byte."""
-    try:
-        m = PROTOCOL.by_type(chr(data[0]))
-    except KeyError:
-        return Rec(data[0], 0, (0,) * len(TAPS), False), None
-    full = len(data) >= m.length
-    decoded = itch.decode(data) if full and whole else None
-    present, values, last = 0, [], None
-    for i, t in enumerate(TAPS):
-        f = t.field(m)
-        if f is None or f.end > len(data):
-            values.append(0)
-            continue
-        raw = int.from_bytes(data[f.offset : f.end], "big")
-        if decoded is not None:  # the host decoder reads the same value
-            v = decoded[f.name]
-            if isinstance(v, str):
-                seen: Value = int.from_bytes(v.ljust(f.size).encode("ascii"), "big")
-            else:
-                seen = f.none if v is None else v
-            assert isinstance(seen, int) and seen & ((1 << 8 * f.size) - 1) == raw, (f.name, v)
-        present |= 1 << i
-        values.append(raw)
-        last = max(last or 0, f.end - 1)
-    state = chr(data[0]) == "O" and bool(present & 1 << IDX["order_book_id"])
-    return Rec(data[0], present, tuple(values), state), last
-
-
 async def watch(dut: Any, got: list[tuple[int, Rec]], flags: list[str]) -> None:
     while True:
         await RisingEdge(dut.clk)  # these depend on the cycle's inputs: read before the edge
@@ -130,16 +81,7 @@ async def watch(dut: Any, got: list[tuple[int, Rec]], flags: list[str]) -> None:
             flags.append(f"slot 1 alone@{now()}")
         for k in range(2):
             if v >> k & 1:
-                vals = []
-                for t in TAPS:
-                    w = 8 * t.size
-                    vals.append(int(getattr(dut, PORT[t.name]).value) >> (w * k) & ((1 << w) - 1))
-                rec = Rec(
-                    int(dut.m_type.value) >> (8 * k) & 0xFF,
-                    int(dut.m_present.value) >> (len(TAPS) * k) & ((1 << len(TAPS)) - 1),
-                    tuple(vals),
-                    bool(int(dut.m_state.value) >> k & 1),
-                )
+                rec = read_slot(dut, k)
                 if int(dut.m_missed.value) >> k & 1:
                     flags.append(f"missed@{now()}")
                 got.append((now(), rec))

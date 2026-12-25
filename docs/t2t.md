@@ -146,6 +146,20 @@ For each message of a feed frame on the feed port, the block does the following:
 - **Outstanding orders.** The card cannot tell when the exchange is done with an order, so the
   host reports it (filled, canceled or rejected) through `outstanding_cmd`.
 
+In RTL these are `rtl/l3_infra/kill_latch.sv`, `hb_watchdog.sv` and `token_bucket.sv` (one bucket
+per flow, and one for the poison limiter). Their tests drive random register writes, kicks and
+takes, and check each cycle against the card model, which is looked at every cycle:
+- A write with both `set` and a keyed `clear` leaves the card killed.
+- `hb_timeout` has a write strobe, so a write of the same value restarts the count too. Within a
+  cycle the model checks the timer before it takes a write, so the RTL compares against the
+  previous cycle's timeout. A kick or a timeout write in the cycle the old timeout runs out still
+  lets that expiry through.
+- A bucket that is full stays a whole period from its next token, so a take from a full bucket
+  gets its token back `bucket_period` cycles later. A new `bucket_period` written while a bucket
+  refills takes effect from its next token, where the model recounts the current wait under the
+  new period. The two agree when the period is set with the buckets full, as the host does while
+  it configures the block.
+
 ### Auto-disarm
 
 These events take the credits of the entries they cover. Each is counted and logged; re-arming

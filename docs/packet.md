@@ -115,6 +115,27 @@ to fill from `proto/*.yaml`.
 - The `byte_tap` test uses an ITCH-shaped table: four fields in three layouts, a selector past the
   table, lengths that cut fields off, and up to three messages per frame.
 
+**One record per message.** `byte_tap_msg` is a `byte_tap` that waits for all of a message's
+fields and gives them together, with a tag carried from the reference (the type byte, for ITCH).
+The record comes in the cycle of the last field's `valid`, but no sooner than 2 cycles after the
+reference. A field can't arrive sooner than that, so a message with no fields gives its record no
+earlier than one with fields would. That keeps records in stream order when a short message
+follows a longer one. A reference or a flush while a message is waiting drops it (`dropped`).
+
+**First bytes.** `msg_head` turns the framer's records into references. A record is announced in
+the beat where its length completes, and its first byte (an ITCH type byte) is in that beat, or in
+lane 0 of the next one. `msg_head` gives up to two first bytes a beat, with each record's offset and
+length, in the beat that carries them. A third in one beat needs records of 3 bytes or less: it is
+dropped and `lost` pulses. A first byte past the end of a frame cut short gives nothing.
+
+**Tests.**
+- `test_msg_head.py` plays the framer over 400 frames of records from 0 to 60 bytes, with gaps and
+  cut frames. Each beat's heads must be the expected ones, in order, including records whose first
+  byte waits a beat and the third that is lost.
+- `test_byte_tap_msg.py` runs 300 frames with the same tables as the `byte_tap` test. Each record
+  must come in the cycle the tap model gives, with its fields and values. References and flushes
+  that come before a record must drop it.
+
 ## Checksums
 
 **`csum16`** sums the Internet checksum (RFC 1071) of a byte range of a frame as it streams. It is

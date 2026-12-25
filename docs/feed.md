@@ -1,7 +1,8 @@
 # Feed receive
 
 The market-data feed reaches the card as MoldUDP64 over UDP. This page covers the RTL that reads
-it on the hot path, in `rtl/l4_proto/`. The host's copy of the feed (`sw/book`) does its own
+it on the hot path, in `rtl/l4_proto/`: the packet headers (`moldudp64_rx`) and the fields of each
+ITCH message (`sgx_titan_itch_taps`). The host's copy of the feed (`sw/book`) does its own
 sequencing and recovery; the RTL only has to know, packet by packet, whether it can trust what
 follows.
 
@@ -61,3 +62,57 @@ the entry written.
 - `test_mold_hdr_tap.py` and `test_mold_seq_check.py` test the two parts on their own: every
   alignment, short and cut frames, `busy`, 3,000 random headers against the model, and a verdict
   that comes before its header's event.
+
+## ITCH field taps
+
+`sgx_titan_itch_taps` reads the hot-path fields of every SGX Titan ITCH message in a packet. The
+fields are the message type, the Order Book ID, side, quantity, price, timestamp, second and
+printable flag, wherever the type has them. The offsets come from the taps in
+`proto/sgx_titan_itch.yaml` (see [protocols](protocols.md)). Quantity is `quantity` in an Add Order
+or Trade and `executed_quantity` in an Order Executed. Price is `price` or `trade_price`. Nothing
+in the module names an offset.
+
+**The path.**
+1. `msg_framer` finds the messages after the MoldUDP64 header.
+2. `msg_head` gives each message's type byte in its beat. A cycle later, the type picks the offset
+   set and arms a tap. The register between them is there for timing: the framer's length decode
+   and the taps' arm logic don't fit in one 6.2 ns cycle together.
+3. Three `byte_tap_msg` take the messages in turn and give one record each.
+
+The record has the type, `m_present` (which taps the message has and holds), and the values. A
+tap the message lacks reads 0. `m_state` marks an Order Book State (`O`) message that holds its
+Order Book ID, so a truncated one can't disarm book 0. The trigger disarms the CAM entries armed
+on that book. Up to two records come in a cycle, in stream order.
+
+**Why three taps.** A message's fields are still being read when the next message starts, so one
+tap is not enough. Two are not enough either. Take a Seconds message followed by two more: the
+third type byte can arrive a cycle after the first. The first message's record comes 3 cycles
+after its type byte, so its tap would be re-armed before the record is out. With three taps, a tap
+is next armed three messages later. Messages are at least 4 bytes, so that type byte is 18 or more
+bytes on: at least 2 beats, and after the beat holding the first message's last tapped byte.
+
+**Latency.** A record comes 1 cycle after the beat holding the message's last tapped byte. It comes
+no sooner than 3 cycles after the beat holding its type byte. The second bound keeps records in
+order: a message's last tapped byte comes no later than the next message's type byte. For an Add
+Order, the price ends 33 bytes into the message, 4 or 5 beats after the type byte, so only the
+short messages (`T`, `S`, `O`, `R`, `G`) ever wait for the second bound.
+
+**Frames a cycle apart.** The taps arm a cycle after the type byte's beat and take a field in that
+beat from the block they keep. A beat of a new frame in between would replace that block, so frames
+must be at least a cycle apart. At the MAC's output they always are: the 802.3 gap and preamble
+(20 bytes) leave two blocks or more without a beat.
+
+**Frames cut short.** Three cycles after a frame's last beat, every record of the frame is out. A
+message still waiting then had a field past the frame's end. It is dropped (`dropped`), and the
+next frame starts on the first tap. A field in the last beat's lanes past `tkeep` reads whatever
+they hold. The frame's bad verdict rejects that frame downstream, as it does any action taken on
+it before the FCS.
+
+**Tests.** `tb/l4_proto/test_sgx_titan_itch_taps.py` sends 1,400 packets of random messages of
+every type, built with the Python field model. Some messages are shorter than their layout, some
+are longer, and some have unknown types. Messages start at every byte alignment, and every type is
+seen in every lane.
+- With gaps between beats, each message's record must match, in order and in the expected cycle.
+  The values must be the ones `sw/proto/itch.py` decodes.
+- With no gaps inside frames, frames one cycle apart and some frames cut short, the records must
+  still match, and the messages cut inside their fields must be dropped.

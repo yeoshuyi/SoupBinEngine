@@ -212,7 +212,7 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 | [exchange_sim.md](docs/exchange_sim.md) | The lab exchange: matching engine, market data, order sessions, other players |
 | [order_session.md](docs/order_session.md) | The host's order sessions: login, hand-off to the card, tokens, order state |
 | [packet.md](docs/packet.md) | Packet helpers for the hot path: parser, framer, taps, checksums, ASCII counter, stamper, template emitter |
-| [feed.md](docs/feed.md) | Feed receive on the card: MoldUDP64 sequence tracking and its events |
+| [feed.md](docs/feed.md) | Feed receive on the card: MoldUDP64 sequence tracking and the ITCH field taps |
 | [registers.md](docs/registers.md) | Register map format, the generator and access from Python |
 | [protocols.md](docs/protocols.md) | Protocol layouts, generated offsets and field tables, codecs, the synthetic feed |
 | [order_book.md](docs/order_book.md) | The host order book: why it lives on the host, sequencing, snapshots, updates for strategy logic |

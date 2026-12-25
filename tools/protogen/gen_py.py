@@ -6,7 +6,7 @@ encodes and decodes with exactly the layouts the RTL package was generated from.
 
 from __future__ import annotations
 
-from sw.proto.model import Field, Message, Protocol
+from sw.proto.model import Field, Message, Protocol, Tap
 
 INDENT = "    "
 
@@ -38,6 +38,10 @@ def _message(m: Message) -> list[str]:
     return lines
 
 
+def _tap(t: Tap) -> str:
+    return f"Tap(name={t.name!r}, fields={t.fields!r}, size={t.size}),"
+
+
 def tables(protocol: Protocol, source: str) -> str:
     """The Python module for `protocol` (before formatting)."""
     lines = [
@@ -47,7 +51,8 @@ def tables(protocol: Protocol, source: str) -> str:
         f"Status: {protocol.status.value}.",
         '"""',
         "",
-        "from sw.proto.model import Field, Kind, Message, Protocol, Status",
+        "from sw.proto.model import Field, Kind, Message, Protocol, Status"
+        + (", Tap" if protocol.taps else ""),
         "",
         "PROTOCOL = Protocol(",
         f"{INDENT}name={protocol.name!r},",
@@ -58,5 +63,9 @@ def tables(protocol: Protocol, source: str) -> str:
     ]
     for m in protocol.messages:
         lines += _message(m)
-    lines += [f"{INDENT}),", ")", ""]
+    lines.append(f"{INDENT}),")
+    if protocol.taps:
+        lines += [f"{INDENT}taps=(", *[f"{INDENT * 2}{_tap(t)}" for t in protocol.taps]]
+        lines.append(f"{INDENT}),")
+    lines += [")", ""]
     return "\n".join(lines)

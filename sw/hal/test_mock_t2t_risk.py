@@ -174,6 +174,28 @@ def test_the_end_of_an_owned_session_disarms_its_entries() -> None:
     assert card.t2t.credit(0) == 5 and card.t2t.read_log() == []
 
 
+def with_options(frame: bytes, options: bytes) -> bytes:
+    """`frame` with TCP options after its 20-byte header: data offset and IPv4 length to match."""
+    out = bytearray(frame[:54] + options + frame[54:])
+    out[46] = (20 + len(options)) // 4 << 4 | out[46] & 0x0F
+    out[16:18] = (int.from_bytes(frame[16:18], "big") + len(options)).to_bytes(2, "big")
+    return bytes(out)
+
+
+def test_the_session_payload_starts_after_the_tcp_options() -> None:
+    timestamps = bytes.fromhex("0101080a") + bytes(8)
+    eos = with_options(inbound(PSH | ACK, soupbintcp.encode("end_of_session")), timestamps)
+    card = Card(credits=5)
+    card.model.arrive(0, eos)
+    assert card.t2t.credit(0) == 0
+    (record,) = card.t2t.read_log()
+    assert record.reason == Reason.DISARM_SESSION
+    looks_like_eos = bytes.fromhex("00015a00")  # a length of 1, then "Z": options, not a packet
+    card = Card(credits=5)
+    card.model.arrive(0, with_options(inbound(PSH | ACK, b"\x00\x01H"), looks_like_eos))
+    assert card.t2t.credit(0) == 5 and card.t2t.read_log() == []
+
+
 def test_the_gate_order() -> None:
     card = Card(credits=1, rule=Rule(price_max=0), confirmed=True)
     card.t2t.regs.update("ctrl", arm_all=0)

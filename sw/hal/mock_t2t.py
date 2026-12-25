@@ -53,7 +53,8 @@ PREAMBLE = 8
 VERDICT_DELAY = 2  # from the ingress frame's last beat to its FCS verdict
 FCS = 4
 UDP_PAYLOAD_AT = 14 + 20 + 8  # IPv4 without options
-TCP_PAYLOAD_AT = 14 + 20 + 20
+TCP_AT = 14 + 20  # the TCP header, after an IPv4 header without options
+TCP_PAYLOAD_AT = TCP_AT + 20  # in the card's own frames, which carry no TCP options
 MOLD_HEADER = 20
 LOG_SIZE = 128
 COUNTERS = 32
@@ -381,7 +382,8 @@ class MockT2t:
             return
         flags = frame[47]
         ended = bool(flags & (RST | FIN))
-        data = frame[TCP_PAYLOAD_AT : 14 + int.from_bytes(frame[16:18], "big")]
+        start = TCP_AT + 4 * max(5, frame[TCP_AT + 12] >> 4)  # after the options, if any
+        data = frame[start : 14 + int.from_bytes(frame[16:18], "big")]
         i = 0
         while not ended and i + 3 <= len(data):  # SoupBinTCP packets, from the segment's start
             ended = data[i + 2] == END_OF_SESSION

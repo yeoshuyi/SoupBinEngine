@@ -453,7 +453,9 @@ class MockT2t:
         length = header[12]
         order_end = fire + TX_START + beat(PREAMBLE + length + FCS - 1)
         now = sof + fire
-        self._catch_up(now)  # the gates are checked at fire
+        # The card works the risk gates out the cycle before fire, so they see that cycle's state;
+        # the line's gates (rules, busy, deadline) are checked at fire.
+        self._catch_up(now - 1)
 
         def outcome(reason: Reason, tcp_seq: int = 0) -> None:
             self._count(reason)
@@ -477,11 +479,14 @@ class MockT2t:
             Reason.OUTSTANDING: lambda: bool(max_out) and self.outstanding[cam.flow] >= max_out,
             Reason.BUCKET: lambda: (
                 bool(bucket_period)
-                and bucket.refill(now, bucket_period, self._field("limits", "bucket_burst")) == 0
+                and bucket.refill(now - 1, bucket_period, self._field("limits", "bucket_burst"))
+                == 0
             ),
             Reason.POISON_RATE: lambda: (
                 bool(poison_period)
-                and self.poisons.refill(now, poison_period, self._field("limits", "poison_burst"))
+                and self.poisons.refill(
+                    now - 1, poison_period, self._field("limits", "poison_burst")
+                )
                 == 0
             ),
             Reason.RULE_MISS: lambda: confirmed and not passes,
@@ -489,6 +494,8 @@ class MockT2t:
             Reason.DEADLINE: lambda: verdict + self._field("ctrl", "deadline_margin") > order_end,
         }
         for gate in GATES:
+            if gate is Reason.RULE_MISS:
+                self._catch_up(now)
             if stops[gate]():
                 if gate is Reason.POISON_RATE:
                     self.poison_limited = True
@@ -500,9 +507,12 @@ class MockT2t:
         self.busy_until = sof + order_end
         bucket.take(bucket_period)
         if not poisoned:
-            self.credits[entry] -= 1
+            # Never below 0: a disarm in the fire cycle (watchdog, link) wins, as on the card.
+            self.credits[entry] = max(0, self.credits[entry] - 1)
             self.outstanding[cam.flow] = min(self.outstanding[cam.flow] + 1, 0xFF)
             return outcome(Reason.COMMITTED, tcp_seq)
+        # A poison is known on the order's last beat; the limiter takes its token then.
+        self.poisons.refill(sof + order_end, poison_period, self._field("limits", "poison_burst"))
         self.poisons.take(poison_period)
         if poison_period and self.poisons.level == 0:
             self.poison_limited = True

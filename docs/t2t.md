@@ -119,6 +119,10 @@ For each message of a feed frame on the feed port, the block does the following:
    Hard stops come first, then the entry's arming, the flow, the rate limits, the rules, and the
    line's timing last.
 
+   The card works out the gates from `KILL` to `POISON_RATE` in the cycle before fire, so they
+   see that cycle's state. A watchdog that expires at fire, or a token that comes at fire, is
+   too late for this trigger. The rules, `BUSY` and `DEADLINE` are checked at fire.
+
 4. **Send.** The order goes out (`FIRED`). On its last beat, it commits if the rules passed and
    the ingress frame's FCS is good (`COMMITTED`). A committed order advances the flow (SEQ, IP
    ID, Order Token) and takes one credit. Otherwise the order is poisoned with a bad FCS:
@@ -128,7 +132,9 @@ For each message of a feed frame on the feed port, the block does the following:
 
    A committed order also takes a token from its flow's bucket and counts as outstanding until
    the host reports it done (`T2t.report_done`). A poisoned order changes nothing (no SEQ, no
-   token, no credit) except that it takes a bucket token and a poison token.
+   token, no credit) except that it takes a bucket token and a poison token. The bucket token
+   goes at fire. The poison token goes on the order's last beat, when the card knows the order
+   is poisoned.
 
 ### Risk controls
 

@@ -327,3 +327,34 @@ def test_a_bucket_turned_on_with_room_gains_at_once() -> None:
     assert bucket.refill(10, 10, 8) == 5, "turned on with a higher burst: a token at once"
     assert bucket.refill(19, 10, 8) == 5
     assert bucket.refill(20, 10, 8) == 6
+
+
+def test_the_risk_gates_see_the_cycle_before_fire() -> None:
+    card = Card(credits=5)
+    card.feed(add())
+    (first,) = card.t2t.read_log()
+    card.sent()
+    for before_fire, through in ((0, True), (1, False)):  # the watchdog expires this long before
+        card.t2t.regs.write("hb_timeout", 50_000)
+        card.t2t.kick()  # the frame starts `idle` cycles after the kick, and fires `fire` later
+        card.feed(add(), idle=50_000 + before_fire - first.fire)
+        assert (len(card.sent()) == 1) is through, before_fire
+        last = card.t2t.read_log()[-1]
+        assert last.reason == (Reason.COMMITTED if through else Reason.WATCHDOG)
+        assert card.t2t.credit(0) == 0 and last.credit == 0, "the expiry cleared the credits"
+        card.t2t.regs.write("hb_timeout", 0)
+        card.t2t.kick()
+        card.t2t.set_credit(0, 5)
+
+
+def test_a_poison_token_comes_back_a_period_after_the_orders_last_beat() -> None:
+    for late, through in ((0, True), (-1, False)):
+        card = Card(credits=10, rule=Rule(price_max=0))  # every order is poisoned
+        card.t2t.regs.write("poison_period", 1_000)
+        card.t2t.regs.update("limits", poison_burst=1)
+        card.feed(add())
+        (first,) = card.t2t.read_log()
+        back = first.sof + first.order_end + 1_000  # the token's cycle
+        idle = back - card.model.cycles - first.fire + 1 + late  # the gates look at fire - 1
+        card.feed(add(), idle=idle)
+        assert reasons(card)[-1] == (Reason.POISON_RULE if through else Reason.POISON_RATE)

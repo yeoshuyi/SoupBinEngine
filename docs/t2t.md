@@ -194,6 +194,22 @@ A bound for a field the message type lacks passes:
 
 A message shorter than its type's fields is not a trigger.
 
+### Several rules on one book
+
+A book can have more than one CAM entry, as long as no message type is in two of their type
+masks. For example, entry 0 can buy on `A` offers for book 42 while entry 1 sells on `P` trades
+for the same book. Each entry keeps its own credits, flow and template.
+
+A type in two masks is refused (`check_cam`, and `validate` in `t2tctl`). The CAM takes the
+lowest matching entry, so the higher entry could never fire on that type. A rule that never
+fires would still look armed, and it would hide a mistake in the rule set. With no shared types,
+the result does not depend on entry order: one message matches at most one entry.
+
+The cost is that a rule cannot fall back to a second one on the same type, for example a tight
+price band first and a wider band second. Narrowing on the side mask has the same limit. That
+case needs a priority encoder over the rule checks, not over the CAM. The block does not do
+this, since every rule check would then sit on the trigger path.
+
 ### Send modes and timing
 
 Time is in card cycles (8 bytes a cycle), counted from the ingress frame's first beat.

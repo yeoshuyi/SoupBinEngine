@@ -1,0 +1,39 @@
+# The long replays, nightly, on a self-hosted runner that holds the licensed market data captures:
+# the feed decode over a million synthetic messages per port (CI runs 100,000), and every capture
+# under the runner's TESTDATA_DIR through the decode. The captures never leave the runner.
+#
+# The job runs only when the repository variable NIGHTLY_RUNNER is "true", so that without the
+# runner nothing queues. The runner carries the labels self-hosted, linux and testdata, has
+# Verilator and uv on PATH, and sets TESTDATA_DIR in its environment (the runner's .env file).
+# There is no pull_request trigger, so code from a fork never runs on the runner.
+name: nightly
+on:
+  schedule:
+    - cron: "0 18 * * *"  # 02:00 in Singapore, after the market closes
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+jobs:
+  long-replay:
+    if: vars.NIGHTLY_RUNNER == 'true'
+    runs-on: [self-hosted, linux, testdata]
+    timeout-minutes: 600
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5: pinned on a self-hosted runner
+        with:
+          submodules: true
+      - name: Python environment
+        run: uv sync --locked
+      - name: Captures are present
+        run: |
+          test -d "$TESTDATA_DIR" || { echo "TESTDATA_DIR is not set on this runner"; exit 1; }
+          find "$TESTDATA_DIR" -name '*.pcap' | grep -q . || { echo "no captures"; exit 1; }
+      - name: Feed decode, a million messages per port
+        run: uv run pytest -q tb/top/test_top_feed.py
+        env:
+          FEED_MESSAGES: "1000000"
+      - name: Every capture through the decode
+        run: uv run pytest -q tools/pcap_replay/test_source.py -k capture_day

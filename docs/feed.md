@@ -149,3 +149,41 @@ must read the same messages and trigger fields.
 
 `tb/l4_proto/test_feed_rx.py` drives `feed_rx` alone with gaps between beats and also checks that
 each event comes 4 cycles after the beat holding the MoldUDP64 header's last byte.
+
+## Replaying pcap files
+
+`tools/pcap_replay` sends the frames of a pcap file out of an interface. The X520's port 0
+(`ens16f0`) sits in network namespace `exch`, cabled to the card's SFP0, so the sender runs in
+there:
+
+```bash
+python -m tools.synth_titan_feed --out feed.pcap --events 100000
+python -m tools.pcap_replay feed.pcap                    # the capture's own spacing
+python -m tools.pcap_replay feed.pcap --topspeed         # as fast as the port takes them
+python -m tools.pcap_replay feed.pcap --pps 50000 --loop 3
+python -m tools.pcap_replay feed.pcap --multiplier 10 --dry-run   # print the command only
+```
+
+When tcpreplay is installed it does the sending, run as root with `ip netns exec`. Otherwise the
+tool runs itself again inside the namespace and sends each frame on a raw packet socket, exactly as
+the file holds it. It sleeps for long waits and spins for waits under a millisecond, because a sleep
+oversleeps by tens of microseconds, and it reports how many frames went out late. `--iface` and
+`--netns` pick another port (`--netns ''` for the current namespace).
+
+The testbenches read pcap files through `tools/pcap_replay/source.py`. `AxisSource` drives an
+AXI-Stream receive port from the frames: back to back, a cycle or more apart, or at the file's own
+spacing converted to clock cycles. `pcap_to_beats` writes the beats file that `sim_wrap_feed`
+replays at simulator speed. A pcap file has no FCS and no record of damage, so `tuser` stays low.
+
+**Tests.** `tools/pcap_replay/test_source.py` plays a synthetic feed's pcap file into `feed_rx` and
+into `sim_wrap_feed`; each decode log must equal the host software's reading. With
+`SOUPBIN_NETNS=1`, `test_replay.py` replays a feed from a namespace across a veth pair and captures
+it on the other end, byte for byte.
+
+**Nightly.** `.github/workflows/nightly.yml` runs the long replays on a self-hosted runner
+labelled `testdata`, which holds the licensed captures: `test_top_feed.py` at a million messages
+per port, and every `*.pcap` under the runner's `TESTDATA_DIR` through `sim_wrap_feed`. For a
+capture, the session table holds its four busiest sessions, each learning its first sequence
+number. The beats and log files go next to the capture and are deleted afterwards, so nothing
+derived from it leaves the runner. The job is skipped unless the repository variable
+`NIGHTLY_RUNNER` is `true`, and it has no pull request trigger.

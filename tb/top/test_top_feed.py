@@ -28,8 +28,20 @@ from sw.hal.match import route
 from sw.hal.nic import HOST_SINK, Nic
 from sw.pktio.feed import feed_entry
 from sw.pktio.port import FramePort
-from sw.proto.moldudp64 import Packet
-from tb.lib.feed_log import Line, Sent, check_card, expected, feed_frames, other_traffic
+from tb.lib.feed_log import (
+    H_PORTS,
+    SESSIONS,
+    Line,
+    Sent,
+    check_card,
+    expected,
+    feed_frames,
+    first_difference,
+    other_traffic,
+    parse_log,
+    read_event,
+    write_sessions,
+)
 from tb.lib.itch_taps import Rec, read_slot
 from tb.lib.mold_rx import EV_DUP, EV_END, EV_GAP, EV_NEW, EV_UNKNOWN, Event, Tracker
 from tb.lib.nic_bench import start_nic_core
@@ -37,33 +49,8 @@ from tb.runner import ROOT, run
 from tools.synth_titan_feed.feed import Config
 
 S = 4
-SESSIONS = [("SYNTH00001", True, 0), ("SYNTH00002", False, 1)]  # (name, learn, expected)
 GROUP, UDP_PORT = Config.group, Config.port
 MESSAGES = int(os.environ.get("FEED_MESSAGES", "1000000"))  # for the long run, at least
-H_PORTS = ("h_wr", "h_idx", "h_name", "h_expected", "h_valid", "h_learn", "h_rd_idx")
-
-
-def name_of(session: str) -> bytes:
-    return Packet(session, 1).encode()[:10]
-
-
-async def write_sessions(dut: Any, tracker: Tracker) -> None:
-    for idx, (session, learn, exp) in enumerate(SESSIONS):
-        await FallingEdge(dut.clk)
-        dut.h_wr.value, dut.h_idx.value = 1, idx
-        dut.h_name.value = int.from_bytes(name_of(session), "big")
-        dut.h_expected.value, dut.h_valid.value, dut.h_learn.value = exp, 1, learn
-        tracker.write(idx, name_of(session), exp, True, learn)
-    await FallingEdge(dut.clk)
-    dut.h_wr.value = 0
-
-
-def first_difference(got: list[Line], want: list[Line]) -> str | None:
-    bad = next((i for i, (g, w) in enumerate(zip(got, want, strict=False)) if g != w), None)
-    if bad is None and len(got) == len(want):
-        return None
-    at = bad if bad is not None else min(len(got), len(want))
-    return f"line {at} of {len(got)} (want {len(want)}): {got[at : at + 2]} != {want[at : at + 2]}"
 
 
 def kinds(log: list[Line]) -> set[int]:
@@ -82,17 +69,7 @@ async def watch(dut: Any, got: list[Line], flags: list[str]) -> None:
             flags.append("error")
         await FallingEdge(dut.clk)
         if int(dut.ev_valid.value):
-            got.append(
-                Event(
-                    int(dut.ev.value),
-                    int(dut.ev_sess.value),
-                    int(dut.ev_seq.value),
-                    int(dut.ev_count.value),
-                    int(dut.ev_skip.value),
-                    int(dut.ev_gap_first.value),
-                    int(dut.ev_gap_count.value),
-                )
-            )
+            got.append(read_event(dut))
         v = int(dut.m_valid.value)
         for k in range(2):
             if v >> k & 1:
@@ -224,23 +201,6 @@ def stimulus(feed_port: int, path: Path) -> list[Sent]:
             out.writelines(beat_lines(feed_port, frames[-1], rng, 0.02))
         out.write("q\n")
     return frames
-
-
-def parse_log(path: Path) -> tuple[list[Line], list[str]]:
-    log: list[Line] = []
-    flags: list[str] = []
-    for text in path.read_text().splitlines():
-        kind, *fields = text.split()
-        v = [int(x, 16) for x in fields]
-        if kind == "E":
-            log.append(Event(*v))
-        elif kind == "M":
-            log.append(Rec(v[0], v[1], tuple(v[2:9]), bool(v[9])))
-            if v[10]:
-                flags.append(f"missed: {text}")
-        else:
-            flags.append(text)
-    return log, flags
 
 
 def wrap_files(feed_port: int) -> tuple[Path, Path]:

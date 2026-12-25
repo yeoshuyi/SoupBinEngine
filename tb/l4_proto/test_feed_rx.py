@@ -14,57 +14,25 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 
-from sw.proto.moldudp64 import Packet
 from tb.l4_proto.test_mold_hdr_tap import PERIOD_PS, now
-from tb.lib.feed_log import Line, Sent, check_card, expected, feed_frames, is_udp, other_traffic
-from tb.lib.itch_taps import read_slot
+from tb.lib.feed_log import (
+    SESSIONS,
+    Line,
+    Sent,
+    check_card,
+    expected,
+    feed_frames,
+    is_udp,
+    other_traffic,
+    watch,
+    write_sessions,
+)
 from tb.lib.mold_rx import Event, Tracker
 from tb.runner import run
 
 S = 4
-SESSIONS = [("SYNTH00001", True, 0), ("SYNTH00002", False, 1)]  # (name, learn, expected)
 UNKNOWN_SESSION = "SYNTH00003"
 MOLD_HEADER_END = 14 + 20 + 8 + 20 - 1  # frame offset of the header's last byte
-
-
-def name_of(session: str) -> bytes:
-    return Packet(session, 1).encode()[:10]
-
-
-async def write_sessions(dut: Any, tracker: Tracker) -> None:
-    for idx, (session, learn, exp) in enumerate(SESSIONS):
-        await FallingEdge(dut.clk)
-        dut.h_wr.value, dut.h_idx.value = 1, idx
-        dut.h_name.value = int.from_bytes(name_of(session), "big")
-        dut.h_expected.value, dut.h_valid.value, dut.h_learn.value = exp, 1, learn
-        tracker.write(idx, name_of(session), exp, True, learn)
-    await FallingEdge(dut.clk)
-    dut.h_wr.value = 0
-
-
-async def watch(dut: Any, got: list[tuple[int, Line]], flags: list[str]) -> None:
-    while True:
-        await RisingEdge(dut.clk)  # these depend on the cycle's inputs: read before the edge
-        if int(dut.lost.value) or int(dut.dropped.value):
-            flags.append(f"lost or dropped@{now()}")
-        if int(dut.error.value) and int(dut.s_axis_tvalid.value):
-            flags.append(f"error@{now()}")
-        await FallingEdge(dut.clk)
-        if int(dut.ev_valid.value):
-            event = Event(
-                int(dut.ev.value),
-                int(dut.ev_sess.value),
-                int(dut.ev_seq.value),
-                int(dut.ev_count.value),
-                int(dut.ev_skip.value),
-                int(dut.ev_gap_first.value),
-                int(dut.ev_gap_count.value),
-            )
-            got.append((now(), event))
-        v = int(dut.m_valid.value)
-        for k in range(2):
-            if v >> k & 1:
-                got.append((now(), read_slot(dut, k)))
 
 
 async def drive(dut: Any, rng: random.Random, sent: Sent, gaps: float) -> list[int]:

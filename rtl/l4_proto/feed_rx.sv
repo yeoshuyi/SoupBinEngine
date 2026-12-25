@@ -4,10 +4,12 @@
 //
 // The input is the NIC's hot receive stream (nic_port's hot_rx_*): frames with the FCS stripped,
 // lane 0 aligned, tuser on the last beat for a bad FCS. A frame that is not UDP over IPv4 (a TCP
-// session frame, say) gives no payload, so neither block sees anything of it. The last beat is the
-// frame's verdict for the sequence check: a session entry moves only on a good one. The taps don't
-// wait for it; a consumer of the records holds them against the verdict (see
-// sgx_titan_itch_taps). Frames must be at least one idle cycle apart, as the MAC gives them.
+// session frame, say) gives no payload, so neither block sees anything of it. The IPv4 header
+// checksum is not checked: the match table has already picked the feed's frames, and the FCS
+// covers the header. The last beat is the frame's verdict for the sequence check: a session entry
+// moves only on a good one. The taps don't wait for it; a consumer of the records holds them
+// against the verdict (see sgx_titan_itch_taps). Frames must be at least one idle cycle apart, as
+// the MAC gives them.
 // Parameters : S (MoldUDP64 session entries, 1..16)
 // Latency    : the event 4 cycles after the beat with the MoldUDP64 header's last byte; a message
 //              record as sgx_titan_itch_taps gives it. The payload location is known 1 cycle

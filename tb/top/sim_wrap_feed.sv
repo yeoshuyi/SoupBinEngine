@@ -4,14 +4,14 @@
 //
 // After `start` rises it reads +beats=<file>, one line per cycle:
 //   <port> <tlast> <tuser> <tkeep hex> <tdata hex>   a beat on that port (the other port idle)
-//   . <n>                                            n idle cycles
+//   . <n>                                            n idle cycles (n >= 1)
 //   q                                                the end: done rises 16 cycles later
 // and writes +log=<file>, one line per output, in the order of the cycles (an event before the
 // records of its cycle, slot 0 before slot 1):
 //   E <ev> <sess> <seq> <count> <skip> <gap_first> <gap_count>
 //   M <type> <present> <order_book_id> <side> <quantity> <price> <timestamp_ns> <second>
 //     <printable> <state> <missed>
-//   F <lost> <dropped> <error>                       in a cycle with any of them (error with a beat)
+//   F <lost> <dropped> <error>                       a cycle with any (error only with a beat)
 // all in hex. The session table is written through the h_* ports.
 
 `default_nettype none
@@ -130,10 +130,14 @@ module sim_wrap_feed
                     tail = 16;
                 end else if (kind == ".") begin
                     n = $fscanf(fin, "%d", idle);
+                    if (n != 1 || idle < 1) $fatal(1, "sim_wrap_feed: bad idle count");
                     idle = idle - 1;
                 end else begin
                     n = $fscanf(fin, "%d %d %h %h", last, user, keep, data);
                     port = kind.atoi();
+                    if (n != 4 || (kind != "0" && kind != "1")) begin
+                        $fatal(1, "sim_wrap_feed: bad beat line");
+                    end
                     tdata[port]  <= data;
                     tkeep[port]  <= keep;
                     tvalid[port] <= 1'b1;

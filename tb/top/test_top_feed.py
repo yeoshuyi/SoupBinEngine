@@ -78,6 +78,8 @@ async def watch(dut: Any, got: list[Line], flags: list[str]) -> None:
         await RisingEdge(dut.clk)
         if int(dut.lost.value) or int(dut.dropped.value):
             flags.append("lost or dropped")
+        if int(dut.error.value) and int(dut.hot_rx_tvalid.value) >> int(dut.FEED_PORT.value) & 1:
+            flags.append("error")
         await FallingEdge(dut.clk)
         if int(dut.ev_valid.value):
             got.append(

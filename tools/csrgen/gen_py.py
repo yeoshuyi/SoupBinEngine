@@ -29,6 +29,8 @@ def _register(r: Register) -> str:
         args += [f"count={r.count}", f"stride={r.stride:#x}"]
     if r.description:
         args.append(f"description={r.description!r}")
+    if r.strobe:
+        args.append("strobe=True")
     return f"Register({', '.join(args)})"
 
 

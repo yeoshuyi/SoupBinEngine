@@ -174,6 +174,28 @@ def test_the_end_of_an_owned_session_disarms_its_entries() -> None:
     assert card.t2t.credit(0) == 5 and card.t2t.read_log() == []
 
 
+def with_options(frame: bytes, options: bytes) -> bytes:
+    """`frame` with TCP options after its 20-byte header: data offset and IPv4 length to match."""
+    out = bytearray(frame[:54] + options + frame[54:])
+    out[46] = (20 + len(options)) // 4 << 4 | out[46] & 0x0F
+    out[16:18] = (int.from_bytes(frame[16:18], "big") + len(options)).to_bytes(2, "big")
+    return bytes(out)
+
+
+def test_the_session_payload_starts_after_the_tcp_options() -> None:
+    timestamps = bytes.fromhex("0101080a") + bytes(8)
+    eos = with_options(inbound(PSH | ACK, soupbintcp.encode("end_of_session")), timestamps)
+    card = Card(credits=5)
+    card.model.arrive(0, eos)
+    assert card.t2t.credit(0) == 0
+    (record,) = card.t2t.read_log()
+    assert record.reason == Reason.DISARM_SESSION
+    looks_like_eos = bytes.fromhex("00015a00")  # a length of 1, then "Z": options, not a packet
+    card = Card(credits=5)
+    card.model.arrive(0, with_options(inbound(PSH | ACK, b"\x00\x01H"), looks_like_eos))
+    assert card.t2t.credit(0) == 5 and card.t2t.read_log() == []
+
+
 def test_the_gate_order() -> None:
     card = Card(credits=1, rule=Rule(price_max=0), confirmed=True)
     card.t2t.regs.update("ctrl", arm_all=0)
@@ -282,3 +304,26 @@ def test_a_bucket_ignores_a_look_from_before_its_stamp() -> None:
     bucket.take(100)
     assert bucket.refill(900, 100, 4) == 3
     assert bucket.refill(1100, 100, 4) == 4
+
+
+def test_a_new_bucket_period_counts_from_the_next_token() -> None:
+    bucket = Bucket()
+    bucket.refill(0, 10, 4)
+    bucket.take(10)
+    bucket.take(10)  # 2 left; the wait for the next token started at 0, under period 10
+    assert bucket.refill(3, 5, 4) == 2, "period 5 from cycle 3: the wait under way keeps 10"
+    assert bucket.refill(9, 5, 4) == 2
+    assert bucket.refill(10, 5, 4) == 3
+    assert bucket.refill(14, 5, 4) == 3
+    assert bucket.refill(15, 5, 4) == 4, "the next wait is the new period"
+    bucket.take(5)
+    assert bucket.refill(19, 1000, 4) == 3, "taken from full at 15: that wait is under 5"
+    assert bucket.refill(20, 1000, 4) == 4
+
+
+def test_a_bucket_turned_on_with_room_gains_at_once() -> None:
+    bucket = Bucket()
+    assert bucket.refill(0, 0, 4) == 4  # no limit: full
+    assert bucket.refill(10, 10, 8) == 5, "turned on with a higher burst: a token at once"
+    assert bucket.refill(19, 10, 8) == 5
+    assert bucket.refill(20, 10, 8) == 6

@@ -53,7 +53,8 @@ PREAMBLE = 8
 VERDICT_DELAY = 2  # from the ingress frame's last beat to its FCS verdict
 FCS = 4
 UDP_PAYLOAD_AT = 14 + 20 + 8  # IPv4 without options
-TCP_PAYLOAD_AT = 14 + 20 + 20
+TCP_AT = 14 + 20  # the TCP header, after an IPv4 header without options
+TCP_PAYLOAD_AT = TCP_AT + 20  # in the card's own frames, which carry no TCP options
 MOLD_HEADER = 20
 LOG_SIZE = 128
 COUNTERS = 32
@@ -144,21 +145,27 @@ def tap_fields(frame: bytes, at: int) -> tuple[int, int, int | None, int | None]
 
 @dataclass
 class Bucket:
-    """A token bucket: one token every `period` cycles, up to `burst`; period 0 is no limit."""
+    """A token bucket: one token every `period` cycles, up to `burst`; period 0 is no limit.
+    Each wait for a token keeps the period it started with, as the card's down-counter does: a
+    new period counts from the next token, or at once while the bucket is full."""
 
     level: int = -1  # full on first use
-    stamp: int = 0
+    stamp: int = 0  # when the wait under way started
+    wait: int = 0  # the period it started with
 
     def refill(self, now: int, period: int, burst: int) -> int:
         if self.level < 0 or period == 0:
-            self.level, self.stamp = burst, now
-        else:  # events come stamped in order, but not every look is later
-            gained = max(0, now - self.stamp) // period
-            self.level = min(burst, self.level + gained)  # a lower burst drops tokens at once
-            if self.level == burst:
-                self.stamp = max(self.stamp, now)
-            else:
-                self.stamp += gained * period
+            self.level, self.stamp, self.wait = burst, now, period
+            return self.level
+        self.level = min(self.level, burst)  # a lower burst drops tokens at once
+        if self.level < burst and self.wait == 0:  # the period was off: a token is due at once
+            self.level, self.stamp, self.wait = self.level + 1, now, period
+        while self.level < burst and now - self.stamp >= self.wait:
+            self.level += 1
+            self.stamp += self.wait
+            self.wait = period
+        if self.level == burst:  # events come stamped in order, but not every look is later
+            self.stamp, self.wait = max(self.stamp, now), period
         return self.level
 
     def take(self, period: int) -> None:
@@ -377,7 +384,8 @@ class MockT2t:
             return
         flags = frame[47]
         ended = bool(flags & (RST | FIN))
-        data = frame[TCP_PAYLOAD_AT : 14 + int.from_bytes(frame[16:18], "big")]
+        start = TCP_AT + 4 * max(5, frame[TCP_AT + 12] >> 4)  # after the options, if any
+        data = frame[start : 14 + int.from_bytes(frame[16:18], "big")]
         i = 0
         while not ended and i + 3 <= len(data):  # SoupBinTCP packets, from the segment's start
             ended = data[i + 2] == END_OF_SESSION

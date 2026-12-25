@@ -52,7 +52,9 @@ ignored.
 
 `<register>_wr` pulses on every write to the register, whichever bytes it strobes, in the same
 cycle as the new field values appear. Logic that only needs a command bit should act on that bit
-together with the strobe, so that a write which leaves the bit at 0 does nothing.
+together with the strobe, so that a write which leaves the bit at 0 does nothing. A register
+with no `wo` field gets the strobe too when it sets `strobe: true`. `hb_timeout` does this,
+because a write restarts the watchdog even when it leaves the value as it was.
 
 Names must give a module that compiles, so `make gen` rejects a block where two ports, parameters
 or internal signals (`reg_*`, `wmask`, `wbits`, `wr_<register>` address hits) would share a name,

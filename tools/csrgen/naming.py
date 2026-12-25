@@ -97,7 +97,7 @@ def param_name(reg: Register, field: Field) -> str:
 
 
 def has_strobe(reg: Register) -> bool:
-    return any(f.access is Access.WO for f in reg.fields)
+    return reg.strobe or any(f.access is Access.WO for f in reg.fields)
 
 
 def is_written(reg: Register) -> bool:

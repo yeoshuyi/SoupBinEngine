@@ -253,7 +253,8 @@ BLOCK = Block(
             name="hb_timeout",
             offset=0xD0,
             fields=(Field(name="value", lsb=0, width=32, access=Access.RW),),
-            description="Watchdog timeout in cycles; 0 turns it off.",
+            description="Watchdog timeout in cycles; 0 turns it off. A write restarts the count.",
+            strobe=True,
         ),
         Register(
             name="bucket_period",

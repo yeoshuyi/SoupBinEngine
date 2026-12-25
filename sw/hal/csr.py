@@ -69,6 +69,7 @@ class Register:
     count: int = 1
     stride: int = 0
     description: str = ""
+    strobe: bool = False  # the RTL gets a `<name>_wr` pulse per write, as with wo fields
 
     def address(self, index: int = 0) -> int:
         """Byte offset of copy `index` within the block."""

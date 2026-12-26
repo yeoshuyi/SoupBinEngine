@@ -10,7 +10,8 @@ The host sets up three TCP flows on port 0:
 Midway the host takes flow 0 back, carries on from the state it reads, sends a few frames itself
 and hands the flow over again. Everything arrives on port 1. On flows 0 and 1, the frames that
 arrive whole must carry SEQ without a gap, IP IDs one apart and rising tokens, with good checksums;
-the card's final state must follow from them.
+the card's final state must follow from them. The card's retransmit ring, read back over the bus,
+must hold the newest of those it committed (all but the host's own untagged ones) as they arrived.
 """
 
 from __future__ import annotations
@@ -25,8 +26,19 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge, Timer
 from scapy.layers.inet import IP, TCP
 from scapy.layers.l2 import Ether
 
-from sw.hal.flows import CtrFormat, Field, Flow, FlowTag, ctr_cfg
-from sw.hal.nic import Nic
+from sw.hal.csr import BusError
+from sw.hal.flows import (
+    RETX_MAX,
+    RETX_SLOT_BYTES,
+    RETX_SLOTS,
+    CtrFormat,
+    Field,
+    Flow,
+    FlowTag,
+    RetxFrame,
+    ctr_cfg,
+)
+from sw.hal.nic import RETX_BASE, WINDOW_BYTES, Nic
 from tb.lib.nic_bench import start_nic_core
 from tb.runner import run
 
@@ -169,6 +181,23 @@ def check_flow(frames: list[bytes], start: Model) -> Model:
     return m
 
 
+def check_retx(nic: Nic, committed: list[RetxFrame]) -> None:
+    """The ring holds the committed frames that fit a slot, the newest of them readable; its
+    window repeats and refuses writes."""
+    kept = [f for f in committed if len(f.data) <= RETX_MAX]
+    head, frames = nic.retx_frames()
+    assert (head, nic.regs.read("retx_oversize")) == (len(kept), len(committed) - len(kept))
+    assert frames == kept[-min(head, RETX_SLOTS - 1) :]
+    assert {f.hot for f in frames} == {False, True} and len(kept) < len(committed)
+    again = RETX_BASE + WINDOW_BYTES - RETX_SLOTS * RETX_SLOT_BYTES
+    assert nic.bus.read32(again) == nic.bus.read32(RETX_BASE)
+    try:
+        nic.bus.write32(RETX_BASE, 0)
+    except BusError:
+        return
+    raise AssertionError("the ring's window took a write")
+
+
 @cocotb.test()
 async def flows_stay_gap_free_through_hand_offs_and_preemption(dut: Any) -> None:
     for name in ("hot_tx_flow", "hot_tx_ctr", "hot_tx_tdata", "hot_tx_tkeep"):
@@ -208,6 +237,8 @@ async def flows_stay_gap_free_through_hand_offs_and_preemption(dut: Any) -> None
         sent = {"host0": 0, "poisoned0": 0, "host2": 0, "own0": 0, "bad": 0}
         expect2: list[bytes] = []
         got: dict[int, list[bytes]] = {0: [], 1: [], 2: []}
+        arrived: list[RetxFrame] = []  # flows 0 and 1, as they arrived whole
+        untagged: set[bytes] = set()  # the host's own frames of flow 0
 
         def drain() -> None:
             for rx in nic.receive(1):
@@ -216,7 +247,10 @@ async def flows_stay_gap_free_through_hand_offs_and_preemption(dut: Any) -> None
                 else:
                     pkt = Ether(rx.data)
                     assert TCP in pkt, f"not TCP: {rx.data.hex()}"
-                    got[pkt[TCP].sport - 40000].append(rx.data)
+                    flow = pkt[TCP].sport - 40000
+                    got[flow].append(rx.data)
+                    if flow < 2:
+                        arrived.append(RetxFrame(flow, flow == 1, rx.data))
 
         def send(frames: list[bytes], tags: list[FlowTag | None], poison: bool = False) -> None:
             while frames:
@@ -253,7 +287,9 @@ async def flows_stay_gap_free_through_hand_offs_and_preemption(dut: Any) -> None
         back = table.take_back(0)
         for _ in range(4):
             payload = soup(rng, b"O", token(unbcd(back.ctr)))
-            send([frame(flows[0], payload, back.seq, back.ack, back.ip_id)], [None])
+            data = frame(flows[0], payload, back.seq, back.ack, back.ip_id)
+            untagged.add(data)
+            send([data], [None])
             back = Flow(
                 back.local_ip, back.remote_ip, back.local_port, back.remote_port,
                 (back.seq + len(payload)) & 0xFFFFFFFF, back.ack, (back.ip_id + 1) & 0xFFFF,
@@ -268,11 +304,13 @@ async def flows_stay_gap_free_through_hand_offs_and_preemption(dut: Any) -> None
         card_frames(40)
         wait(3000)
         stop_hot()
+        card_frames(12)  # host frames among the ring's newest, after the hot frames
         wait(3000)
         for _ in range(20):
             drain()
             wait(200)
         assert nic.counters(1).rx_drops == 0
+        check_retx(nic, [f for f in arrived if f.data not in untagged])
         # The host's own flow passes untouched: what arrives whole is what was sent, in order (a
         # hot frame may have cut some).
         rest = iter(expect2)

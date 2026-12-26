@@ -17,15 +17,21 @@ WORDS = 16
 
 
 async def _ram(dut: Any, mem: dict[int, int]) -> None:
-    """A RAM with a registered read, and the writes the port makes."""
+    """A RAM with a registered read (two registers with RD_LATENCY 2), and the writes the port
+    makes."""
+    latency = int(dut.RD_LATENCY.value)
+    word = 0  # the RAM's first register, ahead of its output register
     while True:
         await RisingEdge(dut.clk)
         if int(dut.ram_wr_en.value):
             mem[int(dut.ram_wr_addr.value)] = int(dut.ram_wr_data.value)
-        if int(dut.ram_rd_en.value):
-            addr = int(dut.ram_rd_addr.value)
+        older = word
+        read = bool(int(dut.ram_rd_en.value))
+        if read:
+            word = mem.get(int(dut.ram_rd_addr.value), 0)
+        if latency == 2 or read:
             await FallingEdge(dut.clk)
-            dut.ram_rd_data.value = mem.get(addr, 0)
+            dut.ram_rd_data.value = word if latency == 1 else older
 
 
 @cocotb.test()
@@ -72,6 +78,7 @@ async def lanes_of_wide_words(dut: Any) -> None:
     assert int((await master.read(beyond, 4)).resp) == 2
 
 
-@pytest.mark.parametrize("width", [64, 128])
-def test_axil_ring_port(width: int) -> None:
-    run("axil_ring_port", __file__, {"W": width, "WORDS": WORDS, "AW": 9}, tag=f"w{width}")
+@pytest.mark.parametrize("width, latency", [(64, 1), (128, 1), (64, 2)])
+def test_axil_ring_port(width: int, latency: int) -> None:
+    params = {"W": width, "WORDS": WORDS, "AW": 9, "RD_LATENCY": latency}
+    run("axil_ring_port", __file__, params, tag=f"w{width}l{latency}")

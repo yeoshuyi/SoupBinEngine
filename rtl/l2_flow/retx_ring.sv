@@ -17,9 +17,9 @@
 // the table has moved the flow's SEQ past it, so the host may need to resend it. Only ring_rst
 // clears head and oversize, and the RAM is never cleared.
 // Parameters : SLOTS (a power of 2), SLOT_WORDS (8-byte words per slot, a power of 2)
-// Latency    : head steps 2 clock edges after the edge that takes a kept frame's last beat, with the
-//              header word written on that same edge; oversize steps 1 edge after it; rd_data is
-//              2 cycles after rd_en
+// Latency    : head steps 2 clock edges after the edge that takes a kept frame's last beat, with
+//              the header word written on that same edge; oversize steps 1 edge after it; rd_data
+//              is 2 cycles after rd_en
 // Back-press.: none; the stream is only watched
 // Resources  : SLOTS x SLOT_WORDS x 64 bits of UltraRAM, about 70 LUTs and 180 flip-flops
 

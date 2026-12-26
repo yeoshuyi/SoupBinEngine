@@ -58,6 +58,7 @@ TCP_PAYLOAD_AT = TCP_AT + 20  # in the card's own frames, which carry no TCP opt
 MOLD_HEADER = 20
 LOG_SIZE = 128
 COUNTERS = 32
+CAM_WORD1_BITS = 0x80000F3F  # what a CAM entry keeps of word 1: valid, flow and slot
 TABLE_ROWS = {Table.CAM: 64, Table.RULES: 64, Table.TEMPLATES: 64}
 ORDER_BOOK_STATE, STATE_OBID_AT = ord("O"), 5
 RST, FIN = 0x04, 0x01
@@ -340,6 +341,8 @@ class MockT2t:
             return 0
         if read:
             return rows[row][word]
+        if table_no == Table.CAM and word == 1:
+            value &= CAM_WORD1_BITS
         rows[row][word] = value
         if a.field("autoinc").get(self.cursor):
             self.cursor = a.field("word").put(self.cursor, word + 1)

@@ -69,6 +69,15 @@ read of the active bank waits for a cycle in which the hot path does not read, a
 for `swap_ok`, which the trigger raises between feed frames. Each hot read carries the bank it was
 issued to, so a read in flight across a swap still returns the bank it asked for.
 
+`t2t_tables` (`rtl/l5_t2t`) is the indirect port in RTL. It drives the CAM, the rules and the
+templates (each template slot split into even and odd 32-bit words, so the emitter reads a whole
+8-byte beat at once), the header rows (`t2t_hdr_regs`, in registers, double-banked) and the log's
+read port. It fetches the word at the cursor whenever the cursor moves, so `tbl_rdata` is ready
+when read, and raises `busy` until then; `busy` holds the next host access in the clock crossing.
+A command takes 2 to 22 cycles, the most for the RAM tables. A swap also waits for `swap_ok`, at
+most the frame in flight, and every host access waits behind it, `kill` included. A CAM entry
+keeps only valid, flow and slot of its word 1; the other bits read back 0.
+
 ## The order frame
 
 An order is the flow's header row (frame bytes 0 to 47: Ethernet, IPv4 and TCP up to its flags)

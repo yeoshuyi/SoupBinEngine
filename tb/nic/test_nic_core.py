@@ -1,20 +1,24 @@
 """cocotb tests for nic_core: a pcap round trip through the host rings over AXI-Lite, both cages.
 
-A cable joins the cages: what port 0 sends arrives on port 1 and the other way round. The host
-sends every frame of a pcap out of one cage and reads it back from the other cage's receive ring,
-byte for byte. The host side is the host software itself, `sw.hal.nic.Nic`, run in a thread over
-the simulated AXI-Lite bus (`sw.hal.sim.SimBus`). The mock card in `sw.hal.mock_nic` must answer
-the host as this RTL does.
+A cable joins the cages: what port 0 sends arrives on port 1 and the other way round. The host sends
+every frame of a pcap out of one cage and reads it back from the other cage's receive ring, byte for
+byte. The windows past the rings answer DECERR, or with T2T = 1 the tick-to-trade window reaches the
+block behind m_t2t_axil. The host side is the host software itself, `sw.hal.nic.Nic`, run in a
+thread over the simulated AXI-Lite bus (`sw.hal.sim.SimBus`). The mock card in `sw.hal.mock_nic`
+must answer the host as this RTL does.
 """
 
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import cocotb
 from cocotb.task import bridge, resume
 from cocotb.triggers import ClockCycles
+from cocotbext.axi import AxiLiteBus, AxiLiteRam
 
 from sw.hal.csr import BusError, CsrBlock, CsrBus
 from sw.hal.mock_nic import SYSMON_CODES, MockNic
@@ -29,8 +33,18 @@ async def _start(dut: Any) -> SimBus:
     return await start_nic_core(dut)
 
 
-# Addresses that must answer with an error: an unmapped register, past a header ring, past the map.
-ERROR_ADDRESSES = (0x3FC, window(0, Ring.RX_HEADER) + SLOTS * HEADER_BYTES, 9 * 0x20000)
+WINDOW = 0x20000
+T2T_WINDOW, SPARE_WINDOW = 9 * WINDOW, 10 * WINDOW
+# Addresses that must answer with an error: an unmapped register, past a header ring, the windows
+# that are not built, past the map.
+ERROR_ADDRESSES = (
+    0x3FC,
+    window(0, Ring.RX_HEADER) + SLOTS * HEADER_BYTES,
+    T2T_WINDOW,
+    SPARE_WINDOW,
+    SPARE_WINDOW + WINDOW - 4,
+    11 * WINDOW,
+)
 
 
 def _answers(bus: CsrBus) -> list[int | str]:
@@ -222,5 +236,56 @@ async def sysmon_reads_through_the_drp_window(dut: Any) -> None:
     assert repeat == SYSMON_CODES[0x00], "the DRP repeats every 1 KB"
 
 
+def _refused(access: Callable[[], object]) -> bool:
+    try:
+        access()
+    except BusError:
+        return True
+    return False
+
+
+@cocotb.test()
+async def windows_not_built_refuse_writes(dut: Any) -> None:
+    bus = await _start(dut)
+
+    @bridge
+    def host() -> list[bool]:
+        return [
+            _refused(partial(bus.write32, address, 0x5A5A5A5A))
+            for address in (T2T_WINDOW, SPARE_WINDOW)
+        ]
+
+    assert await host() == [True, True]
+
+
+@cocotb.test()
+async def t2t_window_reaches_the_exported_port(dut: Any) -> None:
+    ram = AxiLiteRam(
+        AxiLiteBus.from_prefix(dut, "m_t2t_axil"), dut.host_clk, dut.host_rst, size=WINDOW
+    )
+    bus = await _start(dut)
+
+    @bridge
+    def host() -> tuple[list[int], list[bool]]:
+        bus.write32(T2T_WINDOW + 0x40, 0x11223344)
+        bus.write32(T2T_WINDOW + WINDOW - 4, 0x55667788)
+        read = [bus.read32(T2T_WINDOW + at) for at in (0x40, WINDOW - 4)]
+        spare = [
+            _refused(lambda: bus.read32(SPARE_WINDOW + 0x40)),
+            _refused(lambda: bus.write32(SPARE_WINDOW + 0x40, 0)),
+        ]
+        return read, spare
+
+    read, spare = await host()
+    assert read == [0x11223344, 0x55667788]
+    assert ram.read_dword(0x40) == 0x11223344, "the port sees the offset into the window"
+    assert ram.read_dword(WINDOW - 4) == 0x55667788
+    assert spare == [True, True]
+
+
 def test_nic_core() -> None:
-    run("nic_core", __file__)
+    run("nic_core", __file__, test_filter="^(?!.*exported_port)")
+
+
+def test_nic_core_t2t() -> None:
+    run("nic_core", __file__, {"T2T": 1}, test_filter="exported_port")

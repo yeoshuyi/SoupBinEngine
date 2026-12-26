@@ -53,8 +53,9 @@ steps past its last value wraps and sets `wrapped`, because a token would then r
 `flow_stamper` sits between the transmit mux and the MAC, so it sees every frame of the order port
 in wire order. On the wire, the IP ID and the IP checksum come before the 4-tuple that names the
 flow, and the TCP checksum comes before the token. So a frame can't be identified from its headers
-in time. Instead every frame carries a tag: hot, stamp, counter, flow. The host sets it through its
-ring, and the hot path by construction. The flow's state is read at the frame's first beat.
+in time. Instead every frame carries a tag: from the hot input, already stamped (hot), asking to be
+stamped, counter, flow. The host sets it through its ring, and the hot path on its inputs. The
+flow's state is read at the frame's first beat.
 
 **Host frames on a flow the card owns** get the IP ID, SEQ, ACK and, with the counter flag, the
 Order Token written in as they pass. Both checksums are fixed by adding the new values' words. The
@@ -67,7 +68,8 @@ drops it and the flow doesn't advance) if:
 - it has IPv4 or TCP options (the layout is fixed);
 - it asks for the token but its message type isn't the configured one.
 
-**Hot frames** pass untouched: they are stamped before they fire.
+**Hot frames** either pass untouched, stamped before they fire, or ask to be stamped
+(`hot_tx_stamp`). Those are treated exactly as host frames are, under the same contract and checks.
 
 **Every tracked frame** reports its start and end to the flow table on the beats themselves, so
 the table changes on the same clock edge. A frame of the same flow right behind it then reads the
@@ -103,7 +105,7 @@ carry SEQ without a gap and tokens that only go up.
 Built with `FLOWS` above 0 (`make nic-bit FLOWS=16`), port 0 of the NIC is an order port:
 
 ```text
- hot input ─────────(tag: hot, flow, ctr)──────┐
+ hot input ─────────(tag: flow, ctr, stamp)────┐
                                                ├─► transmit mux ─► flow_stamper ─► MAC
  host transmit ring ─(tag from the header)─────┘          ▲    │
                                                     st    │    │ frm_begin / frm_end
@@ -113,7 +115,12 @@ Built with `FLOWS` above 0 (`make nic-bit FLOWS=16`), port 0 of the NIC is an or
 - **The tag.** Every frame carries its tag through the mux on every beat: a parked first beat
   and a cut frame's closing beat included.
   - A host frame takes its tag from its ring header (`stamp`, `ctr`, `flow`).
-  - The hot path names its flow and whether the frame carries the counter.
+  - The hot path names its flow, whether the frame carries the counter and whether it is to be
+    stamped.
+- **Feedback to the hot path.** `hot_tx_end` pulses when the MAC has taken the last beat of a hot
+  frame, one cycle after it, with `hot_tx_poisoned` if the frame was poisoned. `flow_owned` marks
+  the flows the card owns. `flow_watch` reads the port's stripped receive stream and reports the
+  end of a card-owned session (RST, FIN or a SoupBinTCP End of Session) on `flow_end_*`.
 - **Host commands.** The host drives the table from its own clock through `flow_host`, one
   command at a time:
   - set `flow_cmd` and `flow_value`, write `flow_go`, and wait for `flow_status.busy` to clear;
@@ -129,7 +136,8 @@ Built with `FLOWS` above 0 (`make nic-bit FLOWS=16`), port 0 of the NIC is an or
   A ring reset alone clears every flow. If it lands during a frame, that frame's end may still
   step the cleared entry; `set_up` rewrites every field anyway.
 - **Flow numbers.** Every flow number must be below `FLOWS`. The driver checks the host's tags.
-  A hot frame isn't checked against its flow's 4-tuple, so the hot path must keep to it.
+  An already stamped hot frame isn't checked against its flow's 4-tuple, so the hot path must keep
+  to it.
 
 ### The host side
 
@@ -161,11 +169,12 @@ segment, the host can resend it as sent, even a frame only the card built.
 
 ### One rule for the hot path
 
-A hot frame is pre-stamped from the flow's state when it fires. If a host frame of the same flow
-is ahead of it in the mux and reaches the wire whole, that frame advances the flow after the hot
-frame was stamped. The two frames would then carry the same SEQ. So the hot path fires on a flow
-only while the host has no frame of that flow queued, which is the normal case: once a flow is
-the card's, the host sends on it only through the card's stamp. The test keeps to this rule too.
+A pre-stamped hot frame takes its numbers from the flow's state when it fires. If a host frame of
+the same flow is ahead of it in the mux and reaches the wire whole, that frame advances the flow
+after the hot frame was stamped. The two frames would then carry the same SEQ. So the hot path fires
+on a flow only while the host has no frame of that flow queued, which is the normal case: once a
+flow is the card's, the host sends on it only through the card's stamp. The test keeps to this rule
+too.
 
 ### Tests
 

@@ -10,17 +10,23 @@
 //   0x40000 + p x 0x80000: port p receive headers (slot s at 16 s, host_pkt_pkg::pkt_hdr_t)
 //   0x60000 + p x 0x80000: port p transmit data  (write-only)
 //   0x80000 + p x 0x80000: port p transmit headers (write-only)
+//   0x120000: the tick-to-trade block (T2T = 1: m_t2t_axil_*; else DECERR)
+//   0x140000: not built (DECERR)
 // A 64-bit data word or 128-bit header is written lane by lane, its top 32-bit lane last
 // (axil_ring_port). The match table and preempt_en cross into clk through per-bit synchronisers:
 // change table entries while the traffic they match is quiet, or a frame may be routed by a
 // half-written entry. Status crosses the other way; the traffic counters cross as snapshots.
 // With FLOWS > 0, port 0 is an order port: its flow table (FLOWS flows) takes host commands
 // through the flow_* registers, and its transmit stamper stamps the frames of the flows the card
-// owns (see nic_port); hot frames name their flow with hot_tx_flow and hot_tx_ctr.
-// Parameters : SYNC_STAGES (receive clock crossing), FLOWS (port 0's flows: 0, or 1..16)
+// owns (see nic_port); hot frames name their flow with hot_tx_flow and hot_tx_ctr, and ask to be
+// stamped with hot_tx_stamp. Each port reports its hot frames' ends (hot_tx_end,
+// hot_tx_poisoned); port 0 reports the flows the card owns and the sessions that end
+// (flow_owned, flow_end_*).
+// Parameters : SYNC_STAGES (receive clock crossing), FLOWS (port 0's flows: 0, or 1..16),
+//              T2T (1: the tick-to-trade window is exported as m_t2t_axil_*; 0: it answers DECERR)
 // Latency    : see nic_port
 // Back-press.: hot_tx_tready per port
-// Resources  : two nic_port, nic_csr, nine AXI-Lite windows, about 4600 synchroniser flip-flops
+// Resources  : two nic_port, nic_csr, eleven AXI-Lite windows, about 4600 synchroniser flip-flops
 
 `default_nettype none
 
@@ -29,7 +35,8 @@ module nic_core
     import host_pkt_pkg::*;
 #(
     parameter int unsigned SYNC_STAGES = 2,
-    parameter int unsigned FLOWS       = 0
+    parameter int unsigned FLOWS       = 0,
+    parameter int unsigned T2T         = 0
 ) (
     // ------------------------------------------------------------------ line side (clk)
     input  wire                 clk,
@@ -56,6 +63,13 @@ module nic_core
     output logic [1:0]          hot_tx_started,
     input  wire  [1:0][3:0]     hot_tx_flow,
     input  wire  [1:0]          hot_tx_ctr,
+    input  wire  [1:0]          hot_tx_stamp,
+    output logic [1:0]          hot_tx_end,
+    output logic [1:0]          hot_tx_poisoned,
+    output logic [15:0]         flow_owned,
+    output logic                flow_end_valid,
+    output logic [3:0]          flow_end_flow,
+    output logic [63:0]         flow_end_ts,
 
     // ------------------------------------------------------------------ host side (host_clk)
     input  wire                 host_clk,
@@ -77,6 +91,25 @@ module nic_core
     output logic [1:0]          s_axil_rresp,
     output logic                s_axil_rvalid,
     input  wire                 s_axil_rready,
+
+    // The tick-to-trade window, host_clk (T2T = 1; else idle)
+    output logic [16:0]         m_t2t_axil_awaddr,
+    output logic                m_t2t_axil_awvalid,
+    input  wire                 m_t2t_axil_awready,
+    output logic [31:0]         m_t2t_axil_wdata,
+    output logic [3:0]          m_t2t_axil_wstrb,
+    output logic                m_t2t_axil_wvalid,
+    input  wire                 m_t2t_axil_wready,
+    input  wire  [1:0]          m_t2t_axil_bresp,
+    input  wire                 m_t2t_axil_bvalid,
+    output logic                m_t2t_axil_bready,
+    output logic [16:0]         m_t2t_axil_araddr,
+    output logic                m_t2t_axil_arvalid,
+    input  wire                 m_t2t_axil_arready,
+    input  wire  [31:0]         m_t2t_axil_rdata,
+    input  wire  [1:0]          m_t2t_axil_rresp,
+    input  wire                 m_t2t_axil_rvalid,
+    output logic                m_t2t_axil_rready,
 
     // Transceiver controls and status, host_clk (the top synchronises the status)
     output logic                gt_reset,
@@ -102,7 +135,8 @@ module nic_core
 );
 
     localparam int unsigned SLOTS = 64, SLOT_WORDS = 256, ENTRIES = 4;
-    localparam int unsigned WINDOWS = 9, WINDOW_W = 17, HALF_W = 16;
+    localparam int unsigned WINDOWS = 11, WINDOW_W = 17, HALF_W = 16;
+    localparam int unsigned T2T_WINDOW = 9, SPARE_WINDOW = 10;
 
     // ------------------------------------------------------------------ address map
     logic [WINDOWS*WINDOW_W-1:0] w_awaddr, w_araddr;
@@ -154,6 +188,71 @@ module nic_core
         .m_axil_bready(r_bready), .m_axil_araddr(r_araddr), .m_axil_arvalid(r_arvalid),
         .m_axil_arready(r_arready), .m_axil_rdata(r_rdata), .m_axil_rresp(r_rresp),
         .m_axil_rvalid(r_rvalid), .m_axil_rready(r_rready)
+    );
+
+    // ------------------------------------------------------------------ the windows past the rings
+    if (T2T != 0) begin : g_t2t
+        assign m_t2t_axil_awaddr     = w_awaddr[T2T_WINDOW*WINDOW_W +: WINDOW_W];
+        assign m_t2t_axil_awvalid    = w_awvalid[T2T_WINDOW];
+        assign w_awready[T2T_WINDOW] = m_t2t_axil_awready;
+        assign m_t2t_axil_wdata      = w_wdata[T2T_WINDOW*32 +: 32];
+        assign m_t2t_axil_wstrb      = w_wstrb[T2T_WINDOW*4 +: 4];
+        assign m_t2t_axil_wvalid     = w_wvalid[T2T_WINDOW];
+        assign w_wready[T2T_WINDOW]  = m_t2t_axil_wready;
+        assign w_bresp[T2T_WINDOW*2 +: 2] = m_t2t_axil_bresp;
+        assign w_bvalid[T2T_WINDOW]  = m_t2t_axil_bvalid;
+        assign m_t2t_axil_bready     = w_bready[T2T_WINDOW];
+        assign m_t2t_axil_araddr     = w_araddr[T2T_WINDOW*WINDOW_W +: WINDOW_W];
+        assign m_t2t_axil_arvalid    = w_arvalid[T2T_WINDOW];
+        assign w_arready[T2T_WINDOW] = m_t2t_axil_arready;
+        assign w_rdata[T2T_WINDOW*32 +: 32] = m_t2t_axil_rdata;
+        assign w_rresp[T2T_WINDOW*2 +: 2]   = m_t2t_axil_rresp;
+        assign w_rvalid[T2T_WINDOW]  = m_t2t_axil_rvalid;
+        assign m_t2t_axil_rready     = w_rready[T2T_WINDOW];
+    end else begin : g_no_t2t
+        assign m_t2t_axil_awaddr  = '0;
+        assign m_t2t_axil_awvalid = 1'b0;
+        assign m_t2t_axil_wdata   = '0;
+        assign m_t2t_axil_wstrb   = '0;
+        assign m_t2t_axil_wvalid  = 1'b0;
+        assign m_t2t_axil_bready  = 1'b0;
+        assign m_t2t_axil_araddr  = '0;
+        assign m_t2t_axil_arvalid = 1'b0;
+        assign m_t2t_axil_rready  = 1'b0;
+
+        axil_null #(.AW(WINDOW_W)) null_i (
+            .clk(host_clk), .rst(host_rst),
+            .s_axil_awaddr(w_awaddr[T2T_WINDOW*WINDOW_W +: WINDOW_W]),
+            .s_axil_awvalid(w_awvalid[T2T_WINDOW]), .s_axil_awready(w_awready[T2T_WINDOW]),
+            .s_axil_wdata(w_wdata[T2T_WINDOW*32 +: 32]), .s_axil_wstrb(w_wstrb[T2T_WINDOW*4 +: 4]),
+            .s_axil_wvalid(w_wvalid[T2T_WINDOW]), .s_axil_wready(w_wready[T2T_WINDOW]),
+            .s_axil_bresp(w_bresp[T2T_WINDOW*2 +: 2]), .s_axil_bvalid(w_bvalid[T2T_WINDOW]),
+            .s_axil_bready(w_bready[T2T_WINDOW]),
+            .s_axil_araddr(w_araddr[T2T_WINDOW*WINDOW_W +: WINDOW_W]),
+            .s_axil_arvalid(w_arvalid[T2T_WINDOW]), .s_axil_arready(w_arready[T2T_WINDOW]),
+            .s_axil_rdata(w_rdata[T2T_WINDOW*32 +: 32]),
+            .s_axil_rresp(w_rresp[T2T_WINDOW*2 +: 2]), .s_axil_rvalid(w_rvalid[T2T_WINDOW]),
+            .s_axil_rready(w_rready[T2T_WINDOW])
+        );
+
+        wire unused_t2t = &{1'b0, m_t2t_axil_awready, m_t2t_axil_wready, m_t2t_axil_bresp,
+                            m_t2t_axil_bvalid, m_t2t_axil_arready, m_t2t_axil_rdata,
+                            m_t2t_axil_rresp, m_t2t_axil_rvalid, 1'b0};
+    end
+
+    axil_null #(.AW(WINDOW_W)) spare_i (
+        .clk(host_clk), .rst(host_rst),
+        .s_axil_awaddr(w_awaddr[SPARE_WINDOW*WINDOW_W +: WINDOW_W]),
+        .s_axil_awvalid(w_awvalid[SPARE_WINDOW]), .s_axil_awready(w_awready[SPARE_WINDOW]),
+        .s_axil_wdata(w_wdata[SPARE_WINDOW*32 +: 32]), .s_axil_wstrb(w_wstrb[SPARE_WINDOW*4 +: 4]),
+        .s_axil_wvalid(w_wvalid[SPARE_WINDOW]), .s_axil_wready(w_wready[SPARE_WINDOW]),
+        .s_axil_bresp(w_bresp[SPARE_WINDOW*2 +: 2]), .s_axil_bvalid(w_bvalid[SPARE_WINDOW]),
+        .s_axil_bready(w_bready[SPARE_WINDOW]),
+        .s_axil_araddr(w_araddr[SPARE_WINDOW*WINDOW_W +: WINDOW_W]),
+        .s_axil_arvalid(w_arvalid[SPARE_WINDOW]), .s_axil_arready(w_arready[SPARE_WINDOW]),
+        .s_axil_rdata(w_rdata[SPARE_WINDOW*32 +: 32]),
+        .s_axil_rresp(w_rresp[SPARE_WINDOW*2 +: 2]), .s_axil_rvalid(w_rvalid[SPARE_WINDOW]),
+        .s_axil_rready(w_rready[SPARE_WINDOW])
     );
 
     // ------------------------------------------------------------------ registers
@@ -264,6 +363,16 @@ module nic_core
     );
 
     // ------------------------------------------------------------------ ports
+    // Only port 0 can have flows; port 1's flow outputs are constant 0.
+    logic [1:0][15:0] port_owned;
+    logic [1:0]       port_end_valid;
+    logic [1:0][3:0]  port_end_flow;
+    logic [1:0][63:0] port_end_ts;
+    assign flow_owned     = port_owned[0];
+    assign flow_end_valid = port_end_valid[0];
+    assign flow_end_flow  = port_end_flow[0];
+    assign flow_end_ts    = port_end_ts[0];
+
     for (genvar p = 0; p < 2; p++) begin : g_port
         localparam int unsigned RXD = 1 + 4 * p, RXH = 2 + 4 * p, TXD = 3 + 4 * p, TXH = 4 + 4 * p;
 
@@ -291,6 +400,10 @@ module nic_core
             .hot_tx_tlast(hot_tx_tlast[p]), .hot_tx_tuser(hot_tx_tuser[p]),
             .hot_tx_tstart(hot_tx_tstart[p]), .hot_tx_started(hot_tx_started[p]),
             .hot_tx_flow(hot_tx_flow[p]), .hot_tx_ctr(hot_tx_ctr[p]),
+            .hot_tx_stamp(hot_tx_stamp[p]), .hot_tx_end(hot_tx_end[p]),
+            .hot_tx_poisoned(hot_tx_poisoned[p]), .flow_owned(port_owned[p]),
+            .flow_end_valid(port_end_valid[p]), .flow_end_flow(port_end_flow[p]),
+            .flow_end_ts(port_end_ts[p]),
             .block_lock(block_lock[p]), .cdc_overflow(cdc_overflow_clk[p]),
             .demux_overflow(demux_overflow_clk[p]),
             .host_clk(host_clk), .host_rst(host_ring_rst), .preemptions(preemptions[p]),
@@ -378,7 +491,8 @@ module nic_core
     // The registers and the DRP decode 1 KB each and repeat through the rest of their halves.
     wire unused_ok = &{1'b0, r_awaddr[HALF_W-1:10], r_araddr[HALF_W-1:10],
                        r_awaddr[2*HALF_W-1:HALF_W+10], r_araddr[2*HALF_W-1:HALF_W+10], flow_busy[1],
-                       flow_refused[1], flow_rd_value[1], flow_lost[1], 1'b0};
+                       flow_refused[1], flow_rd_value[1], flow_lost[1], port_owned[1],
+                       port_end_valid[1], port_end_flow[1], port_end_ts[1], 1'b0};
 
 endmodule
 

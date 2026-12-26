@@ -11,6 +11,8 @@
 // - lk_key finds a frame's flow among the enabled entries: lk_hit, lk_flow (combinational).
 // - st_flow gives a flow's state (st) and its counter's bytes as they go on the wire (st_ctr:
 //   right-aligned, width bytes), combinationally.
+// - owned marks the flows that are enabled and the FPGA's, and keys gives every flow's 4-tuple,
+//   for logic that watches traffic of the card's flows (flow_watch).
 // - frm_begin marks a frame of a flow in progress; frm_end finishes it. With frm_commit, SEQ
 //   advances by frm_seq_adv (payload bytes, plus one for SYN or FIN), the IP ID by one, and the
 //   counter by one if frm_ctr_used (it was stamped into the frame); without, nothing changes (a
@@ -20,7 +22,8 @@
 // Resets: rst clears the table; frm_rst (a reset of the datapath alone) abandons the frame in
 // progress, which ends no frame and changes no flow, so a flow's waiting hand-over can go ahead.
 // Parameters : N (flows, 1..16)
-// Latency    : state changes 1 cycle after a write, a flip or frm_end; lookups and reads 0
+// Latency    : state changes 1 cycle after a write, a flip or frm_end; lookups, reads, owned and
+//              keys 0
 // Back-press.: n/a
 // Resources  : N x 300 flip-flops, N 96-bit key comparators
 
@@ -53,6 +56,8 @@ module flow_table
     input  wire  [FW-1:0]    st_flow,
     output flow_t            st,
     output logic [127:0]     st_ctr,
+    output logic [N-1:0]     owned,
+    output flow_key_t [N-1:0] keys,
 
     input  wire              frm_begin,
     input  wire  [FW-1:0]    frm_begin_flow,
@@ -84,6 +89,10 @@ module flow_table
     end
     assign rd = f[rd_flow];
     assign st = f[st_flow];
+    for (genvar i = 0; i < N; i++) begin : g_flow
+        assign owned[i] = f[i].enable && f[i].fpga;
+        assign keys[i]  = f[i].key;
+    end
 
     // The counter as its bytes go on the wire.
     function automatic logic [127:0] ctr_bytes(input logic [63:0] v, input ctr_fmt_t fmt,

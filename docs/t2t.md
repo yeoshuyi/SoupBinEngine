@@ -314,6 +314,8 @@ The card can then trade on its own flows, risk-gated, before the trigger is buil
   firing back to back can therefore see `BUSY` on the card where the model already commits.
   The model keeps its estimate; comparisons of the card with it go by outcome, not by cycle.
 - A header row's length above 240 is sent as 240 bytes, the whole template slot.
+- The card's log reads a commit's `credit` a cycle after the commit, so a host write of that
+  entry's credit in the commit's own cycle shows in the record; the model applies the write after.
 
 ## Counters and the log
 

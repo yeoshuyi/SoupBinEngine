@@ -12,6 +12,7 @@ from sw.hal.nic import (
     HEADER_BYTES,
     INDEX_WRAP,
     NEAR_END_PMA,
+    RETX_BASE,
     SLOT_BYTES,
     SLOTS,
     SYSMON_BASE,
@@ -84,6 +85,27 @@ def test_the_driver_waits_for_the_ring_reset_to_finish() -> None:
     Nic(Resetting(polls=5))
     with pytest.raises(NicError, match="stay in reset"):
         Nic(Resetting(polls=10_000))
+
+
+def test_the_retransmit_window_is_not_read_while_the_rings_stay_in_reset() -> None:
+    """The window crosses into the line clock; with that clock stopped a read would never end."""
+
+    class Stopped(MockNic):
+        stopped = False
+
+        def _status(self) -> int:
+            return super()._status() | (1 << 24 if self.stopped else 0)
+
+        def read32(self, address: int) -> int:
+            ring = address >= RETX_BASE or address == BLOCK.register("retx_head").address(0)
+            assert not (self.stopped and ring), "the ring is read before the check"
+            return super().read32(address)
+
+    card = Stopped(flows=1)
+    nic = Nic(card)
+    card.stopped = True
+    with pytest.raises(NicError, match="stay in reset"):
+        nic.retx_frames()
 
 
 def test_near_end_loopback_returns_frames_intact_and_in_order() -> None:

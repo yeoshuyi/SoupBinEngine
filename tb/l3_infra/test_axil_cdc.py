@@ -4,7 +4,7 @@ Both sides are driven by hand, a cycle at a time: inputs change just after a ris
 output is read once the cycle has settled, so it is what the next edge samples. The slave answers
 after a random time, with SLVERR on some addresses, and raises dst_hold at random; it checks that
 it never holds two transactions and that none starts while dst_hold is high. The clock periods come
-from the plusargs.
+from the plusargs. Some tests stop dst_clk, which the bridge must answer with SLVERR.
 """
 
 from __future__ import annotations
@@ -26,6 +26,8 @@ OKAY, SLVERR, DECERR = 0, 2, 3
 ADDRESSES = [0x00000, 0x00004, 0x00008, 0x7FFFC, 0x80000, 0xABCD0, 0xFFFF8, 0xFFFFC]
 ERRORS = {0x00008: SLVERR, 0xABCD0: SLVERR, 0xFFFF8: DECERR}
 ANSWER_CYCLES = 1  # the quickest slave here answers in the cycle after it takes the request
+DEAD_CYCLES = 64  # the module's default
+REFUSED = (0, SLVERR)  # the bridge's own read answer
 
 
 def _sig(dut: Any, name: str) -> int:
@@ -58,6 +60,8 @@ class Slave:
         self.quick = quick  # ready at once and answering after ANSWER_CYCLES
         self.hold = 0
         self.random_hold = False
+        self.mute = False  # takes requests and does not answer them
+        self.clock: Clock  # drives dst_clk
         self.words: dict[int, int] = {}
         self.writes: list[Write] = []
         self.write_resps: list[int] = []
@@ -89,7 +93,7 @@ class Slave:
             complete = (kind == "w" and {"aw", "w"} <= taken.keys()) or (
                 kind == "r" and "ar" in taken
             )
-            if complete and not responding:
+            if complete and not responding and not self.mute:
                 if wait:
                     wait -= 1
                 else:
@@ -216,7 +220,8 @@ class Master:
 
 async def _start(dut: Any, seed: int, quick: bool = False) -> tuple[Master, Slave]:
     Clock(dut.src_clk, int(cocotb.plusargs["src_ps"]), unit="ps").start()
-    Clock(dut.dst_clk, int(cocotb.plusargs["dst_ps"]), unit="ps").start()
+    dst_clock = Clock(dut.dst_clk, int(cocotb.plusargs["dst_ps"]), unit="ps")
+    dst_clock.start()
     for name in ("awaddr", "awvalid", "wdata", "wstrb", "wvalid", "bready"):
         getattr(dut, f"s_axil_{name}").value = 0
     for name in ("araddr", "arvalid", "rready"):
@@ -231,6 +236,7 @@ async def _start(dut: Any, seed: int, quick: bool = False) -> tuple[Master, Slav
     rng = random.Random(seed)
     master = Master(dut, random.Random(rng.random()))
     slave = Slave(dut, random.Random(rng.random()), quick)
+    slave.clock = dst_clock
     cocotb.start_soon(master.serve())
     cocotb.start_soon(slave.serve())
     cocotb.start_soon(_command_holds(dut))
@@ -261,6 +267,7 @@ async def _command_holds(dut: Any) -> None:
 @cocotb.test(timeout_time=2, timeout_unit="ms")
 async def random_traffic_arrives_once_and_in_order(dut: Any) -> None:
     master, slave = await _start(dut, 11)
+    cocotb.start_soon(_stays_alive(dut))
     slave.random_hold = True
     rng = random.Random(12)
     writes: list[Write] = []
@@ -349,6 +356,152 @@ async def latency_stays_within_the_header(dut: Any) -> None:
         assert 3 * src_ps < response - answered <= 5 * src_ps
         assert response - handshake <= 7 * src_ps + (4 + ANSWER_CYCLES + 1) * dst_ps
         await ClockCycles(dut.src_clk, rng.randrange(1, 8))
+
+
+async def _stays_alive(dut: Any) -> None:
+    while True:
+        await RisingEdge(dut.src_clk)
+        await ReadOnly()
+        assert _sig(dut, "dst_alive"), "a running dst_clk was taken for stopped"
+
+
+async def _stop_and_detect(dut: Any, slave: Slave) -> None:
+    slave.clock.stop()
+    await ClockCycles(dut.src_clk, DEAD_CYCLES + 4)
+    assert not _sig(dut, "dst_alive")
+
+
+async def _recover(dut: Any, slave: Slave) -> None:
+    """Restart dst_clk and leave time for an abandoned crossing to come back."""
+    slave.clock.start()
+    await ClockCycles(dut.dst_clk, 30)
+    await ClockCycles(dut.src_clk, 10)
+    assert _sig(dut, "dst_alive") and not _sig(dut, "cdc_i.src_busy")
+
+
+@cocotb.test(timeout_time=1, timeout_unit="ms")
+async def a_stopped_clock_refuses_without_issuing(dut: Any) -> None:
+    master, slave = await _start(dut, 61)
+    src_ps = int(cocotb.plusargs["src_ps"])
+    master.write(Write(0x20, 0x55AA55AA, 0xF))
+    master.read(0x20)
+    await _drain(dut, master, 1, 1)
+    await _stop_and_detect(dut, slave)
+    for i in range(4):
+        master.log.clear()
+        master.write(Write(0x20, i, 0xF))
+        await _drain(dut, master, 2 + i, 1 + i)
+        master.read(0x20)
+        await _drain(dut, master, 2 + i, 2 + i)
+        times = dict(master.log)
+        assert times["b"] - times["aw"] == 2 * src_ps
+        assert times["r"] - times["ar"] == 2 * src_ps
+    assert master.bresps[1:] == [SLVERR] * 4
+    assert master.rdatas[1:] == [REFUSED] * 4
+    await _recover(dut, slave)
+    master.read(0x20)
+    await _drain(dut, master, 5, 6)
+    assert master.rdatas[-1] == (0x55AA55AA, OKAY), "no refused write reached the slave"
+    assert slave.writes == [Write(0x20, 0x55AA55AA, 0xF)] and slave.reads == [0x20, 0x20]
+
+
+@cocotb.test(timeout_time=1, timeout_unit="ms")
+async def a_clock_dying_under_a_transaction_gets_slverr(dut: Any) -> None:
+    master, slave = await _start(dut, 71)
+    src_ps = int(cocotb.plusargs["src_ps"])
+    slave.mute = True
+    master.write(Write(0x30, 0x1111, 0xF))
+    while not slave.started:
+        await RisingEdge(dut.src_clk)
+    slave.clock.stop()
+    stopped = get_sim_time("ps")
+    await _drain(dut, master, 1, 0)
+    assert master.bresps == [SLVERR]
+    assert dict(master.log)["b"] - stopped <= (DEAD_CYCLES + 4) * src_ps
+    # The clock is back but the slave has not answered: still refusing, and the write across keeps
+    # its own fields although a later one has been taken.
+    slave.clock.start()
+    await ClockCycles(dut.src_clk, 20)
+    master.write(Write(0x34, 0x2222, 0xF))
+    master.read(0x30)
+    await _drain(dut, master, 2, 1)
+    assert master.bresps == [SLVERR, SLVERR] and master.rdatas == [REFUSED]
+    slave.mute = False
+    await ClockCycles(dut.dst_clk, 30)
+    await ClockCycles(dut.src_clk, 10)
+    assert len(master.bresps) == 2, "the late answer was passed on"
+    master.read(0x30)
+    await _drain(dut, master, 2, 2)
+    assert master.rdatas[-1] == (0x1111, OKAY)
+    assert slave.writes == [Write(0x30, 0x1111, 0xF)]
+
+
+@cocotb.test(timeout_time=2, timeout_unit="ms")
+async def a_stop_at_any_point_leaks_nothing_into_later_transactions(dut: Any) -> None:
+    master, slave = await _start(dut, 81, quick=True)
+    writes = reads = 0
+    for i in range(24):
+        old, new, addr = 0x1000 + i, 0x2000 + i, 0x100 + 4 * i
+        master.write(Write(addr, old, 0xF))
+        writes += 1
+        await _drain(dut, master, writes, reads)
+        assert master.bresps[-1] == OKAY
+        read = i % 2 == 0
+        if read:
+            master.read(addr)
+            reads += 1
+        else:
+            master.write(Write(addr, new, 0xF))
+            writes += 1
+        await ClockCycles(dut.src_clk, 1 + i // 2)  # from before the handshake to after the answer
+        slave.clock.stop()
+        await _drain(dut, master, writes, reads)
+        if read:
+            assert master.rdatas[-1] in (REFUSED, (old, OKAY))
+        refused_write = not read and master.bresps[-1] == SLVERR
+        await _recover(dut, slave)
+        master.read(addr)
+        reads += 1
+        await _drain(dut, master, writes, reads)
+        data, resp = master.rdatas[-1]
+        assert resp == OKAY
+        allowed = {old} if read else {new}
+        if refused_write:
+            allowed.add(old)  # never sent
+        assert data in allowed
+    assert SLVERR in master.bresps and REFUSED in master.rdatas
+
+
+@cocotb.test(timeout_time=1, timeout_unit="ms")
+async def a_much_slower_dst_clock_is_still_alive(dut: Any) -> None:
+    master, slave = await _start(dut, 91)
+    slave.clock.stop()
+    slave.clock = Clock(dut.dst_clk, 24 * int(cocotb.plusargs["src_ps"]), unit="ps")
+    slave.clock.start()
+    await ClockCycles(dut.dst_clk, 4)
+    watch = cocotb.start_soon(_stays_alive(dut))
+    master.write(Write(0x50, 5, 0xF))
+    master.read(0x50)
+    await _drain(dut, master, 1, 1)
+    await ClockCycles(dut.dst_clk, 20)
+    watch.cancel()
+    assert master.bresps == [OKAY] and master.rdatas == [(5, OKAY)]
+
+
+@cocotb.test(timeout_time=1, timeout_unit="ms")
+async def nothing_is_accepted_during_source_reset(dut: Any) -> None:
+    master, slave = await _start(dut, 95)
+    dut.src_rst.value = dut.dst_rst.value = 1
+    await ClockCycles(dut.src_clk, 2)
+    master.write(Write(0x60, 6, 0xF))
+    master.read(0x60)
+    await ClockCycles(dut.src_clk, 50)
+    for name in ("awready", "wready", "arready"):
+        assert not _sig(dut, f"s_axil_{name}")
+    assert not master.log and not slave.started
+    dut.src_rst.value = dut.dst_rst.value = 0
+    await _drain(dut, master, 1, 1)
+    assert master.bresps == [OKAY] and master.rdatas == [(6, OKAY)]
 
 
 def test_axil_cdc_slow_source() -> None:

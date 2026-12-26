@@ -23,7 +23,8 @@
 // stamped with hot_tx_stamp. Each port reports its hot frames' ends (hot_tx_end,
 // hot_tx_poisoned); port 0 reports the flows the card owns and the sessions that end
 // (flow_owned, flow_end_*). The retransmit ring is read across into clk, its RAM's clock
-// (axil_cdc), so a read of its window waits while clk is stopped.
+// (axil_cdc); while clk is stopped a read of its window is answered SLVERR, except while the host
+// rings are in reset (status.ring_reset), when the driver must not read it.
 // Parameters : SYNC_STAGES (receive clock crossing), FLOWS (port 0's flows: 0, or 1..16),
 //              T2T (1: the tick-to-trade window is exported as m_t2t_axil_*; 0: it answers DECERR)
 // Latency    : see nic_port

@@ -239,8 +239,12 @@ async def host_frames_loop_back_through_the_rings(dut: Any) -> None:
 async def hot_frames_cut_host_frames_on_the_wire(dut: Any) -> None:
     await _start(dut, preempt=True)
     rng = random.Random(16)
+    ends = cocotb.start_soon(_port_watch(dut, log := Log()))
     frames, hot_frames, got, _ = await _traffic(dut, rng)
+    ends.cancel()
     cut = [g for g, bad, _, _ in got if bad]
+    # A cut host frame ends with a bad beat, but it is not a hot frame: no end, no poison.
+    assert [poisoned for _, poisoned in log.hot_ends] == [0] * len(hot_frames)
     assert int(dut.preemptions.value) > 0, "the hot frames met host frames on the wire"
     assert len(cut) == int(dut.preemptions.value), "each cut frame reaches the host flagged bad"
     for g in cut:

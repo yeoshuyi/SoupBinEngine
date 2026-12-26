@@ -9,8 +9,8 @@
 // the flow's owner can't flip under it) and:
 // - a frame with s_stamp and not s_hot gets the IP ID, SEQ, ACK and, with s_ctr, the counter
 //   written in as its bytes pass, and both checksums fixed by adding the new values (RFC 1624 with
-//   old words of zero). Its source leaves those fields zero and computes its checksums that way, as a template
-//   does.
+//   old words of zero). Its source, a template or a stamped hot frame, leaves those fields zero
+//   and computes its checksums that way.
 //   It is checked as it passes, and poisoned (tuser on its last beat, so it fails FCS) if its
 //   4-tuple isn't the flow's, it has IPv4 or TCP options, or with s_ctr its payload byte type_off
 //   isn't type_val;

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sw.hal.flows import CtrFormat, Field, Op
+from sw.hal.flows import RETX_MAX, RETX_SLOT_BYTES, RETX_SLOTS, CtrFormat, Field, Op, RetxFrame
 
 IP_ID_AT, SEQ_AT, ACK_AT, PAYLOAD_AT = 18, 38, 42, 54
 IP_CSUM_AT, TCP_CSUM_AT, IP_START, TCP_START = 24, 50, 14, 34
@@ -97,9 +97,29 @@ def _fix(frame: bytearray, at: int, start: int, stamped: dict[int, int]) -> None
     frame[at : at + 2] = (~_fold((~hc & 0xFFFF) + delta) & 0xFFFF).to_bytes(2, "big")
 
 
+class RetxRing:
+    """The retransmit ring as the card keeps it: RETX_SLOTS slots, the newest overwriting the
+    oldest, frames over RETX_MAX bytes counted and not kept."""
+
+    def __init__(self) -> None:
+        self.data = bytearray(RETX_SLOTS * RETX_SLOT_BYTES)
+        self.head = 0
+        self.oversize = 0
+
+    def record(self, flow: int, frame: bytes, hot: bool) -> None:
+        if len(frame) > RETX_MAX:
+            self.oversize = (self.oversize + 1) & 0xFFFFFFFF
+            return
+        at = self.head % RETX_SLOTS * RETX_SLOT_BYTES
+        slot = RetxFrame(flow, hot, frame).header().to_bytes(8, "little") + frame
+        self.data[at : at + RETX_SLOT_BYTES] = slot.ljust(RETX_SLOT_BYTES, b"\0")
+        self.head = (self.head + 1) & 0xFFFFFFFF
+
+
 class MockFlowTable:
     def __init__(self, count: int) -> None:
         self.flows = [MockFlow() for _ in range(count)]
+        self.retx = RetxRing()
 
     def command(self, op: int, flow: int, field: int, value: int) -> tuple[bool, int]:
         """A flow_* register command: (refused, read value)."""
@@ -153,10 +173,10 @@ class MockFlowTable:
         return None
 
     def send(
-        self, frame: bytes, stamp: bool, ctr: bool, flow: int, poison: bool
+        self, frame: bytes, stamp: bool, ctr: bool, flow: int, poison: bool, hot: bool = False
     ) -> tuple[bytes, bool]:
-        """A host frame through the stamper: the frame on the wire and whether it is poisoned. It
-        advances its flow if it goes out whole."""
+        """A frame through the stamper (a host frame, or the card's own if `hot`): the frame on
+        the wire and whether it is poisoned. It advances its flow if it goes out whole."""
         f = self.owned(flow)
         if not stamp or f is None:
             return frame, poison
@@ -190,6 +210,7 @@ class MockFlowTable:
         poisoned = poison or bad
         if not poisoned:
             self.commit(f, frame, ctr)
+            self._keep(flow, bytes(out), hot)
         return bytes(out), poisoned
 
     def hot(self, flow: int, frame: bytes, ctr: bool, poison: bool) -> None:
@@ -198,6 +219,11 @@ class MockFlowTable:
         f = self.owned(flow)
         if f is not None and not poison:
             self.commit(f, frame, ctr)
+            self._keep(flow, frame, True)
+
+    def _keep(self, flow: int, frame: bytes, hot: bool) -> None:
+        if self._advance(frame):  # a pure ACK takes no sequence space: nothing to resend
+            self.retx.record(flow, frame, hot)
 
     @staticmethod
     def _advance(frame: bytes) -> int:

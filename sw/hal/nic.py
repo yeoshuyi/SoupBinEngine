@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from sw.hal.csr import WORD_BYTES, CsrBlock, CsrBus
-from sw.hal.flows import Flows, FlowTag
+from sw.hal.flows import RETX_SLOT_BYTES, RETX_SLOTS, Flows, FlowTag, RetxFrame
 from sw.hal.match import Entry, Fields, Key
 from sw.hal.regmaps.nic import BLOCK
 
@@ -29,6 +29,8 @@ HOST_SINK, HOT_SINK = 0, 1  # match table sink bits
 NEAR_END_PMA = 2  # ctrl.sfpN_loopback value
 RING_RESET_POLLS = 1000
 TELEMETRY_MINOR = 1  # register map minor version that adds the traffic counters and SYSMON
+RETX_MINOR = 2  # ... that adds the retransmit ring
+RETX_BASE = 10 * WINDOW_BYTES  # the retransmit ring's window, after the tick-to-trade block's
 # The register window's upper half is the top's SYSMONE4 DRP: DRP register n at SYSMON_BASE + 4 n.
 SYSMON_BASE = 0x10000
 # DRP addresses of the current readings (UG580): temperature, VCCINT, VCCAUX, VCCBRAM.
@@ -274,6 +276,19 @@ class Nic:
 
     def set_preempt(self, enabled: bool) -> None:
         self.regs.update("ctrl", preempt_en=int(enabled))
+
+    def retx_frames(self, since: int = 0) -> tuple[int, list[RetxFrame]]:
+        """The retransmit ring's frames written after the first `since`, oldest first, and the
+        count written so far. Those already overwritten (more than a ring behind) are gone."""
+        if self.version & 0xFFFF < RETX_MINOR or not self.flows().count:
+            raise NicError("this NIC has no retransmit ring")
+        head = self.regs.read("retx_head")
+        frames = []
+        for n in range(max(since, head - RETX_SLOTS), head):
+            base = RETX_BASE + n % RETX_SLOTS * RETX_SLOT_BYTES
+            words = [self.bus.read32(base + 4 * i) for i in range(RETX_SLOT_BYTES // 4)]
+            frames.append(RetxFrame.from_slot(b"".join(w.to_bytes(4, "little") for w in words)))
+        return head, frames
 
     def counters(self, port: int) -> PortCounters:
         return PortCounters(

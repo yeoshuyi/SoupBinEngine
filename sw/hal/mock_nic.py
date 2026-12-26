@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from sw.hal.csr import WORD_BYTES, Access, BusError, CsrBlock, Register, WordBus
+from sw.hal.flows import RETX_SLOT_BYTES, RETX_SLOTS
 from sw.hal.match import route
 from sw.hal.mock_flows import MockFlowTable
 from sw.hal.mock_t2t import MockT2t
@@ -33,6 +34,7 @@ from sw.hal.nic import (
     INDEX_WRAP,
     NEAR_END_PMA,
     PORTS,
+    RETX_BASE,
     SLOT_BYTES,
     SLOTS,
     SYSMON_BASE,
@@ -146,7 +148,7 @@ class MockNic(WordBus):
         """A hot frame of the tick-to-trade block, stamped as the card pre-stamps it."""
         f = self.flow_table.owned(flow)
         seq = f.seq if f is not None else 0
-        out, poisoned = self.flow_table.send(frame, True, True, flow, poison)
+        out, poisoned = self.flow_table.send(frame, True, True, flow, poison, hot=True)
         self._line_out(0, SentFrame(out, poisoned))
         return poisoned, seq
 
@@ -223,6 +225,10 @@ class MockNic(WordBus):
             return self._flow_answer[1] & 0xFFFFFFFF
         if reg.name == "flow_rd_hi":
             return self._flow_answer[1] >> 32
+        if reg.name == "retx_head":
+            return self.flow_table.retx.head
+        if reg.name == "retx_oversize":
+            return self.flow_table.retx.oversize
         for half, shift in (("_lo", 0), ("_hi", 32)):
             if reg.name.endswith("_bytes" + half):
                 return self._counts.get((reg.name[: -len(half)], index), 0) >> shift & 0xFFFFFFFF
@@ -283,6 +289,11 @@ class MockNic(WordBus):
         t2t = self._t2t_offset(address)
         if t2t is not None and self.t2t is not None:
             return self.t2t.read32(t2t)
+        if self.flow_table.flows and RETX_BASE <= address < RETX_BASE + WINDOW_BYTES:
+            at = (address - RETX_BASE) % (
+                RETX_SLOTS * RETX_SLOT_BYTES
+            )  # repeats through its window
+            return int.from_bytes(self.flow_table.retx.data[at : at + 4], "little")
         _, port, ring, offset = self._decode(address)
         if ring is None and offset >= SYSMON_BASE:
             return self.drp.get(self._drp_addr(offset), 0)

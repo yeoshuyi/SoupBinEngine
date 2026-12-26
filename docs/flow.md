@@ -144,6 +144,20 @@ The host carries on from that state, then writes it back before handing the flow
 A frame the card stamps is built with the IP ID, SEQ, ACK and token zero, and its checksums
 computed that way.
 
+### The retransmit ring
+
+The card keeps a copy of every frame it commits on a flow it owns, if the frame takes sequence
+space. This covers its own orders and the host frames it stamped, as they went on the wire,
+without the FCS. A pure ACK takes no sequence space and is not kept. If the exchange misses a
+segment, the host can resend it as sent, even a frame only the card built.
+- The ring holds 128 slots of 256 bytes. A slot is a header word (length, flow, and whether the
+  card sent it itself), then up to 248 bytes of frame.
+- It is a history, not a queue: the newest frame overwrites the oldest. `retx_head` counts the
+  frames written, so the host can tell when it has fallen more than a ring behind.
+- A frame too long for a slot is counted in `retx_oversize` and not kept.
+- The host reads the ring through its own window after the tick-to-trade block's.
+  `Nic.retx_frames(since)` gives the frames written after the first `since`, oldest first.
+
 ### One rule for the hot path
 
 A hot frame is pre-stamped from the flow's state when it fires. If a host frame of the same flow

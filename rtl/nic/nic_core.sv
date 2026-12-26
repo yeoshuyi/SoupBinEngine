@@ -218,6 +218,7 @@ module nic_core
         .flow_status_refused(flow_refused[0]), .flow_status_flows(5'(FLOWS)),
         .flow_rd_lo(flow_rd_value[0][31:0]), .flow_rd_hi(flow_rd_value[0][63:32]),
         .flow_lost(flow_lost[0]),
+        .retx_head(32'd0), .retx_oversize(32'd0),  // the ring joins nic_port in #170: none kept yet
         .rx_frames(rx_frames), .rx_bytes_lo({rx_bytes[1][31:0], rx_bytes[0][31:0]}),
         .rx_bytes_hi({rx_bytes[1][63:32], rx_bytes[0][63:32]}), .rx_fcs_errors(rx_fcs_errors),
         .tx_frames(tx_frames), .tx_bytes_lo({tx_bytes[1][31:0], tx_bytes[0][31:0]}),

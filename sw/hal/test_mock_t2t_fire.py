@@ -3,6 +3,10 @@ last beat."""
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+from sw.flow.packet import build_segment, parse_segment
+from sw.hal.flows import RETX_MAX, RETX_SLOTS, FlowTag
 from sw.hal.mock_t2t import FCS, PREAMBLE, TX_START, beat
 from sw.hal.t2t import CamEntry, Reason, Table
 from sw.hal.test_mock_t2t import SETTLE, Card, add, order_frame
@@ -70,3 +74,31 @@ def test_a_trigger_before_the_last_beat_still_sees_the_credit() -> None:
     card.feed(add(), add())  # the second fires while the first order goes out, credit not yet taken
     assert outcomes(card) == [Reason.BUSY, Reason.COMMITTED]
     assert card.t2t.credit(0) == 0
+
+
+def test_the_retransmit_ring_keeps_what_the_card_sent_on_its_flows() -> None:
+    card = Card(credits=1)
+    card.t2t.fire(0)
+    card.model.cycles += SETTLE
+    ((fired, _),) = card.sent()
+    host = order_frame(price=7)
+    ack = build_segment(replace(parse_segment(host), flags=0x10, payload=b""))
+    long = build_segment(replace(parse_segment(host), payload=bytes(RETX_MAX)))
+    card.nic.send(0, [host, ack, long], tags=[FlowTag(0, ctr=True), FlowTag(0), FlowTag(0)])
+    on_wire = [s for s, _ in card.sent()]
+    head, frames = card.nic.retx_frames()
+    assert head == 2 and card.nic.regs.read("retx_oversize") == 1, "no pure ACK, no long frame"
+    assert [(f.flow, f.hot) for f in frames] == [(0, True), (0, False)]
+    assert parse_segment(frames[0].data) == fired and parse_segment(frames[1].data) == on_wire[0]
+    assert card.nic.retx_frames(since=1)[1] == frames[1:]
+
+
+def test_the_retransmit_ring_overwrites_its_oldest_frame() -> None:
+    card = Card()
+    frames = [order_frame(price=p) for p in range(RETX_SLOTS + 2)]
+    for frame in frames:
+        card.nic.send(0, [frame], tags=[FlowTag(0, ctr=True)])
+    sent = [s for s, _ in card.sent()]
+    head, kept = card.nic.retx_frames()
+    assert head == RETX_SLOTS + 2 and len(kept) == RETX_SLOTS
+    assert [parse_segment(f.data) for f in kept] == sent[2:]

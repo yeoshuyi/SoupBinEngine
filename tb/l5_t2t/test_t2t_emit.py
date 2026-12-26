@@ -148,13 +148,17 @@ class Bench:
         await ReadOnly()
         assert int(dut.busy.value) and not int(dut.idle.value), "busy from go's cycle"
         assert not int(dut.hot_tx_tvalid.value)
+        reads: list[int] = []  # the template words read, as {slot, beat} addresses
+        if int(dut.tpl_rd_en.value):
+            reads.append(int(dut.tpl_rd_addr.value))
         await FallingEdge(dut.clk)
         dut.go.value = 0
         data = b""
         taken = cycles = 0
         tasks = []
+        stalled: tuple[int, int] | None = None  # the beat shown while tready was low
         while taken < beats:
-            stall = rng.random() >= ready
+            stall = rng.random() >= ready or (taken == 0 and ready < 1 and rng.random() < 0.3)
             dut.hot_tx_tready.value = int(not stall)
             await ReadOnly()
             cycles += 1
@@ -169,6 +173,11 @@ class Bench:
             assert int(dut.hot_tx_tlast.value) == last, f"tlast on beat {taken} of {beats}"
             keep = length - 8 * taken if last else 8
             assert int(dut.hot_tx_tkeep.value) == (1 << keep) - 1
+            shown = (int(dut.hot_tx_tdata.value), int(dut.hot_tx_tkeep.value))
+            assert stalled is None or shown == stalled, f"beat {taken} changed while stalled"
+            stalled = shown if stall else None
+            if int(dut.tpl_rd_en.value):
+                reads.append(int(dut.tpl_rd_addr.value))
             if not stall:
                 data += int(dut.hot_tx_tdata.value).to_bytes(8, "little")[:keep]
                 if during and taken in during:
@@ -177,6 +186,8 @@ class Bench:
             await FallingEdge(dut.clk)
         if ready == 1.0:
             assert cycles == beats
+        # The template is read once a beat, inside the slot and the frame's length.
+        assert reads == [slot << 5 | k for k in range(beats - 6)], f"reads {reads}"
         dut.hot_tx_tready.value = 0
         await ReadOnly()
         assert not int(dut.hot_tx_tvalid.value)

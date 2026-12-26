@@ -5,8 +5,9 @@
 // slot, so frame byte 48 + n is template byte n. tkeep of the last beat follows from go_len, the
 // frame's length without FCS, which must be 49 to 240 (48 header bytes and up to 192 of
 // template); the frame's source checks that before go.
-// go is taken only while busy is low; a go while busy is high is ignored (the fire logic's BUSY
-// gate keeps it from happening). go_flow, go_slot and go_len are latched with it, so sel and the
+// go starts a frame only when none is running (busy was low the cycle before); a go during a
+// frame, its last-beat cycle included, is dropped (the fire logic's BUSY gate keeps it from
+// happening, and its go is registered, so it may gate on idle without a loop). go_flow, go_slot and go_len are latched with it, so sel and the
 // header row stay the ones the fire chose. busy is high from the go cycle until the cycle the
 // last beat is taken, and idle is its inverse, for the tables' swap_ok: no swap falls inside a
 // frame, go's cycle included.
@@ -16,7 +17,7 @@
 // requires. tpl_rd_en does not depend on hot_tx_tready.
 // The frame asks to be stamped (stamp and ctr high), starts without an early start (tstart low)
 // and is never poisoned here (tuser low).
-// Parameters : F (flows, up to 16), SLOTS (template slots, up to 64; both powers of two but F)
+// Parameters : F (flows, up to 16), SLOTS (template slots, up to 64, a power of two)
 // Latency    : beat 0 is valid 1 cycle after go; then one beat a cycle while hot_tx_tready is high
 // Back-press.: hot_tx_tready; go has none (see busy)
 // Resources  : about 160 flip-flops and 260 LUTs (a 64-bit 8 to 1 beat mux)

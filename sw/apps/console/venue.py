@@ -26,7 +26,7 @@ from typing import Any, Protocol
 
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import Nic
-from sw.pktio.cable import Cable, Captured
+from sw.pktio.cable import Cable, Captured, Pump
 from sw.pktio.profile import Profile, apply_port_roles
 from sw.pktio.tap import TapEnd
 from sw.proto.moldudp64 import Packet
@@ -63,7 +63,7 @@ class Venue(Protocol):
     profile: Profile
 
     @property
-    def cable(self) -> Cable | None:
+    def cable(self) -> Pump | None:
         """The cable model; None when the card is real, as nothing is cabled here."""
         ...
 

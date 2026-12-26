@@ -3,6 +3,7 @@ hit the entry that holds them, one cycle after their last byte."""
 
 from __future__ import annotations
 
+import itertools
 import random
 from typing import Any
 
@@ -129,6 +130,31 @@ async def the_shadow_bank_goes_live_only_on_swap_and_the_old_one_is_kept(dut: An
     assert await read(dut, 3, 0, live=False) == a[3][0]
     assert await read(dut, 3, 0, live=True) == b[3][0]
     assert await read(dut, 5, 1, live=True) == control(True, b[5][2], b[5][3])
+
+
+def live_rows(dut: Any) -> list[tuple[bool, int, int]]:
+    """valid, flow and slot of every entry, from the live_ vectors."""
+    valid, flow, slot = (int(s.value) for s in (dut.live_valid, dut.live_flow, dut.live_slot))
+    return [
+        (bool(valid >> i & 1), flow >> 4 * i & 15, slot >> 6 * i & 63)
+        for i in range(int(dut.N.value))
+    ]
+
+
+@cocotb.test()
+async def the_live_vectors_are_the_active_bank_rows(dut: Any) -> None:
+    await setup(dut)
+    n = int(dut.N.value)
+    rng = random.Random(4)
+    images = [image(n, rng) for _ in range(4)]
+    await load(dut, images[0])
+    await swap(dut)
+    for active, shadow in itertools.pairwise(images):
+        await load(dut, shadow)  # writing the shadow changes nothing live
+        assert live_rows(dut) == [e[1:] for e in active]
+        await swap(dut)
+        await FallingEdge(dut.clk)
+        assert live_rows(dut) == [e[1:] for e in shadow]
 
 
 @cocotb.test()

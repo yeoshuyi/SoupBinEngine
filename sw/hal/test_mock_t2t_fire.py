@@ -164,3 +164,10 @@ def test_the_retransmit_ring_skips_a_host_flow_and_refuses_a_count_past_its_head
     assert len(card.sent()) == 1 and card.nic.retx_frames() == (0, [])
     with pytest.raises(NicError, match="reset"):
         card.nic.retx_frames(since=1)
+
+
+def test_a_cam_entry_keeps_only_valid_flow_and_slot_of_word_1() -> None:
+    card = Card()
+    t = card.t2t
+    t.write_row(Table.CAM, 5, [7, 0xFFFFFFFF])
+    assert t.read_row(Table.CAM, 5) == [7, 0x80000F3F], "as the card's CAM rows hold it"

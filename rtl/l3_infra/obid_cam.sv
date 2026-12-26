@@ -12,10 +12,13 @@
 // host port is in this clock; the card's table port does the crossing, and times swap between
 // frames for every banked table at once, so no ID straddles a swap. A swap in an ID's in_last
 // cycle is safe: the hit's flow and slot come from the bank that ID was compared with.
+// live_valid, live_flow and live_slot show the live bank's rows, for a lookup by entry number with
+// no search (a host fire). They change in the cycle after swap.
 // The banks keep their contents through rst and live returns to bank 0, as in lut_banked: the
 // card's tables must share one reset to stay aligned.
 // Parameters : N (entries, up to 64)
-// Latency    : hit (and match) 1 cycle after the in_last cycle; h_rdata 1 cycle after h_rd
+// Latency    : hit (and match) 1 cycle after the in_last cycle; h_rdata 1 cycle after h_rd; the
+//              live_ outputs 0 cycles (from the banks, through the bank mux)
 // Back-press.: none
 // Resources  : 2 x N x 43 flip-flops, N cam_entry, a 43-bit bank mux and a 10-bit hit-field
 //              mux per entry, an N-way lowest-bit select (5,265 LUTs, 5,951 FFs at N 64)
@@ -42,6 +45,11 @@ module obid_cam #(
     output logic [IW-1:0] hit_idx,   // the lowest of them
     output logic [3:0]    hit_flow,
     output logic [5:0]    hit_slot,
+
+    // the live bank's rows
+    output logic [N-1:0]      live_valid,
+    output logic [N-1:0][3:0] live_flow,
+    output logic [N-1:0][5:0] live_slot,
 
     // the host's table port, in this clock
     input  wire           h_wr,
@@ -92,6 +100,9 @@ module obid_cam #(
 
     for (genvar i = 0; i < N; i++) begin : g_entry
         assign cur[i] = bank[live][i];
+        assign live_valid[i] = cur[i].valid;
+        assign live_flow[i]  = cur[i].flow;
+        assign live_slot[i]  = cur[i].slot;
         cam_entry u_entry (
             .clk, .rst, .in_valid, .in_first, .in_last, .in_mask, .in_word,
             .key(cur[i].obid), .key_valid(cur[i].valid && take[i]), .match(match[i])

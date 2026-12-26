@@ -168,6 +168,7 @@ rtl/
   l2_pkt/        packet helpers for the hot path: parsers, framer, taps, checksums, stamping, templates
   l2_flow/       TCP flow hand-off: the flow table, stamper and host commands
   l3_infra/      AXI4-Lite front ends, FIFOs, rings, event log, latency probes, timestamps
+  l5_t2t/        the on-card tick-to-trade block: its banked tables
   nic/           the two-port NIC: one cage's datapath, and both cages behind the host map
   common/        shared packages
   csr/           register blocks generated from csr/

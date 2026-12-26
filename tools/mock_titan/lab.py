@@ -50,6 +50,8 @@ class Lab:
         self.profile = profile or Profile()
         self.t = T0
         self.step_ns = step_ns
+        if (nic is None) != (cable is None):
+            raise ValueError("a lab given a card needs the cable to it, and only then")
         if nic is None:
             self.card = MockNic(flows=flows, t2t=t2t)
             nic = Nic(self.card)

@@ -2,22 +2,25 @@
 
 `run(lab)` logs in two order sessions over port 0 (partitions 0 and 1), hands them to the card's
 flows 0 and 1, loads one entry per flow and a third whose template the stamper rejects, and
-fires orders until each risk gate has stopped one. It returns what a card has to agree on. The
+fires orders until each risk gate has stopped one. The host cancels the card's resting orders
+through the card's stamp, so host frames take sequence space on the card's flows too, and each
+Order Canceled from the exchange reports an order done. It returns what a card has to agree on. The
 same script runs against the NIC model with its ports cabled, and against the RTL in simulation
 (`tb/top/test_top_t2t_orders.py`), so the two runs can be compared.
 
 The card's port 0 is cabled to its port 1, and the exchange sits behind port 1 through a
-`PortCable`. Every check waits on outcomes, not on time, so a card that is slower or faster in
-cycles takes the same path.
+`PortCable`. Every wait is for an outcome (a log record, the exchange's answer), not for a
+time, so a card that is slower or faster in cycles takes the same path.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
-from sw.apps.t2tsession.session import TOKEN, OrderSession
+from sw.apps.t2tsession.session import TOKEN, Order, OrderSession, OrderStatus
 from sw.flow.tcp import Endpoint, TcpClient
-from sw.hal.flows import RetxFrame
+from sw.hal.flows import Field, RetxFrame
 from sw.hal.t2t import (
     HEADER_BYTES,
     ROW_WORDS,
@@ -40,6 +43,7 @@ SPECS = [InstrumentSpec(7, "SIMA", partition=0), InstrumentSpec(9, "SIMB", parti
 ACCOUNTS = [Account("CARD01", "pw", 0), Account("CARD02", "pw", 1)]
 BOOKS = (7, 9)  # each flow's order book
 SLOTS = (3, 4, 5)  # template slots of entries 0, 1 and 2
+FLOWS = (0, 1, 1)  # their flows
 STEPS = 2000  # lab steps an outcome may take
 BIG_PERIOD = 1 << 31  # no bucket refill within a run
 PAYLOAD_AT = 14 + 20 + 20  # a session segment's payload, without TCP options
@@ -61,7 +65,10 @@ class Observed:
     poisoned: int  # the card's frames it dropped for their FCS
     retx: list[RetxFrame]
     tokens: dict[str, list[str]]  # by account, the Order Tokens the exchange took
+    filed: list[list[str]]  # by session, the tokens it filed as the card's own orders
+    flows: list[tuple[int, int, int]]  # each flow's SEQ, IP ID and counter at the end
     breaches: int
+    bad_frames: int  # the exchange's stack: checksums and the like
 
 
 def exchange() -> Exchange:
@@ -121,7 +128,7 @@ class Script:
             t.write_row(
                 Table.HEADERS, flow, header_words(frames[flow][:HEADER_BYTES], len(frames[flow]))
             )
-        for entry, (flow, slot) in enumerate(zip((0, 1, 1), SLOTS, strict=True)):
+        for entry, (flow, slot) in enumerate(zip(FLOWS, SLOTS, strict=True)):
             tail = frames[entry][HEADER_BYTES:]
             t.write_row(Table.TEMPLATES, slot, pack_bytes(tail, ROW_WORDS[Table.TEMPLATES]))
             t.write_row(Table.CAM, entry, CamEntry(BOOKS[flow], flow, slot).words())
@@ -132,27 +139,55 @@ class Script:
         for entry, credits in enumerate((3, 2, 1)):
             t.set_credit(entry, credits)
 
-    def fire(self, entry: int) -> Reason:
-        """Fire, and wait for the outcome's log record and the frame's crossing."""
-        self.read_log()
-        self.t2t.fire(entry)
+    def wait(self, done: Callable[[], bool], what: str) -> None:
         for _ in range(STEPS):
-            new = self.read_log()
-            if new:
-                for _ in range(20):  # the frame and the exchange's answer cross
-                    self.step()
-                self.outcomes.append(new[0].reason)
-                return new[0].reason
+            if done():
+                return
             self.step()
-        raise TimeoutError(f"no outcome for a fire of entry {entry}")
+        raise TimeoutError(what)
+
+    def fire(self, entry: int) -> Reason:
+        """Fire; wait for the outcome's log record and, for an order, the exchange's answer."""
+        self.read_log()
+        mark = len(self.records)
+        session = self.sessions[FLOWS[entry]]
+        filed = len(self.card_orders(session))
+        self.t2t.fire(entry)
+        self.wait(lambda: bool(self.read_log()) or len(self.records) > mark, "an outcome")
+        outcome = self.records[mark].reason
+        if outcome is Reason.COMMITTED:
+            self.wait(lambda: len(self.card_orders(session)) > filed, "the exchange's answer")
+        self.outcomes.append(outcome)
+        return outcome
+
+    @staticmethod
+    def card_orders(session: OrderSession) -> list[Order]:
+        return [o for o in session.orders.values() if o.by_trigger]
+
+    def cancel(self, flow: int, n: int) -> None:
+        """The host cancels `n` of the flow's resting card orders; each Order Canceled from the
+        exchange reports one done."""
+        session = self.sessions[flow]
+        orders = [o for o in self.card_orders(session) if o.status is OrderStatus.LIVE][:n]
+        assert len(orders) == n
+        for o in orders:
+            session.cancel(o.token)
+        self.wait(lambda: all(o.status is OrderStatus.DONE for o in orders), "the cancels")
+        self.t2t.report_done(flow, n)
 
     def end_session(self, partition: int) -> None:
         """The exchange ends a partition's session with SoupBinTCP's End of Session."""
+        self.read_log()
+        mark = len(self.records)
         for _, session in self.lab.sessions:
             if session.partition == partition:
                 session.out += soupbintcp.encode("end_of_session")
-        for _ in range(50):
-            self.step()
+
+        def disarmed() -> bool:
+            self.read_log()
+            return any(r.reason is Reason.DISARM_SESSION for r in self.records[mark:])
+
+        self.wait(disarmed, "the session's disarm")
 
     def run(self) -> None:
         t = self.t2t
@@ -161,11 +196,11 @@ class Script:
         self.fire(0)  # committed: flow 0 has 1 outstanding, 2 bucket tokens
         self.fire(0)  # committed: 2 outstanding
         self.fire(0)  # OUTSTANDING
-        t.report_done(0, 1)
+        self.cancel(0, 1)
         self.fire(0)  # committed: entry 0's last credit, the bucket's last token
         self.fire(0)  # NO_CREDIT
         t.set_credit(0, 1)
-        t.report_done(0, 2)
+        self.cancel(0, 2)
         self.fire(0)  # BUCKET
         self.fire(1)  # committed on flow 1
         self.fire(2)  # poisoned by the stamper (BAD_TEMPLATE): the limiter's only token
@@ -185,6 +220,7 @@ class Script:
 def observe(script: Script) -> Observed:
     t, lab = script.t2t, script.lab
     nic = lab.nic
+    flows = nic.flows()
     from_card = [c for c in lab.captured if c.direction is Direction.FROM_CARD]
     ports = {lab.profile.local_ports[0], lab.profile.local_ports[1]}
 
@@ -205,7 +241,13 @@ def observe(script: Script) -> Observed:
         poisoned=sum(c.bad_fcs for c in from_card),
         retx=nic.retx_frames()[1],
         tokens={a: list(ts) for a, ts in lab.exchange.engine.tokens.items()},
+        filed=[sorted(o.token for o in script.card_orders(s)) for s in script.sessions],
+        flows=[
+            (flows.read(f, Field.SEQ), flows.read(f, Field.IP_ID), flows.read(f, Field.CTR))
+            for f in range(2)
+        ],
         breaches=lab.exchange.stats.throttle_breaches,
+        bad_frames=lab.stack.stats.bad_frames,
     )
 
 

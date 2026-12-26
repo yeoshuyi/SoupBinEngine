@@ -46,3 +46,7 @@ def test_the_exchange_takes_every_committed_order_once() -> None:
         "CARD02": ["00000000000001"],
     }
     assert [f.data for f in seen.retx if f.hot] == seen.card_frames, "the ring kept them all"
+    assert seen.filed == [sorted(seen.tokens[a]) for a in ("CARD01", "CARD02")], "the card's"
+    assert [f.flow for f in seen.retx if not f.hot] == [0, 0, 0], "the host's three cancels"
+    assert [ctr for _, _, ctr in seen.flows] == [4, 2], "each flow's next token"
+    assert seen.bad_frames == 0

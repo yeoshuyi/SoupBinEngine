@@ -5,6 +5,10 @@
 
 package flow_pkg;
 
+    // The retransmit ring (retx_ring): slots, and 8-byte words per slot (the header, then the frame).
+    localparam int unsigned RETX_SLOTS      = 128;
+    localparam int unsigned RETX_SLOT_WORDS = 32;
+
     // Which host write a flow_table write is.
     typedef enum logic [3:0] {
         F_LOCAL_IP  = 4'd0,   // value[31:0]

@@ -20,6 +20,9 @@
 // With FLOWS > 0 a flow_watch looks for the end of a card-owned session on the stripped receive
 // stream: flow_end_valid, flow_end_flow and flow_end_ts (the frame's start time). flow_owned marks
 // the flows the card owns. With FLOWS = 0 these four stay 0.
+// With FLOWS > 0 a retx_ring behind the stamper keeps the committed frames of the card's flows:
+// retx_head and retx_oversize (Gray-coded into host_clk) and its read port (retx_rd_*, in clk, the
+// data 2 cycles after retx_rd_en). With FLOWS = 0 all three stay 0.
 // Every received frame is stamped with the time its start block arrived (line_ts on the MAC's
 // receive stream, marked by the MAC's sof), and the stamp travels with the frame through the FCS
 // strip (a small queue: the strip keeps frames one to one and in order) and the classifier to the
@@ -37,7 +40,7 @@
 //              strip (see flow_watch); flow_owned 0 from the flow table
 // Back-press.: hot_tx_tready; none on receive
 // Resources  : the MAC/PCS, line_demux, line_mux, two host rings, port_stats and its crossing;
-//              with FLOWS, flow_table, flow_host, flow_stamper and flow_watch
+//              with FLOWS, flow_table, flow_host, flow_stamper, flow_watch and retx_ring
 
 `default_nettype none
 
@@ -52,7 +55,8 @@ module nic_port
     parameter int unsigned SYNC_STAGES = 2,
     parameter int unsigned FLOWS       = 0,
     localparam int unsigned IW         = $clog2(SLOTS),
-    localparam int unsigned AW         = IW + $clog2(SLOT_WORDS)
+    localparam int unsigned AW         = IW + $clog2(SLOT_WORDS),
+    localparam int unsigned RAW        = $clog2(flow_pkg::RETX_SLOTS * flow_pkg::RETX_SLOT_WORDS)
 ) (
     // ------------------------------------------------------------------ line side (clk)
     input  wire                        clk,
@@ -97,6 +101,10 @@ module nic_port
     output logic                       cdc_overflow,
     output logic                       demux_overflow,
 
+    input  wire                        retx_rd_en,
+    input  wire  [RAW-1:0]             retx_rd_addr,
+    output logic [63:0]                retx_rd_data,
+
     // ------------------------------------------------------------------ host side (host_clk)
     input  wire                        host_clk,
     input  wire                        host_rst,
@@ -134,7 +142,9 @@ module nic_port
     output logic                       flow_busy,
     output logic                       flow_refused,
     output logic [63:0]                flow_rd_value,
-    output logic [31:0]                flow_lost
+    output logic [31:0]                flow_lost,
+    output logic [31:0]                retx_head,
+    output logic [31:0]                retx_oversize
 );
 
     // ------------------------------------------------------------------ MAC/PCS
@@ -352,6 +362,25 @@ module nic_port
         assign flow_end_flow = 4'(end_session_flow);
         assign flow_owned    = 16'(owned);
 
+        // Its counts keep through a reset of the line side alone, like the table's flows.
+        logic [31:0] head, oversize;
+
+        retx_ring ring_i (
+            .clk(clk), .rst(rst), .ring_rst(ring_rst),
+            .s_tdata(tx_tdata), .s_tkeep(tx_tkeep), .s_tvalid(tx_tvalid), .s_tready(tx_tready),
+            .s_tlast(tx_tlast), .from0(tx_from0), .frm_end(frm_end), .frm_commit(commit),
+            .frm_seq_adv(seq_adv), .frm_flow(4'(end_flow)), .head(head), .oversize(oversize),
+            .rd_en(retx_rd_en), .rd_addr(retx_rd_addr), .rd_data(retx_rd_data)
+        );
+
+        // Both count by one at most per cycle.
+        bsp_cdc_gray_count #(.WIDTH(32)) retx_head_cdc_i (
+            .src_clk(clk), .src_count(head), .dst_clk(host_clk), .dst_count(retx_head)
+        );
+        bsp_cdc_gray_count #(.WIDTH(32)) retx_over_cdc_i (
+            .src_clk(clk), .src_count(oversize), .dst_clk(host_clk), .dst_count(retx_oversize)
+        );
+
         wire unused_flows = &{1'b0, lk_hit, lk_flow, 1'b0};
     end else begin : g_no_flows
         assign tx_tdata       = mux_tdata;
@@ -370,8 +399,11 @@ module nic_port
         assign flow_end_valid = 1'b0;
         assign flow_end_flow  = '0;
         assign flow_end_ts    = '0;
+        assign retx_rd_data   = '0;
+        assign retx_head      = '0;
+        assign retx_oversize  = '0;
         wire unused_flows = &{1'b0, mux_tag[6:0], flow_go, flow_op, flow_flow, flow_field,
-                              flow_value, 1'b0};
+                              flow_value, retx_rd_en, retx_rd_addr, 1'b0};
     end
 
     // Registered here, so the feedback adds only a flip-flop's load to the transmit nets.

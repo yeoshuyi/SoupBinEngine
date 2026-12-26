@@ -31,7 +31,8 @@ foreach m [list gt_sfp_pair $top] {
     lappend sources [file join $root rtl board $m.sv]
 }
 set infra {csr_axil cdc_hold_bus fifo_sync ram_dp ring_writer ring_reader ring_index_cdc \
-           ring_reset_bridge axil_ring_port ts_counter cdc_cmd cdc_snapshot axil_null flow_watch}
+           ring_reset_bridge axil_ring_port ts_counter cdc_cmd cdc_snapshot axil_null flow_watch ram_sdp \
+           axil_cdc}
 if {$host eq "pcie"} { lappend infra axi_to_axil axil_arbiter }
 foreach m $infra {
     lappend sources [file join $root rtl l3_infra $m.sv]
@@ -52,12 +53,16 @@ if {$host eq "pcie"} {
     set tag      NIC-BUILD
 }
 
+# Constraints of what only a design with flows has: a set_bus_skew that matches nothing fails.
+set flow_xdc [expr {$flows > 0 ? [list [file join $root constraints nic_flows.xdc]] : {}}]
+
 bsp::build -top $top \
     -generics [list SYNC_STAGES=$sync GT_BUFFER_BYPASS=$bypass FLOWS=$flows] \
     -sources $sources \
     -xdc [concat {clk_sys clk_sfp_ref sfp_gt sfp_ctrl} $host_xdc] \
     -extra_xdc [list [file join $root constraints nic_core.xdc] \
-                     [file join $root constraints [expr {$host eq "pcie" ? "nic_pcie.xdc" : "nic.xdc"}]]] \
+                     [file join $root constraints [expr {$host eq "pcie" ? "nic_pcie.xdc" : "nic.xdc"}]] \
+                     {*}$flow_xdc] \
     -ips [list $host_ip $gt_ip] \
     -out $out
 

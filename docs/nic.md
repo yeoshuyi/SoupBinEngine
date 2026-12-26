@@ -55,7 +55,7 @@ The host bus is 32-bit AXI-Lite, in 128 KB windows:
 | `0x60000 + p × 0x80000` | Port `p` transmit ring data (write) |
 | `0x80000 + p × 0x80000` | Port `p` transmit ring headers (write) |
 | `0x120000` | The tick-to-trade block, in designs that have it ([t2t.md](t2t.md); the 512-byte block repeats through its window). Otherwise DECERR |
-| `0x140000` | Not built: DECERR |
+| `0x140000` | Port 0's [retransmit ring](flow.md#the-retransmit-ring) in designs with flows (read-only; the 32 KB ring repeats through its window, writes DECERR). Otherwise DECERR |
 
 Each ring has 64 slots of 2 KB. A 64-bit data word or a 128-bit header is written 32 bits at a time,
 low lane first and top lane last. The write lands when its top lane arrives.

@@ -11,7 +11,8 @@
 //   0x60000 + p x 0x80000: port p transmit data  (write-only)
 //   0x80000 + p x 0x80000: port p transmit headers (write-only)
 //   0x120000: the tick-to-trade block (T2T = 1: m_t2t_axil_*; else DECERR)
-//   0x140000: not built (DECERR)
+//   0x140000: port 0's retransmit ring with FLOWS > 0 (read-only, the 32 KB ring repeating;
+//             writes DECERR), else DECERR
 // A 64-bit data word or 128-bit header is written lane by lane, its top 32-bit lane last
 // (axil_ring_port). The match table and preempt_en cross into clk through per-bit synchronisers:
 // change table entries while the traffic they match is quiet, or a frame may be routed by a
@@ -21,12 +22,14 @@
 // owns (see nic_port); hot frames name their flow with hot_tx_flow and hot_tx_ctr, and ask to be
 // stamped with hot_tx_stamp. Each port reports its hot frames' ends (hot_tx_end,
 // hot_tx_poisoned); port 0 reports the flows the card owns and the sessions that end
-// (flow_owned, flow_end_*).
+// (flow_owned, flow_end_*). The retransmit ring is read across into clk, its RAM's clock
+// (axil_cdc), so a read of its window waits while clk is stopped.
 // Parameters : SYNC_STAGES (receive clock crossing), FLOWS (port 0's flows: 0, or 1..16),
 //              T2T (1: the tick-to-trade window is exported as m_t2t_axil_*; 0: it answers DECERR)
 // Latency    : see nic_port
 // Back-press.: hot_tx_tready per port
-// Resources  : two nic_port, nic_csr, eleven AXI-Lite windows, about 4600 synchroniser flip-flops
+// Resources  : two nic_port, nic_csr, eleven AXI-Lite windows, about 4600 synchroniser flip-flops;
+//              with FLOWS, axil_cdc and axil_ring_port for the retransmit ring
 
 `default_nettype none
 
@@ -136,7 +139,9 @@ module nic_core
 
     localparam int unsigned SLOTS = 64, SLOT_WORDS = 256, ENTRIES = 4;
     localparam int unsigned WINDOWS = 11, WINDOW_W = 17, HALF_W = 16;
-    localparam int unsigned T2T_WINDOW = 9, SPARE_WINDOW = 10;
+    localparam int unsigned T2T_WINDOW = 9, RETX_WINDOW = 10;
+    localparam int unsigned RETX_WORDS = flow_pkg::RETX_SLOTS * flow_pkg::RETX_SLOT_WORDS;
+    localparam int unsigned RETX_AW = $clog2(RETX_WORDS * 8);  // the ring's bytes
 
     // ------------------------------------------------------------------ address map
     logic [WINDOWS*WINDOW_W-1:0] w_awaddr, w_araddr;
@@ -240,20 +245,82 @@ module nic_core
                             m_t2t_axil_rresp, m_t2t_axil_rvalid, 1'b0};
     end
 
-    axil_null #(.AW(WINDOW_W)) spare_i (
+    // Port 0's retransmit ring (see nic_port), driven by the port and by the window below.
+    logic               retx_rd_en;
+    logic [RETX_AW-4:0] retx_rd_addr;
+    logic [1:0][63:0]   retx_rd_data;
+    logic [1:0][31:0]   retx_head, retx_oversize;
+
+    // The ring's window: with flows, reads cross into clk to the ring; a write, and everything
+    // without flows, answers DECERR.
+    logic        ring_arready, ring_rvalid, null_arready, null_rvalid;
+    logic [31:0] ring_rdata, null_rdata;
+    logic [1:0]  ring_rresp, null_rresp;
+
+    axil_null #(.AW(WINDOW_W)) retx_null_i (
         .clk(host_clk), .rst(host_rst),
-        .s_axil_awaddr(w_awaddr[SPARE_WINDOW*WINDOW_W +: WINDOW_W]),
-        .s_axil_awvalid(w_awvalid[SPARE_WINDOW]), .s_axil_awready(w_awready[SPARE_WINDOW]),
-        .s_axil_wdata(w_wdata[SPARE_WINDOW*32 +: 32]), .s_axil_wstrb(w_wstrb[SPARE_WINDOW*4 +: 4]),
-        .s_axil_wvalid(w_wvalid[SPARE_WINDOW]), .s_axil_wready(w_wready[SPARE_WINDOW]),
-        .s_axil_bresp(w_bresp[SPARE_WINDOW*2 +: 2]), .s_axil_bvalid(w_bvalid[SPARE_WINDOW]),
-        .s_axil_bready(w_bready[SPARE_WINDOW]),
-        .s_axil_araddr(w_araddr[SPARE_WINDOW*WINDOW_W +: WINDOW_W]),
-        .s_axil_arvalid(w_arvalid[SPARE_WINDOW]), .s_axil_arready(w_arready[SPARE_WINDOW]),
-        .s_axil_rdata(w_rdata[SPARE_WINDOW*32 +: 32]),
-        .s_axil_rresp(w_rresp[SPARE_WINDOW*2 +: 2]), .s_axil_rvalid(w_rvalid[SPARE_WINDOW]),
-        .s_axil_rready(w_rready[SPARE_WINDOW])
+        .s_axil_awaddr(w_awaddr[RETX_WINDOW*WINDOW_W +: WINDOW_W]),
+        .s_axil_awvalid(w_awvalid[RETX_WINDOW]), .s_axil_awready(w_awready[RETX_WINDOW]),
+        .s_axil_wdata(w_wdata[RETX_WINDOW*32 +: 32]), .s_axil_wstrb(w_wstrb[RETX_WINDOW*4 +: 4]),
+        .s_axil_wvalid(w_wvalid[RETX_WINDOW]), .s_axil_wready(w_wready[RETX_WINDOW]),
+        .s_axil_bresp(w_bresp[RETX_WINDOW*2 +: 2]), .s_axil_bvalid(w_bvalid[RETX_WINDOW]),
+        .s_axil_bready(w_bready[RETX_WINDOW]),
+        .s_axil_araddr(w_araddr[RETX_WINDOW*WINDOW_W +: WINDOW_W]),
+        .s_axil_arvalid(FLOWS == 0 && w_arvalid[RETX_WINDOW]), .s_axil_arready(null_arready),
+        .s_axil_rdata(null_rdata), .s_axil_rresp(null_rresp), .s_axil_rvalid(null_rvalid),
+        .s_axil_rready(w_rready[RETX_WINDOW])
     );
+
+    assign w_arready[RETX_WINDOW]        = FLOWS > 0 ? ring_arready : null_arready;
+    assign w_rvalid[RETX_WINDOW]         = FLOWS > 0 ? ring_rvalid : null_rvalid;
+    assign w_rdata[RETX_WINDOW*32 +: 32] = FLOWS > 0 ? ring_rdata : null_rdata;
+    assign w_rresp[RETX_WINDOW*2 +: 2]   = FLOWS > 0 ? ring_rresp : null_rresp;
+
+    if (FLOWS > 0) begin : g_retx
+        logic [RETX_AW-1:0] araddr;
+        logic [31:0]        rdata;
+        logic [1:0]         rresp;
+        logic               arvalid, arready, rvalid, rready;
+
+        // The host rings' resets come together on both sides, as the crossing needs.
+        axil_cdc #(.AW(RETX_AW)) cdc_i (
+            .src_clk(host_clk), .src_rst(host_ring_rst),
+            .s_axil_awaddr('0), .s_axil_awvalid(1'b0), .s_axil_awready(), .s_axil_wdata('0),
+            .s_axil_wstrb('0), .s_axil_wvalid(1'b0), .s_axil_wready(), .s_axil_bresp(),
+            .s_axil_bvalid(), .s_axil_bready(1'b0),
+            .s_axil_araddr(w_araddr[RETX_WINDOW*WINDOW_W +: RETX_AW]),
+            .s_axil_arvalid(w_arvalid[RETX_WINDOW]), .s_axil_arready(ring_arready),
+            .s_axil_rdata(ring_rdata), .s_axil_rresp(ring_rresp), .s_axil_rvalid(ring_rvalid),
+            .s_axil_rready(w_rready[RETX_WINDOW]),
+            .dst_clk(clk), .dst_rst(line_ring_rst), .dst_hold(1'b0),
+            .m_axil_awaddr(), .m_axil_awvalid(), .m_axil_awready(1'b0), .m_axil_wdata(),
+            .m_axil_wstrb(), .m_axil_wvalid(), .m_axil_wready(1'b0), .m_axil_bresp('0),
+            .m_axil_bvalid(1'b0), .m_axil_bready(),
+            .m_axil_araddr(araddr), .m_axil_arvalid(arvalid), .m_axil_arready(arready),
+            .m_axil_rdata(rdata), .m_axil_rresp(rresp), .m_axil_rvalid(rvalid),
+            .m_axil_rready(rready)
+        );
+
+        axil_ring_port #(.W(64), .WORDS(RETX_WORDS), .AW(RETX_AW), .RD_LATENCY(2)) ring_port_i (
+            .clk(clk), .rst(line_ring_rst),
+            .s_axil_awaddr('0), .s_axil_awvalid(1'b0), .s_axil_awready(), .s_axil_wdata('0),
+            .s_axil_wstrb('0), .s_axil_wvalid(1'b0), .s_axil_wready(), .s_axil_bresp(),
+            .s_axil_bvalid(), .s_axil_bready(1'b0),
+            .s_axil_araddr(araddr), .s_axil_arvalid(arvalid), .s_axil_arready(arready),
+            .s_axil_rdata(rdata), .s_axil_rresp(rresp), .s_axil_rvalid(rvalid),
+            .s_axil_rready(rready),
+            .ram_wr_en(), .ram_wr_addr(), .ram_wr_data(),
+            .ram_rd_en(retx_rd_en), .ram_rd_addr(retx_rd_addr), .ram_rd_data(retx_rd_data[0])
+        );
+    end else begin : g_no_retx
+        assign retx_rd_en   = 1'b0;
+        assign retx_rd_addr = '0;
+        assign ring_arready = 1'b0;
+        assign ring_rvalid  = 1'b0;
+        assign ring_rdata   = '0;
+        assign ring_rresp   = '0;
+        wire unused_retx = &{1'b0, retx_rd_data[0], 1'b0};
+    end
 
     // ------------------------------------------------------------------ registers
     logic [1:0][6:0]  rx_head, rx_tail, tx_head, tx_tail;
@@ -317,7 +384,7 @@ module nic_core
         .flow_status_refused(flow_refused[0]), .flow_status_flows(5'(FLOWS)),
         .flow_rd_lo(flow_rd_value[0][31:0]), .flow_rd_hi(flow_rd_value[0][63:32]),
         .flow_lost(flow_lost[0]),
-        .retx_head(32'd0), .retx_oversize(32'd0),  // the ring joins nic_port in #170: none kept yet
+        .retx_head(retx_head[0]), .retx_oversize(retx_oversize[0]),
         .rx_frames(rx_frames), .rx_bytes_lo({rx_bytes[1][31:0], rx_bytes[0][31:0]}),
         .rx_bytes_hi({rx_bytes[1][63:32], rx_bytes[0][63:32]}), .rx_fcs_errors(rx_fcs_errors),
         .tx_frames(tx_frames), .tx_bytes_lo({tx_bytes[1][31:0], tx_bytes[0][31:0]}),
@@ -406,6 +473,8 @@ module nic_core
             .flow_end_ts(port_end_ts[p]),
             .block_lock(block_lock[p]), .cdc_overflow(cdc_overflow_clk[p]),
             .demux_overflow(demux_overflow_clk[p]),
+            .retx_rd_en(p == 0 && retx_rd_en), .retx_rd_addr(retx_rd_addr),
+            .retx_rd_data(retx_rd_data[p]),
             .host_clk(host_clk), .host_rst(host_ring_rst), .preemptions(preemptions[p]),
             .rx_frames(rx_frames[p]), .rx_bytes(rx_bytes[p]), .rx_fcs_errors(rx_fcs_errors[p]),
             .tx_frames(tx_frames[p]), .tx_bytes(tx_bytes[p]), .tx_fcs_errors(tx_fcs_errors[p]),
@@ -420,7 +489,8 @@ module nic_core
             .flow_go(p == 0 && flow_go), .flow_op(flow_op), .flow_flow(flow_flow),
             .flow_field(flow_field), .flow_value(flow_value), .flow_busy(flow_busy[p]),
             .flow_refused(flow_refused[p]), .flow_rd_value(flow_rd_value[p]),
-            .flow_lost(flow_lost[p])
+            .flow_lost(flow_lost[p]),
+            .retx_head(retx_head[p]), .retx_oversize(retx_oversize[p])
         );
 
         // Each ring's RAM through its own window: the receive side is read, the transmit side
@@ -492,6 +562,7 @@ module nic_core
     wire unused_ok = &{1'b0, r_awaddr[HALF_W-1:10], r_araddr[HALF_W-1:10],
                        r_awaddr[2*HALF_W-1:HALF_W+10], r_araddr[2*HALF_W-1:HALF_W+10], flow_busy[1],
                        flow_refused[1], flow_rd_value[1], flow_lost[1], port_owned[1],
+                       retx_rd_data[1], retx_head[1], retx_oversize[1],
                        port_end_valid[1], port_end_flow[1], port_end_ts[1], 1'b0};
 
 endmodule

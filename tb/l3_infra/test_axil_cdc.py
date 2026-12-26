@@ -29,7 +29,10 @@ ANSWER_CYCLES = 1  # the quickest slave here answers in the cycle after it takes
 
 
 def _sig(dut: Any, name: str) -> int:
-    return int(getattr(dut, name).value)
+    handle = dut
+    for part in name.split("."):  # an inner signal, such as cdc_i.src_busy
+        handle = getattr(handle, part)
+    return int(handle.value)
 
 
 def _merge(old: int, data: int, strb: int) -> int:
@@ -230,6 +233,7 @@ async def _start(dut: Any, seed: int, quick: bool = False) -> tuple[Master, Slav
     slave = Slave(dut, random.Random(rng.random()), quick)
     cocotb.start_soon(master.serve())
     cocotb.start_soon(slave.serve())
+    cocotb.start_soon(_command_holds(dut))
     return master, slave
 
 
@@ -237,6 +241,21 @@ async def _drain(dut: Any, master: Master, writes: int, reads: int) -> None:
     while len(master.bresps) < writes or len(master.rdatas) < reads:
         await RisingEdge(dut.src_clk)
     await ClockCycles(dut.src_clk, 20)  # anything duplicated would show up now
+    assert not _sig(dut, "cdc_i.src_lost"), "a command was raised while one was crossing"
+
+
+async def _command_holds(dut: Any) -> None:
+    """The crossing samples its command bus while busy: it must not move then."""
+    held: int | None = None
+    while True:
+        await RisingEdge(dut.src_clk)
+        await ReadOnly()
+        if _sig(dut, "cdc_i.src_busy"):
+            cmd = _sig(dut, "cdc_i.src_cmd")
+            assert held is None or cmd == held, f"command moved while busy: {held:#x} -> {cmd:#x}"
+            held = cmd
+        else:
+            held = None
 
 
 @cocotb.test(timeout_time=2, timeout_unit="ms")
@@ -291,6 +310,18 @@ async def hold_keeps_a_transaction_back_but_not_an_issued_one(dut: Any) -> None:
     slave.hold = 1  # raised after the issue: it still completes
     await _drain(dut, master, 1, 0)
     assert slave.words == {0x10: 0x11223344}
+
+
+@cocotb.test(timeout_time=1, timeout_unit="ms")
+async def a_write_beat_taken_while_a_read_crosses_leaves_it_alone(dut: Any) -> None:
+    master, slave = await _start(dut, 51)
+    master.read(0x40)
+    await ClockCycles(dut.src_clk, 3)
+    master.w.append((0xDEADBEEF, 0xA))  # W first, its address later
+    await ClockCycles(dut.src_clk, 10)
+    master.aw.append((0x44,))
+    await _drain(dut, master, 1, 1)
+    assert slave.reads == [0x40] and slave.writes == [Write(0x44, 0xDEADBEEF, 0xA)]
 
 
 @cocotb.test(timeout_time=1, timeout_unit="ms")

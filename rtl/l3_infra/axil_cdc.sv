@@ -16,7 +16,7 @@
 //              the m_axil response
 // Back-press.: AW/W ready are low from their handshake until the write's response is valid, AR
 //              ready likewise for reads
-// Resources  : cdc_cmd of AW + 37 and 34 bits, about AW + 45 more flip-flops
+// Resources  : cdc_cmd of AW + 37 and 34 bits, about 2 AW + 47 more flip-flops
 // Constraints: those of cdc_cmd (the clocks asynchronous); the two resets come together
 
 `default_nettype none
@@ -144,7 +144,9 @@ module axil_cdc #(
     cdc_cmd #(.W(W), .RW(RW)) cdc_i (
         .src_clk, .src_rst,
         .src_go(go),
-        .src_cmd({writing, writing ? waddr : raddr, wdata, wstrb}),
+        // A read carries no write fields: W may take a new beat while a read crosses, and the
+        // bus must hold still while busy.
+        .src_cmd({writing, writing ? {waddr, wdata, wstrb} : {raddr, 36'd0}}),
         .src_busy(busy), .src_result(result), .src_lost(lost),
         .dst_clk, .dst_rst,
         .dst_valid(cmd_valid), .dst_cmd(cmd),

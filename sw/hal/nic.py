@@ -283,6 +283,7 @@ class Nic:
         including any the card overwrote while they were read."""
         if self.version & 0xFFFF < RETX_MINOR or not self.flows().count:
             raise NicError("this NIC has no retransmit ring")
+        self._wait_for_rings()  # the window crosses into the line clock, which must be running
         head = self.regs.read("retx_head")
         if since > head:
             raise NicError(f"the ring has {head} frames, not {since}: was the card reset?")

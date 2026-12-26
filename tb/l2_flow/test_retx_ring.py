@@ -226,21 +226,27 @@ async def resets(dut: Any) -> None:
         await bench.tick()
     await bench.reset(line=True)
     await bench.send(good(60))
-    # A line reset between the last beat and the header word, one and two edges after the beat.
-    for edges in (1, 2):
+    # A line reset in the last beat's cycle, or between it and the header word: the flow table
+    # commits the frame regardless, so the ring keeps it.
+    for edges in (0, 1, 2):
         late = good(16)
         await bench.beat(late, 0)
         await bench.tick()
         await bench.beat(late, 1)
+        bench.kept.append(RetxFrame(late.flow, late.hot, late.data))
+        bench.steps[bench.edge + 1 + HEAD_EDGES] = (1, 0)
+        bench.dut.rst.value = int(edges == 0)
         await bench.tick()
+        bench.dut.rst.value = 0
         for _ in range(edges - 1):
             bench.quiet()
             await bench.tick()
-        await bench.reset(line=True, cycles=1)
+        if edges:
+            await bench.reset(line=True, cycles=1)
         await bench.idle()
     await bench.send(good())
     await bench.idle()
-    assert (bench.head, bench.oversize) == (5, 1), "counts keep through a line reset"
+    assert (bench.head, bench.oversize) == (8, 1), "counts keep through a line reset"
     for n in range(bench.head):
         await bench.check_slot(n)
     # The rings' reset clears the counts, not the RAM.

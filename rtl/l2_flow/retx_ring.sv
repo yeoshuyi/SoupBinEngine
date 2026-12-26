@@ -12,7 +12,9 @@
 // so a reader may only take the SLOTS - 1 newest; bytes past a frame's length are undefined.
 // Frames need at least one cycle without a transfer between them, which the MAC always gives: the
 // header word takes the write port in the cycle after the last data word.
-// rst (a reset of the line side) abandons the frame in progress, which is not kept; only ring_rst
+// rst (a reset of the line side) abandons the frame in progress, which is not kept. A frame that
+// has ended is kept as the flow table commits it, even if rst comes before its header is written:
+// the table has moved the flow's SEQ past it, so the host may need to resend it. Only ring_rst
 // clears head and oversize, and the RAM is never cleared.
 // Parameters : SLOTS (a power of 2), SLOT_WORDS (8-byte words per slot, a power of 2)
 // Latency    : head steps 2 clock edges after the edge that takes a kept frame's last beat, with the
@@ -63,7 +65,7 @@ module retx_ring #(
     // ------------------------------------------------------------------ the inputs, registered
     logic [63:0] data_q;
     logic [7:0]  keep_q;
-    logic        valid_q, ready_q, last_q, from0_q, end_q, commit_q;
+    logic        valid_q, ready_q, last_q, from0_q, end_q, commit_q, rst_q;
     logic [15:0] adv_q;
     logic [3:0]  flow_q;
 
@@ -78,7 +80,8 @@ module retx_ring #(
         commit_q <= frm_commit;
         adv_q    <= frm_seq_adv;
         flow_q   <= frm_flow;
-        if (rst || ring_rst) begin
+        rst_q    <= rst;
+        if (ring_rst) begin
             valid_q <= 1'b0;
             end_q   <= 1'b0;
         end
@@ -92,15 +95,17 @@ module retx_ring #(
     wire take = valid_q && ready_q;
     wire fits = beat != TOO_LONG;
     wire kept = end_q && commit_q && adv_q != 16'd0;
-    wire put  = pending && !rst && !ring_rst;
+    wire put  = pending && !ring_rst;
 
     always_ff @(posedge clk) begin
         if (take) beat <= last_q ? '0 : fits ? beat + 1'b1 : beat;
         pending <= kept && fits;
         header  <= {39'd0, from0_q, 4'd0, flow_q, 16'({beat, 3'b000}) + 16'($countones(keep_q))};
         if (put) head <= head + 32'd1;
-        if (kept && !fits && !rst) oversize <= oversize + 32'd1;
-        if (rst || ring_rst) begin
+        if (kept && !fits) oversize <= oversize + 32'd1;
+        // rst lines up with the registered beats: the frame it abandons is the one in them.
+        if (rst_q && !kept) beat <= '0;
+        if (ring_rst) begin
             beat    <= '0;
             pending <= 1'b0;
         end

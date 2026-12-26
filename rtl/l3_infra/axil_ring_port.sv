@@ -3,9 +3,9 @@
 // Byte address a reaches 32-bit lane (a / 4) % LANES of word a / (4 x LANES); lane 0 is the word's
 // low bits. Reads return that lane: the RAM read is issued at the AR handshake, so its registered
 // data is ready when csr_axil samples it. A RAM with an output register (RD_LATENCY = 2) gets the
-// read one cycle before the handshake, which waits for it. Writes collect lanes 0 .. LANES-2 (byte strobes honoured)
-// and write the whole word to the RAM when its top lane is written (taken whole), so the host
-// writes the lanes of a word in order, top lane last. Addresses past the RAM answer SLVERR.
+// read one cycle before the handshake, which waits for it. Writes collect lanes 0 .. LANES-2
+// (byte strobes honoured) and write the whole word to the RAM when its top lane is written (taken
+// whole), so the host writes the lanes of a word in order, top lane last. Addresses past the RAM answer SLVERR.
 // Parameters : W (RAM word bits, a multiple of 32), WORDS (RAM words), AW (byte address bits),
 //              RD_LATENCY (1 or 2: ram_rd_data is that many cycles after ram_rd_en)
 // Latency    : as csr_axil, a read's AR handshake RD_LATENCY - 1 cycles after ARVALID; the RAM

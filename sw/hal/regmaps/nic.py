@@ -18,7 +18,7 @@ BLOCK = Block(
         Register(
             name="version",
             offset=0x4,
-            fields=(Field(name="value", lsb=0, width=32, access=Access.CONST, reset=0x10001),),
+            fields=(Field(name="value", lsb=0, width=32, access=Access.CONST, reset=0x10002),),
             description="Register map version, 0xMMMMmmmm.",
         ),
         Register(
@@ -392,6 +392,18 @@ BLOCK = Block(
             offset=0x31C,
             fields=(Field(name="value", lsb=0, width=32, access=Access.RO),),
             description="Commands sent while busy, and so ignored.",
+        ),
+        Register(
+            name="retx_head",
+            offset=0x320,
+            fields=(Field(name="value", lsb=0, width=32, access=Access.RO),),
+            description="Frames written to the retransmit ring since reset: committed frames of card-owned flows that take sequence space. The newest is in slot (retx_head - 1) mod 128.",
+        ),
+        Register(
+            name="retx_oversize",
+            offset=0x324,
+            fields=(Field(name="value", lsb=0, width=32, access=Access.RO),),
+            description="Such frames too long for a ring slot (over 248 bytes), and so not kept.",
         ),
         Register(
             name="rx_frames",

@@ -389,7 +389,7 @@ def test_the_host_executor_never_sends_a_poisoned_order() -> None:
     host.controller.apply(compile_image(under, framers(session)))
     sell_three(lab, players, poll)
     assert host.sent == 0 and session.orders == {}
-    assert host.block.counts[Reason.POISON_RULE] == 3
+    assert host.controller.t2t.counters()[Reason.POISON_RULE] == 3  # read as the console does
 
 
 def test_keep_spent_carries_a_rules_spending_across_a_change() -> None:

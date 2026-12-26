@@ -14,7 +14,7 @@
 //   0x000 id: Board family, "AS02".
 //        const [31:0]  value = 0x41533032
 //   0x004 version: Register map version, 0xMMMMmmmm.
-//        const [31:0]  value = 0x10001
+//        const [31:0]  value = 0x10002
 //   0x008 design: Design, "NIC1".
 //        const [31:0]  value = 0x4e494331
 //   0x00c scratch: Free for software, to check register access.
@@ -113,6 +113,11 @@
 //   0x318 flow_rd_hi: The last read's value, bits 63..32.
 //        ro    [31:0]  value
 //   0x31c flow_lost: Commands sent while busy, and so ignored.
+//        ro    [31:0]  value
+//   0x320 retx_head: Frames written to the retransmit ring since reset: committed frames of card-
+//        owned flows that take sequence space. The newest is in slot (retx_head - 1) mod 128.
+//        ro    [31:0]  value
+//   0x324 retx_oversize: Such frames too long for a ring slot (over 248 bytes), and so not kept.
 //        ro    [31:0]  value
 //   0x380 rx_frames x2 (stride 0x20): Frames received, the bad ones included.
 //        ro    [31:0]  value
@@ -246,6 +251,10 @@ module nic_csr (
     input  wire  [31:0]      flow_rd_hi,
 
     input  wire  [31:0]      flow_lost,
+
+    input  wire  [31:0]      retx_head,
+
+    input  wire  [31:0]      retx_oversize,
 
     input  wire  [1:0][31:0] rx_frames,
 
@@ -1418,7 +1427,7 @@ module nic_csr (
                 reg_rdata[31:0] = 32'h41533032;
             end
             10'h004: begin
-                reg_rdata[31:0] = 32'h00010001;
+                reg_rdata[31:0] = 32'h00010002;
             end
             10'h008: begin
                 reg_rdata[31:0] = 32'h4e494331;
@@ -1786,6 +1795,12 @@ module nic_csr (
             10'h31c: begin
                 reg_rdata[31:0] = flow_lost;
             end
+            10'h320: begin
+                reg_rdata[31:0] = retx_head;
+            end
+            10'h324: begin
+                reg_rdata[31:0] = retx_oversize;
+            end
             10'h380: begin
                 reg_rdata[31:0] = rx_frames[0];
             end
@@ -1857,9 +1872,9 @@ module nic_csr (
             10'h29c, 10'h2dc, 10'h120, 10'h160, 10'h1a0, 10'h1e0,
             10'h220, 10'h260, 10'h2a0, 10'h2e0, 10'h300, 10'h304,
             10'h308, 10'h30c, 10'h310, 10'h314, 10'h318, 10'h31c,
-            10'h380, 10'h3a0, 10'h384, 10'h3a4, 10'h388, 10'h3a8,
-            10'h38c, 10'h3ac, 10'h390, 10'h3b0, 10'h394, 10'h3b4,
-            10'h398, 10'h3b8, 10'h39c, 10'h3bc: reg_werr = 1'b0;
+            10'h320, 10'h324, 10'h380, 10'h3a0, 10'h384, 10'h3a4,
+            10'h388, 10'h3a8, 10'h38c, 10'h3ac, 10'h390, 10'h3b0,
+            10'h394, 10'h3b4, 10'h398, 10'h3b8, 10'h39c, 10'h3bc: reg_werr = 1'b0;
             default: reg_werr = 1'b1;
         endcase
     end

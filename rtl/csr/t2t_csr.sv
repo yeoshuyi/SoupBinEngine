@@ -11,7 +11,7 @@
 //   0x000 id: Block, "T2T1".
 //        const [31:0]  value = 0x54325431
 //   0x004 version: Register map version, 0xMMMMmmmm.
-//        const [31:0]  value = 0x20000
+//        const [31:0]  value = 0x30000
 //   0x008 geometry: Sizes this build was made with.
 //        const [7:0]   cam_entries = 0x40
 //        const [15:8]  tpl_slots = 0x40
@@ -97,6 +97,9 @@
 //   0x0e4 outstanding_cmd: The host reports orders of a flow done (filled, canceled or rejected).
 //        wo    [3:0]   flow
 //        wo    [15:8]  done
+//   0x0e8 fire: The host fires an entry's order: the risk gates and BUSY as for a trigger, then the
+//        flow's header row and the entry's template, stamped by the flow stamper (docs/t2t.md).
+//        wo    [5:0]   entry
 //   0x180 bucket_level x16 (stride 0x4): Tokens in each flow's bucket.
 //        ro    [7:0]   value
 //   0x1c0 outstanding x16 (stride 0x4): Each flow's committed orders not yet reported done.
@@ -214,6 +217,9 @@ module t2t_csr #(
     output logic [3:0]        outstanding_cmd_flow,
     output logic [7:0]        outstanding_cmd_done,
     output logic              outstanding_cmd_wr,
+
+    output logic [5:0]        fire_entry,
+    output logic              fire_wr,
 
     input  wire  [15:0][7:0]  bucket_level,
 
@@ -681,6 +687,20 @@ module t2t_csr #(
         end
     end
 
+    // fire at 0x0e8
+    wire wr_fire = reg_wr && reg_waddr == 9'h0e8;
+
+    always_ff @(posedge clk) begin
+        fire_wr <= wr_fire;
+        if (wr_fire) begin
+            fire_entry <= (fire_entry & ~wmask[5:0]) | wbits[5:0];
+        end
+        if (rst) begin
+            fire_entry <= 6'h00;
+            fire_wr <= 1'b0;
+        end
+    end
+
     // Read multiplexer and address decode; unmapped addresses answer SLVERR.
     always_comb begin
         reg_rdata = '0;
@@ -690,7 +710,7 @@ module t2t_csr #(
                 reg_rdata[31:0] = 32'h54325431;
             end
             9'h004: begin
-                reg_rdata[31:0] = 32'h00020000;
+                reg_rdata[31:0] = 32'h00030000;
             end
             9'h008: begin
                 reg_rdata[7:0] = GEOMETRY_CAM_ENTRIES;
@@ -818,6 +838,8 @@ module t2t_csr #(
                 reg_rdata[0] = risk_status_poison_limited;
             end
             9'h0e4: begin
+            end
+            9'h0e8: begin
             end
             9'h180: begin
                 reg_rdata[7:0] = bucket_level[0];
@@ -1024,17 +1046,17 @@ module t2t_csr #(
             9'h020, 9'h024, 9'h028, 9'h02c, 9'h030, 9'h034,
             9'h038, 9'h03c, 9'h0c0, 9'h0c4, 9'h0c8, 9'h0cc,
             9'h0d0, 9'h0d4, 9'h0d8, 9'h0dc, 9'h0e0, 9'h0e4,
-            9'h180, 9'h184, 9'h188, 9'h18c, 9'h190, 9'h194,
-            9'h198, 9'h19c, 9'h1a0, 9'h1a4, 9'h1a8, 9'h1ac,
-            9'h1b0, 9'h1b4, 9'h1b8, 9'h1bc, 9'h1c0, 9'h1c4,
-            9'h1c8, 9'h1cc, 9'h1d0, 9'h1d4, 9'h1d8, 9'h1dc,
-            9'h1e0, 9'h1e4, 9'h1e8, 9'h1ec, 9'h1f0, 9'h1f4,
-            9'h1f8, 9'h1fc, 9'h100, 9'h104, 9'h108, 9'h10c,
-            9'h110, 9'h114, 9'h118, 9'h11c, 9'h120, 9'h124,
-            9'h128, 9'h12c, 9'h130, 9'h134, 9'h138, 9'h13c,
-            9'h140, 9'h144, 9'h148, 9'h14c, 9'h150, 9'h154,
-            9'h158, 9'h15c, 9'h160, 9'h164, 9'h168, 9'h16c,
-            9'h170, 9'h174, 9'h178, 9'h17c: reg_werr = 1'b0;
+            9'h0e8, 9'h180, 9'h184, 9'h188, 9'h18c, 9'h190,
+            9'h194, 9'h198, 9'h19c, 9'h1a0, 9'h1a4, 9'h1a8,
+            9'h1ac, 9'h1b0, 9'h1b4, 9'h1b8, 9'h1bc, 9'h1c0,
+            9'h1c4, 9'h1c8, 9'h1cc, 9'h1d0, 9'h1d4, 9'h1d8,
+            9'h1dc, 9'h1e0, 9'h1e4, 9'h1e8, 9'h1ec, 9'h1f0,
+            9'h1f4, 9'h1f8, 9'h1fc, 9'h100, 9'h104, 9'h108,
+            9'h10c, 9'h110, 9'h114, 9'h118, 9'h11c, 9'h120,
+            9'h124, 9'h128, 9'h12c, 9'h130, 9'h134, 9'h138,
+            9'h13c, 9'h140, 9'h144, 9'h148, 9'h14c, 9'h150,
+            9'h154, 9'h158, 9'h15c, 9'h160, 9'h164, 9'h168,
+            9'h16c, 9'h170, 9'h174, 9'h178, 9'h17c: reg_werr = 1'b0;
             default: reg_werr = 1'b1;
         endcase
     end

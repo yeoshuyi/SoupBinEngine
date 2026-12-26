@@ -18,7 +18,7 @@ from collections.abc import Callable
 
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import Nic
-from sw.pktio.cable import Cable, Captured
+from sw.pktio.cable import Cable, Captured, Pump
 from sw.pktio.profile import Profile, apply_port_roles
 from tools.mock_titan.exchange import Exchange, ServerSession
 from tools.mock_titan.netstack import Connection, NetStack, TcpState
@@ -30,6 +30,8 @@ FEED_SRC_PORT = 50000
 
 
 class Lab:
+    card: MockNic  # the card model, when the lab makes its own card
+
     def __init__(
         self,
         exchange: Exchange,
@@ -37,14 +39,23 @@ class Lab:
         flows: int = 2,
         step_ns: int = MS,
         t2t: bool = False,
+        nic: Nic | None = None,
+        cable: Callable[[NetStack, Callable[[], int], list[Callable[[Captured], None]]], Pump]
+        | None = None,
     ) -> None:
         """`exchange` is started here, at the lab's start time. `t2t` gives the card model its
-        tick-to-trade block."""
+        tick-to-trade block. A lab may instead be given a card, `nic`, with a `cable` that joins
+        it to the exchange's stack (made from the stack, the clock and the capture sinks), such
+        as a card in simulation behind a sw.pktio.port_cable.PortCable."""
         self.profile = profile or Profile()
         self.t = T0
         self.step_ns = step_ns
-        self.card = MockNic(flows=flows, t2t=t2t)
-        self.nic = Nic(self.card)
+        if (nic is None) != (cable is None):
+            raise ValueError("a lab given a card needs the cable to it, and only then")
+        if nic is None:
+            self.card = MockNic(flows=flows, t2t=t2t)
+            nic = Nic(self.card)
+        self.nic = nic
         apply_port_roles(self.nic, self.profile)
         self.exchange = exchange
         self.exchange.start(self.t)
@@ -54,7 +65,12 @@ class Lab:
         for port in self.profile.session_ports:
             self.stack.listen(port)
         self.captured: list[Captured] = []
-        self.cable = Cable(self.card, 0, self.stack, lambda: self.t, [self.captured.append])
+        sinks: list[Callable[[Captured], None]] = [self.captured.append]
+        self.cable: Pump
+        if cable is None:
+            self.cable = Cable(self.card, 0, self.stack, lambda: self.t, sinks)
+        else:
+            self.cable = cable(self.stack, lambda: self.t, sinks)
         self.sessions: list[tuple[Connection, ServerSession]] = []
         self.before_step: list[Callable[[int], None]] = []  # e.g. the players
 

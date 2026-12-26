@@ -16,7 +16,7 @@ registers:
     offset: 0x04
     description: Register map version, 0xMMMMmmmm.
     fields:
-      - {name: value, bits: [31, 0], access: const, reset: 0x00020000}
+      - {name: value, bits: [31, 0], access: const, reset: 0x00030000}
   - name: geometry
     offset: 0x08
     description: Sizes this build was made with.
@@ -201,6 +201,13 @@ registers:
     fields:
       - {name: flow, bits: [3, 0], access: wo}
       - {name: done, bits: [15, 8], access: wo}
+  - name: fire
+    offset: 0xE8
+    description: >-
+      The host fires an entry's order: the risk gates and BUSY as for a trigger, then the flow's
+      header row and the entry's template, stamped by the flow stamper (docs/t2t.md).
+    fields:
+      - {name: entry, bits: [5, 0], access: wo}
   - name: bucket_level
     offset: 0x180
     count: 16

@@ -19,7 +19,7 @@ registers:
     offset: 0x004
     description: Register map version, 0xMMMMmmmm.
     fields:
-      - {name: value, bits: [31, 0], access: const, reset: 0x00010001}
+      - {name: value, bits: [31, 0], access: const, reset: 0x00010002}
   - name: design
     offset: 0x008
     description: Design, "NIC1".
@@ -248,6 +248,18 @@ registers:
   - name: flow_lost
     offset: 0x31C
     description: Commands sent while busy, and so ignored.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: retx_head
+    offset: 0x320
+    description: >-
+      Frames written to the retransmit ring since reset: committed frames of card-owned flows
+      that take sequence space. The newest is in slot (retx_head - 1) mod 128.
+    fields:
+      - {name: value, bits: [31, 0], access: ro}
+  - name: retx_oversize
+    offset: 0x324
+    description: Such frames too long for a ring slot (over 248 bytes), and so not kept.
     fields:
       - {name: value, bits: [31, 0], access: ro}
   - name: rx_frames

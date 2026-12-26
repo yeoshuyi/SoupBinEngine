@@ -17,6 +17,30 @@ from sw.hal.csr import CsrBlock
 COMMAND_POLLS = 100
 FLIP_POLLS = 1000
 
+# The retransmit ring: every committed frame of a card-owned flow that takes sequence space, as
+# it went on the wire (without its FCS), so the host can resend what the card sent. It is a
+# history: the newest frame overwrites the oldest.
+RETX_SLOTS = 128
+RETX_SLOT_BYTES = 256  # 32 words of 8 bytes: a header word, then the frame
+RETX_MAX = RETX_SLOT_BYTES - 8
+
+
+@dataclass(frozen=True)
+class RetxFrame:
+    flow: int
+    hot: bool  # sent by the card itself (its own order), not a host frame it stamped
+    data: bytes
+
+    def header(self) -> int:
+        """The slot's first word: length, flow, and whether the card sent it."""
+        return len(self.data) | (self.flow & 15) << 16 | int(self.hot) << 24
+
+    @classmethod
+    def from_slot(cls, slot: bytes) -> RetxFrame:
+        word = int.from_bytes(slot[:8], "little")
+        length = word & 0xFFFF
+        return cls(word >> 16 & 15, bool(word >> 24 & 1), slot[8 : 8 + length])
+
 
 class FlowError(RuntimeError):
     pass

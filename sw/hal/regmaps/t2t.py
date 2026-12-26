@@ -18,7 +18,7 @@ BLOCK = Block(
         Register(
             name="version",
             offset=0x4,
-            fields=(Field(name="value", lsb=0, width=32, access=Access.CONST, reset=0x20000),),
+            fields=(Field(name="value", lsb=0, width=32, access=Access.CONST, reset=0x30000),),
             description="Register map version, 0xMMMMmmmm.",
         ),
         Register(
@@ -328,6 +328,12 @@ BLOCK = Block(
                 Field(name="done", lsb=8, width=8, access=Access.WO),
             ),
             description="The host reports orders of a flow done (filled, canceled or rejected).",
+        ),
+        Register(
+            name="fire",
+            offset=0xE8,
+            fields=(Field(name="entry", lsb=0, width=6, access=Access.WO),),
+            description="The host fires an entry's order: the risk gates and BUSY as for a trigger, then the flow's header row and the entry's template, stamped by the flow stamper (docs/t2t.md).",
         ),
         Register(
             name="bucket_level",

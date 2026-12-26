@@ -333,6 +333,11 @@ class T2t:
     def watchdog_expired(self) -> bool:
         return bool(self.regs.read_field("hb", "expired"))
 
+    def fire(self, entry: int) -> None:
+        """Send entry's order now, through the risk gates and BUSY, as a trigger with no feed
+        message behind it. The outcome counts and logs as a trigger's does."""
+        self.regs.write("fire", word("fire", entry=entry))
+
     def report_done(self, flow: int, orders: int) -> None:
         """Orders of a flow the exchange has finished with, so they no longer count as
         outstanding. More than the command's field holds goes in several writes."""

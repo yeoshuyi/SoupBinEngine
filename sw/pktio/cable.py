@@ -37,6 +37,14 @@ class Captured:
     bad_fcs: bool = False
 
 
+class Pump(Protocol):
+    """A cable: it moves frames between a card and a far end, and counts them."""
+
+    stats: CableStats
+
+    def pump(self) -> int: ...
+
+
 class FrameEnd(Protocol):
     def receive(self, frame: bytes) -> None: ...
 

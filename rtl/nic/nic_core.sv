@@ -22,9 +22,9 @@
 // owns (see nic_port); hot frames name their flow with hot_tx_flow and hot_tx_ctr, and ask to be
 // stamped with hot_tx_stamp. Each port reports its hot frames' ends (hot_tx_end,
 // hot_tx_poisoned); port 0 reports the flows the card owns and the sessions that end
-// (flow_owned, flow_end_*). The retransmit ring is read across into clk, its RAM's clock
-// (axil_cdc); while clk is stopped a read of its window is answered SLVERR, except while the host
-// rings are in reset (status.ring_reset), when the driver must not read it.
+// (flow_owned, flow_end_*) and the SEQ stamped into its hot frames (hot_tx_seq_valid,
+// hot_tx_seq). The retransmit ring is read across into clk, its RAM's clock (axil_cdc); while clk
+// is stopped a read of its window is answered SLVERR, except while the host rings are in reset (status.ring_reset), when the driver must not read it.
 // Parameters : SYNC_STAGES (receive clock crossing), FLOWS (port 0's flows: 0, or 1..16),
 //              T2T (1: the tick-to-trade window is exported as m_t2t_axil_*; 0: it answers DECERR)
 // Latency    : see nic_port
@@ -70,6 +70,8 @@ module nic_core
     input  wire  [1:0]          hot_tx_stamp,
     output logic [1:0]          hot_tx_end,
     output logic [1:0]          hot_tx_poisoned,
+    output logic                hot_tx_seq_valid,  // port 0's, see nic_port
+    output logic [31:0]         hot_tx_seq,
     output logic [15:0]         flow_owned,
     output logic                flow_end_valid,
     output logic [3:0]          flow_end_flow,
@@ -436,6 +438,10 @@ module nic_core
     logic [1:0]       port_end_valid;
     logic [1:0][3:0]  port_end_flow;
     logic [1:0][63:0] port_end_ts;
+    logic [1:0]       port_seq_valid;
+    logic [1:0][31:0] port_seq;
+    assign hot_tx_seq_valid = port_seq_valid[0];
+    assign hot_tx_seq       = port_seq[0];
     assign flow_owned     = port_owned[0];
     assign flow_end_valid = port_end_valid[0];
     assign flow_end_flow  = port_end_flow[0];
@@ -469,7 +475,8 @@ module nic_core
             .hot_tx_tstart(hot_tx_tstart[p]), .hot_tx_started(hot_tx_started[p]),
             .hot_tx_flow(hot_tx_flow[p]), .hot_tx_ctr(hot_tx_ctr[p]),
             .hot_tx_stamp(hot_tx_stamp[p]), .hot_tx_end(hot_tx_end[p]),
-            .hot_tx_poisoned(hot_tx_poisoned[p]), .flow_owned(port_owned[p]),
+            .hot_tx_poisoned(hot_tx_poisoned[p]), .hot_tx_seq_valid(port_seq_valid[p]),
+            .hot_tx_seq(port_seq[p]), .flow_owned(port_owned[p]),
             .flow_end_valid(port_end_valid[p]), .flow_end_flow(port_end_flow[p]),
             .flow_end_ts(port_end_ts[p]),
             .block_lock(block_lock[p]), .cdc_overflow(cdc_overflow_clk[p]),
@@ -564,7 +571,8 @@ module nic_core
                        r_awaddr[2*HALF_W-1:HALF_W+10], r_araddr[2*HALF_W-1:HALF_W+10], flow_busy[1],
                        flow_refused[1], flow_rd_value[1], flow_lost[1], port_owned[1],
                        retx_rd_data[1], retx_head[1], retx_oversize[1],
-                       port_end_valid[1], port_end_flow[1], port_end_ts[1], 1'b0};
+                       port_end_valid[1], port_end_flow[1], port_end_ts[1], port_seq_valid[1],
+                       port_seq[1], 1'b0};
 
 endmodule
 

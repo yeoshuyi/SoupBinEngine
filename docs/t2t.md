@@ -313,6 +313,8 @@ The card can then trade on its own flows, risk-gated, before the trigger is buil
   the cycle after it, so only one order is ever in flight and no credit is spent twice. A host
   firing back to back can therefore see `BUSY` on the card where the model already commits.
   The model keeps its estimate; comparisons of the card with it go by outcome, not by cycle.
+- A record's `tcp_seq` is the SEQ the flow stamper wrote into the order, which the NIC reports
+  on `hot_tx_seq_valid` and `hot_tx_seq` as the frame's first beat leaves.
 - A header row's length above 240 is sent as 240 bytes, the whole template slot.
 - The card's log reads a commit's `credit` a cycle after the commit, so a host write of that
   entry's credit in the commit's own cycle shows in the record; the model applies the write after.

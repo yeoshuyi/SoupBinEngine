@@ -19,10 +19,14 @@
 // MAC aborted it (m_aborted: a pre-emption cut): SEQ advances by the payload, plus one for SYN or
 // FIN; the IP ID by one; the counter if s_ctr. A frame of a flow the card doesn't own passes
 // untouched and untracked.
+// A frame from the hot input that is stamped here reports the SEQ written into it: m_seq_valid
+// pulses once, with m_seq, at its first beat, whether or not the frame is poisoned later. No other
+// frame pulses: not the host's, not one already stamped (s_hot), not one of a flow the card
+// doesn't own.
 // The layout is fixed: Ethernet, IPv4 and TCP without options, the payload from byte 54; the
 // counter at payload offset cfg.offset. The stream passes straight through, tstart included.
 // Parameters : N (flows, as flow_table)
-// Latency    : 0
+// Latency    : 0; m_seq_valid and m_seq 1 cycle after the first-beat handshake
 // Back-press.: s_axis_tready = m_axis_tready
 // Resources  : about 200 flip-flops, per-lane byte multiplexers, two checksum adds
 
@@ -59,6 +63,8 @@ module flow_stamper
     output logic             m_axis_tstart,
     output logic             m_hot,          // the m_axis frame came from the hot input
     input  wire              m_aborted,
+    output logic             m_seq_valid,
+    output logic [31:0]      m_seq,
 
     output logic [FW-1:0]    st_flow,
     input  var flow_t        st,
@@ -102,6 +108,8 @@ module flow_stamper
     assign st_flow = first ? s_flow : flow_q;
     wire owned = st.enable && st.fpga;
 
+    assign m_seq = seq;
+
     // The counter's bytes as 16-bit words on the TCP checksum's grid, summed.
     function automatic logic [20:0] ctr_words(input logic [127:0] v, input logic [4:0] w,
                                               input bit odd);
@@ -139,6 +147,7 @@ module flow_stamper
     end
 
     always_ff @(posedge clk) begin
+        m_seq_valid <= take && first && owned && s_from0 && s_stamp && !s_hot;
         if (m_aborted && in_frame) aborted <= 1'b1;
         if (take) begin
             in_frame <= !s_axis_tlast;
@@ -202,9 +211,10 @@ module flow_stamper
             summed2   <= 1'b1;
         end
         if (rst) begin
-            in_frame  <= 1'b0;
-            beat      <= '0;
-            track     <= 1'b0;
+            in_frame    <= 1'b0;
+            beat        <= '0;
+            track       <= 1'b0;
+            m_seq_valid <= 1'b0;
         end
     end
 

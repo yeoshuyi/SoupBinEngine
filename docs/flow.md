@@ -118,9 +118,13 @@ Built with `FLOWS` above 0 (`make nic-bit FLOWS=16`), port 0 of the NIC is an or
   - The hot path names its flow, whether the frame carries the counter and whether it is to be
     stamped.
 - **Feedback to the hot path.** `hot_tx_end` pulses when the MAC has taken the last beat of a hot
-  frame, one cycle after it, with `hot_tx_poisoned` if the frame was poisoned. `flow_owned` marks
-  the flows the card owns. `flow_watch` reads the port's stripped receive stream and reports the
-  end of a card-owned session (RST, FIN or a SoupBinTCP End of Session) on `flow_end_*`.
+  frame, one cycle after it, with `hot_tx_poisoned` if the frame was poisoned. For a hot frame the
+  stamper stamps, `hot_tx_seq_valid` pulses with `hot_tx_seq`, the TCP SEQ written into it, one
+  cycle after the MAC takes its first beat. Host frames, frames already stamped and frames of
+  flows the card does not own give no pulse.
+  `flow_owned` marks the flows the card owns. `flow_watch` reads the port's stripped receive
+  stream and reports the end of a card-owned session (RST, FIN or a SoupBinTCP End of Session) on
+  `flow_end_*`.
 - **Host commands.** The host drives the table from its own clock through `flow_host`, one
   command at a time:
   - set `flow_cmd` and `flow_value`, write `flow_go`, and wait for `flow_status.busy` to clear;

@@ -11,8 +11,10 @@ SoupBinTCP header). Then frames, in wire order and with back-pressure:
   IPv4 options, a message type other than 'O' with the token asked for), which must come out
   poisoned.
 Every frame out must be what scapy builds with the expected values, and poisoned exactly when it
-should be. At the end each flow's state must be the model's, and on every flow the SEQ and token of
-the frames that went out whole must run without a gap and only go up.
+should be. A frame from the hot input that the card stamps must report its SEQ in one pulse, the
+cycle after its first beat is taken; no other frame may. At the end each flow's state must be the
+model's, and on every flow the SEQ and token of the frames that went out whole must run without a
+gap and only go up.
 """
 
 from __future__ import annotations
@@ -90,18 +92,26 @@ def soup(rng: random.Random, kind: bytes, token: bytes) -> bytes:
 async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> None:
     rng = random.Random(32)
     Clock(dut.clk, 6206, unit="ps").start()
-    for name in ("host_wr", "own_req", "s_axis_tvalid", "s_axis_tuser", "m_aborted"):
+    for name in ("host_wr", "own_req", "s_axis_tvalid", "s_axis_tuser", "s_from0", "m_aborted"):
         getattr(dut, name).value = 0
     dut.m_axis_tready.value = 1
     out: list[tuple[bytes, bool]] = []
+    starts: list[int] = []  # the cycle each frame's first beat was taken
+    pulses: list[tuple[int, int]] = []  # (cycle, SEQ)
 
     async def sink() -> None:
         data_out = b""
+        cycle = 0
         while True:
             await FallingEdge(dut.clk)
+            cycle += 1
             dut.m_axis_tready.value = int(rng.random() < 0.75)
             await Timer(1, unit="ns")
+            if not int(dut.rst.value) and int(dut.m_seq_valid.value):
+                pulses.append((cycle, int(dut.m_seq.value)))
             if int(dut.m_axis_tvalid.value) and int(dut.m_axis_tready.value):
+                if not data_out:
+                    starts.append(cycle)
                 keep = int(dut.m_axis_tkeep.value)
                 raw = int(dut.m_axis_tdata.value).to_bytes(8, "little")
                 data_out += bytes(b for i, b in enumerate(raw) if keep >> i & 1)
@@ -143,7 +153,9 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
         await FallingEdge(dut.clk)
 
     want: list[tuple[bytes, bool]] = []
-    seen = {"stamped": 0, "hot": 0, "poisoned": 0, "aborted": 0, "checks": 0, "host_owned": 0}
+    want_seq: list[tuple[int, int]] = []  # (frame, SEQ)
+    kinds = ("stamped", "hot", "poisoned", "aborted", "checks", "host_owned", "seq")
+    seen = dict.fromkeys(kinds, 0)
     for _ in range(400):
         n = rng.randrange(N)
         f = flows[n]
@@ -196,6 +208,10 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
         whole = f.owned and not (poison_src or bad_check or abort)
         # With IPv4 options the card's fixed offsets land inside the header: only the poison counts.
         want.append((b"" if opts or corrupt else expect, out_poison))
+        from0 = hot or rng.random() < 0.5
+        if from0 and not hot and f.owned:
+            want_seq.append((len(want) - 1, f.seq))
+            seen["seq"] += 1
         if whole:
             adv = len(payload) + int(fin)
             f.wire.append((f.seq, adv, f.ctr if with_token or hot else None))
@@ -224,6 +240,7 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
             # A hot frame's stamp bit means nothing: the stamper must leave it alone either way.
             dut.s_hot.value, dut.s_stamp.value = int(hot), int(not hot or stamp_hot)
             dut.s_ctr.value, dut.s_flow.value = int(hot or with_token), n
+            dut.s_from0.value = int(from0)
             while True:
                 await RisingEdge(dut.clk)
                 await Timer(1, unit="ns")
@@ -242,6 +259,7 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
         if exp:
             diff = [(k, g, e) for k, (g, e) in enumerate(zip(got, exp, strict=False)) if g != e]
             assert got == exp, (i, diff[:6])
+    assert pulses == [(starts[i] + 1, seq) for i, seq in want_seq]
     # Each flow's state, and the numbers on its frames that went out whole.
     for n, f in enumerate(flows):
         dut.rd_flow.value = n

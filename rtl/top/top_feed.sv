@@ -132,6 +132,7 @@ module top_feed
         .clk, .rst, .rx_clk, .rx_rst, .serdes_rx_data, .serdes_tx_data, .block_lock,
         .hot_tx_tdata, .hot_tx_tkeep, .hot_tx_tvalid, .hot_tx_tready, .hot_tx_tlast,
         .hot_tx_tuser, .hot_tx_tstart, .hot_tx_started, .hot_tx_flow, .hot_tx_ctr, .host_clk,
+        .hot_tx_seq_valid(), .hot_tx_seq(),
         .hot_tx_stamp('0), .hot_tx_end(), .hot_tx_poisoned(), .flow_owned(), .flow_end_valid(),
         .flow_end_flow(), .flow_end_ts(),
         .m_t2t_axil_awaddr(), .m_t2t_axil_awvalid(), .m_t2t_axil_awready(1'b0), .m_t2t_axil_wdata(),

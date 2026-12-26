@@ -288,7 +288,9 @@ class Nic:
             raise NicError(f"the ring has {head} frames, not {since}: was the card reset?")
         first = max(since, head - RETX_SLOTS)
         slots = [self._retx_slot(n % RETX_SLOTS) for n in range(first, head)]
-        kept = self.regs.read("retx_head") - RETX_SLOTS  # older slots may have been rewritten
+        # Slots older than this may have been rewritten; the card writes the next one before its
+        # head steps, so that one may be mid-write too.
+        kept = self.regs.read("retx_head") - RETX_SLOTS + 1
         return head, [RetxFrame.from_slot(s) for n, s in enumerate(slots, first) if n >= kept]
 
     def _retx_slot(self, slot: int) -> bytes:

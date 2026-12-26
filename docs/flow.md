@@ -156,7 +156,8 @@ segment, the host can resend it as sent, even a frame only the card built.
   frames written, so the host can tell when it has fallen more than a ring behind.
 - A frame too long for a slot is counted in `retx_oversize` and not kept.
 - The host reads the ring through its own window after the tick-to-trade block's.
-  `Nic.retx_frames(since)` gives the frames written after the first `since`, oldest first.
+  `Nic.retx_frames(since)` gives the frames written after the first `since`, oldest first: at
+  most the newest 127, because the card may be writing the slot after them during the read.
 
 ### One rule for the hot path
 

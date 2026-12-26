@@ -154,8 +154,8 @@ def test_the_retransmit_ring_overwrites_its_oldest_frame() -> None:
         card.nic.send(0, [frame], tags=[FlowTag(0, ctr=True)])
     sent = [s for s, _ in card.sent()]
     head, kept = card.nic.retx_frames()
-    assert head == RETX_SLOTS + 2 and len(kept) == RETX_SLOTS
-    assert [parse_segment(f.data) for f in kept] == sent[2:]
+    assert head == RETX_SLOTS + 2 and len(kept) == RETX_SLOTS - 1, "the slot next written is out"
+    assert [parse_segment(f.data) for f in kept] == sent[3:]
 
 
 def test_the_retransmit_ring_skips_a_host_flow_and_refuses_a_count_past_its_head() -> None:

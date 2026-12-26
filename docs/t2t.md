@@ -139,19 +139,6 @@ For each message of a feed frame on the feed port, the block does the following:
    record. A trigger that fires before then still sees the credit, and stops on `BUSY`. A disarm
    in the cycle of the last beat, or before, wins: the commit leaves the credit at 0.
 
-## A host fire
-
-Writing `fire.entry` sends that entry's order now, as a trigger with no feed message behind it.
-The card can then trade on its own flows, risk-gated, before the trigger is built.
-- The risk gates and `BUSY` apply as for a trigger, with the write's cycle as fire. The gates
-  see the cycle before.
-- `RULE_MISS` and `DEADLINE` do not apply, and neither do the feed's poisons. A CAM row that is
-  not valid stops the fire as `BAD_TEMPLATE`.
-- The order is the flow's header row and the entry's template, stamped by the flow stamper as
-  a trigger's order is. It commits or is poisoned on its last beat, as above.
-- It counts and logs as a trigger does, with the write's cycle as `sof`, 0 as `fire`, and no
-  message type, Order Book ID, sequence number, price or quantity.
-
 ### Risk controls
 
 - **KILL** is sticky. A write of 0, or `clear` without the key, leaves it set.
@@ -294,6 +281,22 @@ Time is in card cycles (8 bytes a cycle), counted from the ingress frame's first
 These follow the trigger path in [latency_budget.md](latency_budget.md); the trigger RTL's tests
 are to confirm them. `sw/hal/test_mock_t2t.py` asserts the largest ingress frame that commits for
 a given order length and margin.
+
+## A host fire
+
+Writing `fire.entry` sends that entry's order now, as a trigger with no feed message behind it.
+The card can then trade on its own flows, risk-gated, before the trigger is built.
+- The risk gates and `BUSY` apply as for a trigger, with the write's cycle as fire. The gates
+  see the cycle before.
+- `RULE_MISS` and `DEADLINE` do not apply, and neither do the feed's poisons. A CAM row that is
+  not valid stops the fire as `BAD_TEMPLATE`.
+- The order is the flow's header row and the entry's template, stamped by the flow stamper as
+  a trigger's order is. It commits or is poisoned on its last beat, as above.
+- It counts and logs as a trigger does, with the write's cycle as `sof`, 0 as `fire`, and no
+  message type, Order Book ID, sequence number, price or quantity.
+- The model applies a commit when its clock reaches the order's last beat, so a host that
+  reports an order done must let the card's clock pass that beat first. A real card's clock
+  always runs; a model's moves only with the frames and steps it is given.
 
 ## Counters and the log
 

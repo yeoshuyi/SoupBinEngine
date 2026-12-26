@@ -279,16 +279,25 @@ class Nic:
 
     def retx_frames(self, since: int = 0) -> tuple[int, list[RetxFrame]]:
         """The retransmit ring's frames written after the first `since`, oldest first, and the
-        count written so far. Those already overwritten (more than a ring behind) are gone."""
+        count written so far. Those already overwritten (more than a ring behind) are gone,
+        including any the card overwrote while they were read."""
         if self.version & 0xFFFF < RETX_MINOR or not self.flows().count:
             raise NicError("this NIC has no retransmit ring")
         head = self.regs.read("retx_head")
-        frames = []
-        for n in range(max(since, head - RETX_SLOTS), head):
-            base = RETX_BASE + n % RETX_SLOTS * RETX_SLOT_BYTES
-            words = [self.bus.read32(base + 4 * i) for i in range(RETX_SLOT_BYTES // 4)]
-            frames.append(RetxFrame.from_slot(b"".join(w.to_bytes(4, "little") for w in words)))
-        return head, frames
+        if since > head:
+            raise NicError(f"the ring has {head} frames, not {since}: was the card reset?")
+        first = max(since, head - RETX_SLOTS)
+        slots = [self._retx_slot(n % RETX_SLOTS) for n in range(first, head)]
+        kept = self.regs.read("retx_head") - RETX_SLOTS  # older slots may have been rewritten
+        return head, [RetxFrame.from_slot(s) for n, s in enumerate(slots, first) if n >= kept]
+
+    def _retx_slot(self, slot: int) -> bytes:
+        """A slot's header word, then only the words its frame fills."""
+        base = RETX_BASE + slot * RETX_SLOT_BYTES
+        header = [self.bus.read32(base), self.bus.read32(base + 4)]
+        length = min(header[0] & 0xFFFF, RETX_SLOT_BYTES - 8)
+        words = header + [self.bus.read32(base + 8 + 4 * i) for i in range((length + 3) // 4)]
+        return b"".join(w.to_bytes(4, "little") for w in words)
 
     def counters(self, port: int) -> PortCounters:
         return PortCounters(

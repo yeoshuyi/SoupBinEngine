@@ -5,11 +5,15 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from sw.flow.packet import build_segment, parse_segment
+import pytest
+
+from sw.flow.packet import RST, build_segment, parse_segment
 from sw.hal.flows import RETX_MAX, RETX_SLOTS, FlowTag
 from sw.hal.mock_t2t import FCS, PREAMBLE, TX_START, beat
-from sw.hal.t2t import CamEntry, Reason, Table
-from sw.hal.test_mock_t2t import SETTLE, Card, add, order_frame
+from sw.hal.nic import NicError
+from sw.hal.t2t import CamEntry, Reason, Table, word
+from sw.hal.test_mock_t2t import OBID, SETTLE, Card, add, order_frame
+from sw.hal.test_mock_t2t_risk import inbound
 
 
 def outcomes(card: Card) -> list[Reason]:
@@ -69,6 +73,56 @@ def test_a_commit_lands_on_the_orders_last_beat() -> None:
     assert card.t2t.credit(0) == 0 and outcomes(card) == [Reason.COMMITTED]
 
 
+def last_beat(card: Card) -> int:
+    return card.model.cycles + TX_START + beat(PREAMBLE + len(order_frame()) + FCS - 1)
+
+
+def test_a_disarm_in_the_last_beats_cycle_comes_before_the_commit() -> None:
+    def watchdog(card: Card, end: int) -> None:
+        card.t2t.regs.write("hb_timeout", end - card.model.cycles)
+        card.t2t.kick()
+
+    def link(card: Card, end: int) -> None:
+        card.model.cycles = end
+        card.model.set_lock(0, False)
+
+    def session(card: Card, end: int) -> None:
+        card.model.cycles = end
+        card.model.arrive(0, inbound(RST))
+
+    def mold_gap(card: Card, end: int) -> None:
+        card.feed(add(obid=OBID + 1), idle=0, settle=0, sequence=card.sequence + 5)
+
+    for disarm, reason in (
+        (watchdog, Reason.WATCHDOG),
+        (link, Reason.DISARM_LINK),
+        (session, Reason.DISARM_SESSION),
+        (mold_gap, Reason.MOLD_GAP),
+    ):
+        card = Card(credits=2)
+        card.feed(add(obid=OBID + 1))  # sets the expected Mold sequence, fires nothing
+        end = last_beat(card)
+        card.t2t.fire(0)
+        if disarm is mold_gap:
+            card.model.cycles = end
+        disarm(card, end)
+        card.model.cycles = end + SETTLE
+        records = card.t2t.read_log()
+        assert [(r.reason, r.credit) for r in records] == [(reason, 0), (Reason.COMMITTED, 0)], (
+            disarm.__name__
+        )
+        assert card.t2t.credit(0) == 0
+
+
+def test_a_header_row_past_the_flows_is_out_of_range() -> None:
+    card = Card()  # two flows: header rows 0 and 1
+    t = card.t2t
+    t.regs.write("tbl_status", word("tbl_status", range_error=1))
+    t.regs.write("tbl_addr", word("tbl_addr", row=t.flows, table=Table.HEADERS, autoinc=1))
+    t.regs.write("tbl_wdata", 1)
+    assert t.regs.read_field("tbl_status", "range_error")
+
+
 def test_a_trigger_before_the_last_beat_still_sees_the_credit() -> None:
     card = Card(credits=1)
     card.feed(add(), add())  # the second fires while the first order goes out, credit not yet taken
@@ -102,3 +156,11 @@ def test_the_retransmit_ring_overwrites_its_oldest_frame() -> None:
     head, kept = card.nic.retx_frames()
     assert head == RETX_SLOTS + 2 and len(kept) == RETX_SLOTS
     assert [parse_segment(f.data) for f in kept] == sent[2:]
+
+
+def test_the_retransmit_ring_skips_a_host_flow_and_refuses_a_count_past_its_head() -> None:
+    card = Card()
+    card.nic.send(0, [order_frame(flow=1)], tags=[FlowTag(1)])  # flow 1 is not the card's
+    assert len(card.sent()) == 1 and card.nic.retx_frames() == (0, [])
+    with pytest.raises(NicError, match="reset"):
+        card.nic.retx_frames(since=1)

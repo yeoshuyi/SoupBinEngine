@@ -58,7 +58,7 @@ TCP_PAYLOAD_AT = TCP_AT + 20  # in the card's own frames, which carry no TCP opt
 MOLD_HEADER = 20
 LOG_SIZE = 128
 COUNTERS = 32
-TABLE_ROWS = {Table.CAM: 64, Table.RULES: 64, Table.TEMPLATES: 64, Table.HEADERS: 16}
+TABLE_ROWS = {Table.CAM: 64, Table.RULES: 64, Table.TEMPLATES: 64}
 ORDER_BOOK_STATE, STATE_OBID_AT = ord("O"), 5
 RST, FIN = 0x04, 0x01
 END_OF_SESSION = ord("Z")
@@ -237,9 +237,9 @@ class MockT2t:
         # how an order ended only then.
         self.pending: list[tuple[int, Callable[[], None]]] = []
 
-    @staticmethod
-    def _empty() -> dict[Table, list[list[int]]]:
-        return {t: [[0] * ROW_WORDS[t] for _ in range(n)] for t, n in TABLE_ROWS.items()}
+    def _empty(self) -> dict[Table, list[list[int]]]:
+        rows = {**TABLE_ROWS, Table.HEADERS: self.flows}  # one header row per flow
+        return {t: [[0] * ROW_WORDS[t] for _ in range(n)] for t, n in rows.items()}
 
     # Registers
 
@@ -332,10 +332,10 @@ class MockT2t:
         rows: list[list[int]] | None = None
         if table_no == Table.LOG and read:
             rows = self.log
-        elif table_no in TABLE_ROWS:
+        elif table_no in self.banks[0]:
             from_active = read and a.field("from_active").get(self.cursor)
             rows = self.banks[self.active if from_active else self.active ^ 1][Table(table_no)]
-        if rows is None or row >= len(rows) or word >= len(rows[0]):
+        if rows is None or row >= len(rows) or word >= ROW_WORDS[Table(table_no)]:
             self.range_error = True
             return 0
         if read:
@@ -376,15 +376,16 @@ class MockT2t:
     def link_changed(self, now: int) -> None:
         """The NIC tells the block when a port's block lock changes, so a flap between two
         looks is not missed."""
-        self._catch_up(now)
+        self._catch_up(now, before=True)
 
-    def _catch_up(self, now: int) -> None:
+    def _catch_up(self, now: int, before: bool = False) -> None:
         """Events of the timers, the links and hot frames' last beats up to cycle `now`, under
-        the settings that held until now: a register write comes after this."""
-        while self.pending and self.pending[0][0] <= now:
-            at, effect = self.pending.pop(0)
-            self._timers(at)  # a disarm in that cycle comes first: it wins over a commit
-            effect()
+        the settings that held until now: a register write comes after this.
+
+        A disarm in a last beat's cycle comes before that beat's commit, which then finds the
+        credit at 0. With `before`, the caller has a disarm of its own at `now`, so last beats
+        of cycle `now` are left for the next catch-up, after it."""
+        self._last_beats(now - 1)
         self._timers(now)
         mask = self._field("limits", "disarm_ports")
         link = self._link()
@@ -392,6 +393,14 @@ class MockT2t:
             if mask >> port & 1 and self.locked[port] and not ok:
                 self._disarm(Reason.DISARM_LINK, now, flow=port)
         self.locked = list(link)
+        if not before:
+            self._last_beats(now)
+
+    def _last_beats(self, now: int) -> None:
+        while self.pending and self.pending[0][0] <= now:
+            at, effect = self.pending.pop(0)
+            self._timers(at)  # the watchdog in that cycle comes first
+            effect()
 
     def _timers(self, now: int) -> None:
         timeout = self._reg("hb_timeout")
@@ -410,7 +419,7 @@ class MockT2t:
 
     def on_order_rx(self, frame: bytes, flow: int | None, at: int) -> None:
         """A frame received on the order port; `flow` is the card-owned flow it belongs to."""
-        self._catch_up(at)
+        self._catch_up(at, before=True)
         if flow is None:
             return
         flags = frame[47]
@@ -430,7 +439,7 @@ class MockT2t:
 
     def on_frame(self, frame: bytes, sof: int, bad_fcs: bool) -> None:
         """A feed frame from the hot path, which started on the line at card cycle `sof`."""
-        self._catch_up(sof)
+        self._catch_up(sof, before=True)
         packet = feed_packet(frame)
         if packet is None:
             return

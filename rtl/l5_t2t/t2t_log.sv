@@ -281,13 +281,15 @@ module t2t_log #(
     // ------------------------------------------------------------------ the counters
     for (genvar r = 0; r < 32; r++) begin : g_count
         if (r < LOG_DROP) begin : g_reason
-            // a stop and an end can have the same reason in one cycle
-            wire event_up = count_up[r] || (bucket_take && 5'(r) == FIRED)
-                            || (stop && stop_reason == 5'(r));
-            wire end_up   = ended && end_reason == 5'(r);
+            // a disarm record, a stop and an end can share a reason in one cycle (a watchdog
+            // record and a watchdog stop; a stop and an end), so each adds its own count
+            wire fire_up = bucket_take && 5'(r) == FIRED;
+            wire stop_up = stop && stop_reason == 5'(r);
+            wire end_up  = ended && end_reason == 5'(r);
 
             always_ff @(posedge clk) begin
-                count[r] <= count[r] + 32'(event_up) + 32'(end_up);
+                count[r] <= count[r] + 32'(count_up[r]) + 32'(fire_up) + 32'(stop_up)
+                            + 32'(end_up);
                 if (rst) count[r] <= '0;
             end
         end else if (r == LOG_DROP) begin : g_drop

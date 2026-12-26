@@ -29,6 +29,7 @@ DISARM_LATENCY, STOP_LATENCY, END_LATENCY, BUSY_LATENCY = 5, 6, 7, 7
 BUSY_AFTER_END_LATENCY = 8
 STOPS = (
     Reason.KILL,
+    Reason.WATCHDOG,  # also a disarm reason: a stop and a record can share a cycle
     Reason.NO_CREDIT,
     Reason.DISARMED,
     Reason.BAD_TEMPLATE,

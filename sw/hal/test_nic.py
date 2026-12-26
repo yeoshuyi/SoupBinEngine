@@ -97,7 +97,8 @@ def test_the_retransmit_window_is_not_read_while_the_rings_stay_in_reset() -> No
             return super()._status() | (1 << 24 if self.stopped else 0)
 
         def read32(self, address: int) -> int:
-            assert not (self.stopped and address >= RETX_BASE), "a window read would hang"
+            ring = address >= RETX_BASE or address == BLOCK.register("retx_head").address(0)
+            assert not (self.stopped and ring), "the ring is read before the check"
             return super().read32(address)
 
     card = Stopped(flows=1)

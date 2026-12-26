@@ -314,6 +314,7 @@ async def the_unit_follows_the_card_model(dut: Any) -> None:
         levels = unpack(int(dut.bucket_level.value), 8, 16)
         refilled = [b.refill(cycle, t.bucket_period, t.bucket_burst) for b in model.buckets]
         assert levels[:flows] == refilled[:flows], cycle
+        assert levels[flows:] == [t.bucket_burst] * (16 - flows), "unbuilt flows read full"
         assert (int(dut.reason.value), int(dut.allow.value)) == (want, int(not want)), (cycle, sel)
         if int(dut.rec_valid.value):
             reason = int(dut.rec_reason.value)

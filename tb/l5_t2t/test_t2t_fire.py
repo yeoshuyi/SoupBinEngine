@@ -109,6 +109,10 @@ class Bench:
             return Reason.OUTSTANDING
         if period and m.buckets[flow].refill(self.now - 1, period, burst) == 0:
             return Reason.BUCKET
+        poison_period = m._reg("poison_period")
+        poison_burst = BLOCK.register("limits").field("poison_burst").get(m._reg("limits"))
+        if poison_period and m.poisons.refill(self.now - 1, poison_period, poison_burst) == 0:
+            return Reason.POISON_RATE
         return None
 
     async def start(self) -> None:
@@ -342,6 +346,12 @@ async def the_stop_order_is_the_models(dut: Any) -> None:
     bench.length(0, 100)
     await stopped(Reason.OUTSTANDING)
     model.outstanding[0] = 0
+    bench.write("poison_period", 1 << 30)  # with poison_burst 0, never a token
+    bench.row(entry, 0, 9, valid=False)
+    await stopped(Reason.BAD_TEMPLATE)  # the CAM row, ahead of POISON_RATE
+    bench.row(entry, 0, 9)
+    await stopped(Reason.POISON_RATE)
+    bench.write("poison_period", 0)
     assert await bench.cycle(entry) is Reason.FIRED
     await bench.idle()
 

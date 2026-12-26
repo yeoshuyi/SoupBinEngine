@@ -22,6 +22,8 @@
 // credit (read after the commit) and tcp_seq (the flow's SEQ when the frame starts).
 // swap_hold keeps the tables from swapping from the fire's own cycle until the emitter has read
 // the last beat.
+// An order in flight waits for hot_tx_end with no timeout, so rst must be the same line-side reset
+// as the order port's: a reset that abandons the frame there clears the wait here.
 // Parameters : F (flows built, up to 16), SLOTS (template slots, up to 64; a power of two)
 // Latency    : go 1 cycle after fire_wr, so t2t_emit's beat 0 is valid 2 cycles after it; stop,
 //              bucket_take and swap_hold in the strobe's cycle; commit and poison in the

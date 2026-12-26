@@ -37,6 +37,7 @@ P = Profile()
 EXCHANGE_MAC = bytes.fromhex("b49691000001")
 TOKEN = Counter(CtrFormat.DEC, 14, 4, 3, ord("O"))
 OBID = 7
+SETTLE = 200  # cycles from a feed frame's end past its orders' last beats
 SEQ, ACK = 1000, 5000
 
 
@@ -110,9 +111,16 @@ class Card:
         self.t2t.set_credit(1, 5)
 
     def feed(
-        self, *messages: bytes, pad: int = 0, bad: bool = False, sequence: int = 0, idle: int = 1000
+        self,
+        *messages: bytes,
+        pad: int = 0,
+        bad: bool = False,
+        sequence: int = 0,
+        idle: int = 1000,
+        settle: int = SETTLE,
     ) -> None:
-        """A feed frame, after `idle` cycles of quiet line (so earlier hot frames are out)."""
+        """A feed frame, after `idle` cycles of quiet line (so earlier hot frames are out), then
+        `settle` cycles for its orders' last beats, when they commit or poison."""
         self.model.cycles += idle
         seq = sequence or self.sequence
         payload = Packet("SESSION001", seq, tuple(messages)).encode() + bytes(pad)
@@ -122,6 +130,7 @@ class Card:
             P.feed_udp_port, payload,
         )  # fmt: skip
         self.model.arrive(0, build(datagram), bad=bad)
+        self.model.cycles += settle
 
     def sent(self) -> list[tuple[Segment, bool]]:
         out = [(parse_segment(s.data), s.poison) for s in self.model.wire[0]]
@@ -307,7 +316,7 @@ def test_gates_and_what_does_not_trigger() -> None:
 
 def test_one_hot_frame_in_flight_per_flow() -> None:
     card = Card(credits=5)
-    card.feed(add(), add())  # the second message triggers while the first order goes out
+    card.feed(add(), add(), settle=0)  # the second message triggers while the first order goes out
     assert len(card.sent()) == 1 and card.t2t.counters()[Reason.BUSY] == 1
     card.feed(add(), idle=0)  # the next frame, straight after: still going out
     assert card.sent() == [] and card.t2t.counters()[Reason.BUSY] == 2

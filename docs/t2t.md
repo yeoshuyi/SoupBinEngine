@@ -28,6 +28,7 @@ there.
 | `bank` | `swap` makes the shadow bank active; `active` reads which bank is live |
 | `tbl_addr`, `tbl_wdata`, `tbl_rdata`, `tbl_cursor`, `tbl_status` | the table port (below) |
 | `credit_cmd`, `credit_sel`, `credit` | set or add to an entry's credits at once; read them |
+| `fire` | the host fires an entry's order (below) |
 | `log_head`, `log_tail` | the event log ring: records written, records read (modulo 256) |
 | `mold_next_lo/hi` | the next MoldUDP64 sequence number the feed should carry |
 | `count[32]` | counters by reason (below) |
@@ -133,8 +134,23 @@ For each message of a feed frame on the feed port, the block does the following:
    A committed order also takes a token from its flow's bucket and counts as outstanding until
    the host reports it done (`T2t.report_done`). A poisoned order changes nothing (no SEQ, no
    token, no credit) except that it takes a bucket token and a poison token. The bucket token
-   goes at fire. The poison token goes on the order's last beat, when the card knows the order
-   is poisoned.
+   goes at fire. Everything else waits for the order's last beat, when the card knows how the
+   order ended: the credit, the outstanding count, the poison token, the counter and the log
+   record. A trigger that fires before then still sees the credit, and stops on `BUSY`. A disarm
+   in the cycle of the last beat, or before, wins: the commit leaves the credit at 0.
+
+## A host fire
+
+Writing `fire.entry` sends that entry's order now, as a trigger with no feed message behind it.
+The card can then trade on its own flows, risk-gated, before the trigger is built.
+- The risk gates and `BUSY` apply as for a trigger, with the write's cycle as fire. The gates
+  see the cycle before.
+- `RULE_MISS` and `DEADLINE` do not apply, and neither do the feed's poisons. A CAM row that is
+  not valid stops the fire as `BAD_TEMPLATE`.
+- The order is the flow's header row and the entry's template, stamped by the flow stamper as
+  a trigger's order is. It commits or is poisoned on its last beat, as above.
+- It counts and logs as a trigger does, with the write's cycle as `sof`, 0 as `fire`, and no
+  message type, Order Book ID, sequence number, price or quantity.
 
 ### Risk controls
 

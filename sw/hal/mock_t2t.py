@@ -173,6 +173,24 @@ class Bucket:
             self.level -= 1
 
 
+@dataclass(frozen=True)
+class Order:
+    """What a trigger knows of the message behind an order; a host fire has none (feed False)."""
+
+    confirmed: bool = False
+    passes: bool = True
+    verdict: int = 0  # cycles after sof
+    bad_fcs: bool = False
+    msg_type: int = 0
+    obid: int = 0
+    sequence: int = 0
+    sof: int = 0
+    price: int = 0
+    quantity: int = 0
+    feed: bool = True
+    valid: bool = True  # the CAM row
+
+
 class MockT2t:
     def __init__(
         self,
@@ -215,6 +233,9 @@ class MockT2t:
         self.poisons = Bucket()
         self.poison_limited = False
         self.outstanding = [0] * MAX_FLOWS
+        # Effects due on a hot frame's last beat (a commit, a poison), by cycle: the card knows
+        # how an order ended only then.
+        self.pending: list[tuple[int, Callable[[], None]]] = []
 
     @staticmethod
     def _empty() -> dict[Table, list[list[int]]]:
@@ -262,6 +283,9 @@ class MockT2t:
         if reg is None:
             raise BusError(f"t2t offset {offset:#x}: SLVERR")
         now = self._now()
+        if reg.name == "fire":  # it looks at the cycle before, so it must not catch up first
+            self.fire(value & 0x3F)
+            return
         self._catch_up(now)
         word = 0
         for f in reg.fields:
@@ -355,8 +379,21 @@ class MockT2t:
         self._catch_up(now)
 
     def _catch_up(self, now: int) -> None:
-        """Events of the timers and the links up to cycle `now`, under the settings that held
-        until now: a register write comes after this."""
+        """Events of the timers, the links and hot frames' last beats up to cycle `now`, under
+        the settings that held until now: a register write comes after this."""
+        while self.pending and self.pending[0][0] <= now:
+            at, effect = self.pending.pop(0)
+            self._timers(at)  # a disarm in that cycle comes first: it wins over a commit
+            effect()
+        self._timers(now)
+        mask = self._field("limits", "disarm_ports")
+        link = self._link()
+        for port, ok in enumerate(link):
+            if mask >> port & 1 and self.locked[port] and not ok:
+                self._disarm(Reason.DISARM_LINK, now, flow=port)
+        self.locked = list(link)
+
+    def _timers(self, now: int) -> None:
         timeout = self._reg("hb_timeout")
         if timeout and not self.expired and now - self.last_kick >= timeout:
             self.expired = True
@@ -365,12 +402,6 @@ class MockT2t:
         for bucket in self.buckets:
             bucket.refill(now, period, burst)
         self.poisons.refill(now, self._reg("poison_period"), self._field("limits", "poison_burst"))
-        mask = self._field("limits", "disarm_ports")
-        link = self._link()
-        for port, ok in enumerate(link):
-            if mask >> port & 1 and self.locked[port] and not ok:
-                self._disarm(Reason.DISARM_LINK, now, flow=port)
-        self.locked = list(link)
 
     def _entries(self, match: Callable[[CamEntry], bool]) -> list[int]:
         """Valid active CAM entries that match and are armed."""
@@ -449,9 +480,27 @@ class MockT2t:
         confirmed = bool(self._field("flow_mode", "confirmed", cam.flow))
         passes = rule.passes(side, quantity, price)
         fire = beat(last if confirmed else obid_end - 1) + FIRE_DELAY
+        self._attempt(
+            entry, cam, fire, Order(confirmed, passes, verdict, bad_fcs, frame[at], obid, seq, sof,
+                                    price or 0, quantity or 0),
+        )  # fmt: skip
+
+    def fire(self, entry: int) -> None:
+        """A host fire: entry's order sent now through the risk gates, as a trigger with no feed
+        message (no rules, no deadline). A CAM row that is not valid stops it as BAD_TEMPLATE."""
+        now = self._now()
+        if entry >= TABLE_ROWS[Table.CAM]:
+            return
+        cam = CamEntry.from_words(self.banks[self.active][Table.CAM][entry])
+        self._attempt(entry, cam, 0, Order(sof=now, feed=False, valid=cam.valid))
+
+    def _attempt(self, entry: int, cam: CamEntry, fire: int, order: Order) -> None:
+        """The gates, then the send, for entry at cycle order.sof + fire."""
+        bank = self.banks[self.active]
         header = bank[Table.HEADERS][cam.flow] if cam.flow < self.flows else [0] * 13
         length = header[12]
         order_end = fire + TX_START + beat(PREAMBLE + length + FCS - 1)
+        sof = order.sof
         now = sof + fire
         # The card works the risk gates out the cycle before fire, so they see that cycle's state;
         # the line's gates (rules, busy, deadline) are checked at fire.
@@ -461,8 +510,9 @@ class MockT2t:
             self._count(reason)
             self._log(
                 LogRecord(
-                    reason, entry, cam.flow, confirmed, frame[at], obid, seq, sof, fire,
-                    order_end, verdict, price or 0, quantity or 0, tcp_seq, self.credits[entry],
+                    reason, entry, cam.flow, order.confirmed, order.msg_type, order.obid,
+                    order.sequence, sof, fire, order_end, order.verdict, order.price,
+                    order.quantity, tcp_seq, self.credits[entry],
                 )
             )  # fmt: skip
 
@@ -475,7 +525,7 @@ class MockT2t:
             Reason.DISARMED: lambda: not self._field("ctrl", "arm_all"),
             Reason.NO_CREDIT: lambda: not self.credits[entry],
             Reason.NOT_OWNED: lambda: cam.flow >= self.flows or not self._owned(cam.flow),
-            Reason.BAD_TEMPLATE: lambda: length <= HEADER_BYTES,  # no header row
+            Reason.BAD_TEMPLATE: lambda: not order.valid or length <= HEADER_BYTES,
             Reason.OUTSTANDING: lambda: bool(max_out) and self.outstanding[cam.flow] >= max_out,
             Reason.BUCKET: lambda: (
                 bool(bucket_period)
@@ -489,9 +539,13 @@ class MockT2t:
                 )
                 == 0
             ),
-            Reason.RULE_MISS: lambda: confirmed and not passes,
+            Reason.RULE_MISS: lambda: order.confirmed and not order.passes,
             Reason.BUSY: lambda: now <= self.busy_until,
-            Reason.DEADLINE: lambda: verdict + self._field("ctrl", "deadline_margin") > order_end,
+            Reason.DEADLINE: lambda: (
+                order.verdict + self._field("ctrl", "deadline_margin") > order_end
+                if order.feed
+                else False
+            ),
         }
         for gate in GATES:
             if gate is Reason.RULE_MISS:
@@ -501,23 +555,31 @@ class MockT2t:
                     self.poison_limited = True
                 return outcome(gate)
         template = unpack_bytes(bank[Table.TEMPLATES][cam.slot])
-        order = unpack_bytes(header[:12]) + template[: length - HEADER_BYTES]
-        poisoned, tcp_seq = self._send(cam.flow, order, not passes or bad_fcs)
+        frame = unpack_bytes(header[:12]) + template[: length - HEADER_BYTES]
+        poisoned, tcp_seq = self._send(cam.flow, frame, not order.passes or order.bad_fcs)
         self._count(Reason.FIRED)
         self.busy_until = sof + order_end
         bucket.take(bucket_period)
-        if not poisoned:
-            # Never below 0: a disarm in the fire cycle (watchdog, link) wins, as on the card.
+
+        def commit() -> None:
+            # Never below 0: a disarm in an earlier or the same cycle wins, as on the card.
             self.credits[entry] = max(0, self.credits[entry] - 1)
             self.outstanding[cam.flow] = min(self.outstanding[cam.flow] + 1, 0xFF)
-            return outcome(Reason.COMMITTED, tcp_seq)
-        # A poison is known on the order's last beat; the limiter takes its token then.
-        self.poisons.refill(sof + order_end, poison_period, self._field("limits", "poison_burst"))
-        self.poisons.take(poison_period)
-        if poison_period and self.poisons.level == 0:
-            self.poison_limited = True
-        if not passes:
-            return outcome(Reason.POISON_RULE, tcp_seq)
-        if bad_fcs:
-            return outcome(Reason.POISON_FCS, tcp_seq)
-        return outcome(Reason.BAD_TEMPLATE, tcp_seq)
+            outcome(Reason.COMMITTED, tcp_seq)
+
+        def poison() -> None:
+            self.poisons.refill(
+                sof + order_end, poison_period, self._field("limits", "poison_burst")
+            )
+            self.poisons.take(poison_period)
+            if poison_period and self.poisons.level == 0:
+                self.poison_limited = True
+            if not order.passes:
+                outcome(Reason.POISON_RULE, tcp_seq)
+            elif order.bad_fcs:
+                outcome(Reason.POISON_FCS, tcp_seq)
+            else:
+                outcome(Reason.BAD_TEMPLATE, tcp_seq)
+
+        self.pending.append((sof + order_end, poison if poisoned else commit))
+        self.pending.sort(key=lambda p: p[0])

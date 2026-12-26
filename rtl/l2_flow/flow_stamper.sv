@@ -1,17 +1,20 @@
 // Stamps the order port's frames for the flows the card owns, between the transmit mux and the MAC,
 // and advances a flow only by frames that reach the wire whole.
 //
-// Every beat carries the frame's tag: s_hot (a hot-path frame, already pre-stamped), s_stamp (a host
-// frame asking to be stamped), s_ctr (the frame carries the app counter) and s_flow. At a frame's
-// first beat the flow's state is read from flow_table (st_flow, st, st_ctr). If the card owns the
-// flow, the frame is tracked (frm_begin, so the flow's owner can't flip under it) and:
-// - a host frame with s_stamp gets the IP ID, SEQ, ACK and, with s_ctr, the counter written in as
-//   its bytes pass, and both checksums fixed by adding the new values (RFC 1624 with old words of
-//   zero). The host leaves those fields zero and computes its checksums that way, as a template does.
+// Every beat carries the frame's tag: s_hot (a frame already pre-stamped by the hot path), s_stamp
+// (a frame asking to be stamped, from the host or the hot path), s_ctr (the frame carries the app
+// counter), s_flow and s_from0 (the frame came from the hot input; it only passes through, as
+// m_hot, for the taps after the stamper). At a frame's first beat the flow's state is read from
+// flow_table (st_flow, st, st_ctr). If the card owns the flow, the frame is tracked (frm_begin, so
+// the flow's owner can't flip under it) and:
+// - a frame with s_stamp and not s_hot gets the IP ID, SEQ, ACK and, with s_ctr, the counter
+//   written in as its bytes pass, and both checksums fixed by adding the new values (RFC 1624 with
+//   old words of zero). Its source, a template or a stamped hot frame, leaves those fields zero
+//   and computes its checksums that way.
 //   It is checked as it passes, and poisoned (tuser on its last beat, so it fails FCS) if its
 //   4-tuple isn't the flow's, it has IPv4 or TCP options, or with s_ctr its payload byte type_off
 //   isn't type_val;
-// - a hot frame passes untouched.
+// - an s_hot frame passes untouched.
 // At the last beat, frm_end commits the frame unless it was poisoned (by its source or here) or the
 // MAC aborted it (m_aborted: a pre-emption cut): SEQ advances by the payload, plus one for SYN or
 // FIN; the IP ID by one; the counter if s_ctr. A frame of a flow the card doesn't own passes
@@ -45,6 +48,7 @@ module flow_stamper
     input  wire              s_stamp,
     input  wire              s_ctr,
     input  wire  [FW-1:0]    s_flow,
+    input  wire              s_from0,
 
     output logic [63:0]      m_axis_tdata,
     output logic [7:0]       m_axis_tkeep,
@@ -53,6 +57,7 @@ module flow_stamper
     output logic             m_axis_tlast,
     output logic             m_axis_tuser,
     output logic             m_axis_tstart,
+    output logic             m_hot,          // the m_axis frame came from the hot input
     input  wire              m_aborted,
 
     output logic [FW-1:0]    st_flow,
@@ -250,6 +255,7 @@ module flow_stamper
         b    = '0;
         want = '0;
         s_axis_tready = m_axis_tready;
+        m_hot         = s_from0;
         m_axis_tvalid = s_axis_tvalid;
         m_axis_tkeep  = s_axis_tkeep;
         m_axis_tlast  = s_axis_tlast;

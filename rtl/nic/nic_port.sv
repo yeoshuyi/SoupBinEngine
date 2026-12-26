@@ -9,8 +9,17 @@
 // With FLOWS > 0 the port is an order port: a flow table of FLOWS TCP flows, which the host sets up
 // and hands over through flow_* (flow_host), and a stamper between the mux and the MAC. Each
 // frame is tagged at its source: a host frame from its ring header (stamp, ctr, flow), a hot frame
-// with hot_tx_flow and hot_tx_ctr. A flow number must be below FLOWS: a hot frame is not checked
-// against its flow's 4-tuple, so any other number would advance some other flow.
+// with hot_tx_stamp, hot_tx_ctr and hot_tx_flow, held for the whole frame. A hot frame without
+// hot_tx_stamp is already stamped and passes untouched; with it, the stamper treats it as a host
+// frame asking to be stamped. A flow number must be below FLOWS: an already stamped frame is not
+// checked against its flow's 4-tuple, so any other number would advance some other flow.
+// Feedback on the port's own hot frames, tracked or not: hot_tx_end pulses when the MAC has taken
+// a hot frame's last beat, with hot_tx_poisoned if that beat had tuser (the frame goes out bad,
+// poisoned by its source or by the stamper). A frame the MAC aborted because its source left a gap,
+// against line_mux's contract, is not flagged.
+// With FLOWS > 0 a flow_watch looks for the end of a card-owned session on the stripped receive
+// stream: flow_end_valid, flow_end_flow and flow_end_ts (the frame's start time). flow_owned marks
+// the flows the card owns. With FLOWS = 0 these four stay 0.
 // Every received frame is stamped with the time its start block arrived (line_ts on the MAC's
 // receive stream, marked by the MAC's sof), and the stamp travels with the frame through the FCS
 // strip (a small queue: the strip keeps frames one to one and in order) and the classifier to the
@@ -22,10 +31,13 @@
 // stream and the MAC's transmit input) and preemptions reach the host as snapshots (cdc_snapshot).
 // Parameters : PORT (port number in the ring headers), ENTRIES (match table), SLOTS and SLOT_WORDS
 //              (each host ring), SYNC_STAGES (receive clock crossing), FLOWS (0, or 1..16)
-// Latency    : not on the hot path except hot_tx (one register stage, see line_mux)
+// Latency    : not on the hot path except hot_tx (one register stage, see line_mux);
+//              hot_tx_end and hot_tx_poisoned 1 cycle after the last-beat handshake at the MAC's
+//              transmit input; flow_end_valid 3 cycles after the frame's last beat leaves the FCS
+//              strip (see flow_watch); flow_owned 0 from the flow table
 // Back-press.: hot_tx_tready; none on receive
 // Resources  : the MAC/PCS, line_demux, line_mux, two host rings, port_stats and its crossing;
-//              with FLOWS, flow_table, flow_host and flow_stamper
+//              with FLOWS, flow_table, flow_host, flow_stamper and flow_watch
 
 `default_nettype none
 
@@ -72,6 +84,14 @@ module nic_port
     output logic                       hot_tx_started,
     input  wire  [3:0]                 hot_tx_flow,
     input  wire                        hot_tx_ctr,
+    input  wire                        hot_tx_stamp,
+    output logic                       hot_tx_end,
+    output logic                       hot_tx_poisoned,
+
+    output logic [15:0]                flow_owned,
+    output logic                       flow_end_valid,
+    output logic [3:0]                 flow_end_flow,
+    output logic [63:0]                flow_end_ts,
 
     output logic                       block_lock,
     output logic                       cdc_overflow,
@@ -241,20 +261,21 @@ module nic_port
     );
 
     logic [1:0] mux_tready;
-    // A frame's tag: hot, stamp, ctr, flow.
+    // A frame's tag: from the hot input, already stamped, stamp, ctr, flow.
     logic [63:0] mux_tdata;
     logic [7:0]  mux_tkeep;
     logic        mux_tvalid, mux_tready_out, mux_tlast, mux_tuser, mux_tstart;
-    logic [6:0]  mux_tag;
+    logic [7:0]  mux_tag;
+    logic        tx_from0;  // the frame at the MAC's transmit input came from the hot input
     logic [31:0] line_preemptions;
 
-    line_mux #(.N(2), .TAG_W(7)) mux_i (
+    line_mux #(.N(2), .TAG_W(8)) mux_i (
         .clk(clk), .rst(rst), .preempt_en(preempt_en),
         .s_axis_tdata({host_tx_tdata, hot_tx_tdata}), .s_axis_tkeep({host_tx_tkeep, hot_tx_tkeep}),
         .s_axis_tvalid({host_tx_tvalid, hot_tx_tvalid}), .s_axis_tready(mux_tready),
         .s_axis_tlast({host_tx_tlast, hot_tx_tlast}), .s_axis_tuser({host_tx_tuser, hot_tx_tuser}),
-        .s_axis_ttag({{1'b0, host_tx_stamp, host_tx_ctr, host_tx_flow},
-                      {1'b1, 1'b0, hot_tx_ctr, hot_tx_flow}}),
+        .s_axis_ttag({{1'b0, 1'b0, host_tx_stamp, host_tx_ctr, host_tx_flow},
+                      {1'b1, !hot_tx_stamp, hot_tx_stamp, hot_tx_ctr, hot_tx_flow}}),
         .s0_tstart(hot_tx_tstart), .s0_started(hot_tx_started),
         .m_axis_tdata(mux_tdata), .m_axis_tkeep(mux_tkeep), .m_axis_tvalid(mux_tvalid),
         .m_axis_tready(mux_tready_out), .m_axis_tlast(mux_tlast), .m_axis_tuser(mux_tuser),
@@ -278,6 +299,9 @@ module nic_port
         logic [127:0]      st_ctr;
         logic              frm_begin, frm_end, commit, ctr_used;
         logic [15:0]       seq_adv;
+        logic [FLOWS-1:0]  owned;
+        flow_pkg::flow_key_t [FLOWS-1:0] keys;
+        logic [FW-1:0]     end_session_flow;
 
         flow_host #(.N(FLOWS)) host_i (
             .host_clk(host_clk), .host_rst(host_rst), .host_go(flow_go), .host_op(flow_op),
@@ -298,7 +322,7 @@ module nic_port
             .host_wr_value(wr_value), .host_refused(refused), .own_req(own_req),
             .own_flow(own_flow), .own_fpga(own_fpga), .own_pending(own_pending),
             .rd_flow(rd_flow), .rd(rd), .lk_key('0), .lk_hit(lk_hit), .lk_flow(lk_flow),
-            .st_flow(st_flow), .st(st), .st_ctr(st_ctr),
+            .st_flow(st_flow), .st(st), .st_ctr(st_ctr), .owned(owned), .keys(keys),
             .frm_begin(frm_begin), .frm_begin_flow(begin_flow), .frm_end(frm_end),
             .frm_end_flow(end_flow), .frm_commit(commit), .frm_seq_adv(seq_adv),
             .frm_ctr_used(ctr_used), .frm_rst(rst)
@@ -309,17 +333,26 @@ module nic_port
             .s_axis_tdata(mux_tdata), .s_axis_tkeep(mux_tkeep), .s_axis_tvalid(mux_tvalid),
             .s_axis_tready(mux_tready_out), .s_axis_tlast(mux_tlast), .s_axis_tuser(mux_tuser),
             .s_axis_tstart(mux_tstart), .s_hot(mux_tag[6]), .s_stamp(mux_tag[5]),
-            .s_ctr(mux_tag[4]), .s_flow(FW'(mux_tag[3:0])),
+            .s_ctr(mux_tag[4]), .s_flow(FW'(mux_tag[3:0])), .s_from0(mux_tag[7]),
             .m_axis_tdata(tx_tdata), .m_axis_tkeep(tx_tkeep), .m_axis_tvalid(tx_tvalid),
             .m_axis_tready(tx_tready), .m_axis_tlast(tx_tlast), .m_axis_tuser(tx_tuser),
-            .m_axis_tstart(tx_tstart), .m_aborted(tx_aborted),
+            .m_axis_tstart(tx_tstart), .m_hot(tx_from0), .m_aborted(tx_aborted),
             .st_flow(st_flow), .st(st), .st_ctr(st_ctr),
             .frm_begin(frm_begin), .frm_begin_flow(begin_flow), .frm_end(frm_end),
             .frm_end_flow(end_flow), .frm_commit(commit), .frm_seq_adv(seq_adv),
             .frm_ctr_used(ctr_used)
         );
 
-        wire unused_flows = &{1'b0, lk_hit, lk_flow, mux_tag[3:0], 1'b0};
+        flow_watch #(.N(FLOWS)) watch_i (
+            .clk(clk), .rst(rst),
+            .s_axis_tdata(rx_tdata), .s_axis_tkeep(rx_tkeep), .s_axis_tvalid(rx_tvalid),
+            .s_axis_tlast(rx_tlast), .s_axis_ts(rx_ts), .keys(keys), .owned(owned),
+            .end_valid(flow_end_valid), .end_flow(end_session_flow), .end_ts(flow_end_ts)
+        );
+        assign flow_end_flow = 4'(end_session_flow);
+        assign flow_owned    = 16'(owned);
+
+        wire unused_flows = &{1'b0, lk_hit, lk_flow, 1'b0};
     end else begin : g_no_flows
         assign tx_tdata       = mux_tdata;
         assign tx_tkeep       = mux_tkeep;
@@ -332,8 +365,24 @@ module nic_port
         assign flow_refused   = 1'b0;
         assign flow_rd_value  = '0;
         assign flow_lost      = '0;
-        wire unused_flows = &{1'b0, mux_tag, flow_go, flow_op, flow_flow, flow_field, flow_value,
-                              host_tx_stamp, 1'b0};
+        assign tx_from0       = mux_tag[7];
+        assign flow_owned     = '0;
+        assign flow_end_valid = 1'b0;
+        assign flow_end_flow  = '0;
+        assign flow_end_ts    = '0;
+        wire unused_flows = &{1'b0, mux_tag[6:0], flow_go, flow_op, flow_flow, flow_field,
+                              flow_value, 1'b0};
+    end
+
+    // Registered here, so the feedback adds only a flip-flop's load to the transmit nets.
+    wire tx_hot_end = tx_tvalid && tx_tready && tx_tlast && tx_from0;
+    always_ff @(posedge clk) begin
+        hot_tx_end      <= tx_hot_end;
+        hot_tx_poisoned <= tx_hot_end && tx_tuser;
+        if (rst) begin
+            hot_tx_end      <= 1'b0;
+            hot_tx_poisoned <= 1'b0;
+        end
     end
 
     // ------------------------------------------------------------------ counters

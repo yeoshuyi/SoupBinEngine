@@ -31,7 +31,7 @@ foreach m [list gt_sfp_pair $top] {
     lappend sources [file join $root rtl board $m.sv]
 }
 set infra {csr_axil cdc_hold_bus fifo_sync ram_dp ring_writer ring_reader ring_index_cdc \
-           ring_reset_bridge axil_ring_port ts_counter cdc_cmd cdc_snapshot}
+           ring_reset_bridge axil_ring_port ts_counter cdc_cmd cdc_snapshot axil_null flow_watch}
 if {$host eq "pcie"} { lappend infra axi_to_axil axil_arbiter }
 foreach m $infra {
     lappend sources [file join $root rtl l3_infra $m.sv]

@@ -4,7 +4,8 @@ Random traffic: host writes (refused while the FPGA owns the flow, except ACK), 
 for while frames of the flow are in progress (they must wait for the frame's end), frames that end
 committed or with an error, lookups by 4-tuple and reads. Counters run in binary, ASCII decimal and
 ASCII hex, near their wrap. Every cycle the reads, the state for stamping, the counter's bytes, the
-lookup, the pending flips and the refusals must match the model.
+lookup, the pending flips, the refusals, which flows are the card's (enabled and handed over) and
+every flow's key must match the model.
 """
 
 from __future__ import annotations
@@ -163,7 +164,7 @@ async def flows_match_the_model_under_random_traffic(dut: Any) -> None:
     m = Model()
     frame: tuple[int, int] | None = None  # (flow, cycles left)
     seen = {"refused": 0, "flips_waited": 0, "wraps": 0, "commits": 0, "errors": 0, "hits": 0}
-    seen["frame_resets"] = 0
+    seen["frame_resets"] = seen["owned"] = 0
     for cycle in range(20000):
         # ---- this cycle's inputs
         fl = fld = val = of = target = bf = ff = 0
@@ -227,6 +228,11 @@ async def flows_match_the_model_under_random_traffic(dut: Any) -> None:
             got, want = int(getattr(dut, name).value), m.flows[f_i].packed()
             assert got == want, (cycle, name, f_i, unpack(got), unpack(want))
         assert int(dut.st_ctr.value) == m.flows[st].ctr_bytes(), cycle
+        owned = sum((f.enable & f.fpga) << i for i, f in enumerate(m.flows))
+        assert int(dut.owned.value) == owned, (cycle, owned)
+        keys = sum(f.key() << (96 * i) for i, f in enumerate(m.flows))
+        assert int(dut.keys.value) == keys, cycle
+        seen["owned"] += bool(owned)
         hit, idx = m.lookup(key)
         assert bool(int(dut.lk_hit.value)) == hit and (not hit or int(dut.lk_flow.value) == idx)
         seen["hits"] += hit

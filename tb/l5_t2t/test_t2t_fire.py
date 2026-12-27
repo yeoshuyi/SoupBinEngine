@@ -54,7 +54,7 @@ class Bench:
             now=lambda: self.now,
             link=lambda: [True, True],
         )
-        self.model._log = self.records.append  # type: ignore[method-assign, assignment]
+        self.model._log = lambda record, sent=None: self.records.append(record)  # type: ignore[method-assign]
         for name, value in (("bucket_period", 0), ("poison_period", 0)):
             self.write(name, value)
         self.write("ctrl", word("ctrl", arm_all=1))

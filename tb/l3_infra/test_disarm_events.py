@@ -35,7 +35,8 @@ class Card:
         for e, c in enumerate(self.cam):
             self.model.banks[self.model.active][Table.CAM][e] = c.words()
         self.records: list[LogRecord] = []
-        setattr(self.model, "_log", self.records.append)  # noqa: B010 (mypy rejects assigning to a method)
+        # mypy rejects assigning to a method
+        setattr(self.model, "_log", lambda record, sent=None: self.records.append(record))  # noqa: B010
 
     def armed(self) -> int:
         return sum(1 << e for e, c in enumerate(self.model.credits[:N]) if c)

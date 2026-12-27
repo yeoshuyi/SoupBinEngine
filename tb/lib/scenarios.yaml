@@ -1,0 +1,519 @@
+# Named scenarios for the trading block (docs/t2t.md, "Golden reference").
+#
+# Each expectation is what the scenario is built to show, reasoned from the block's rules in the
+# comment above it; none is copied from a run. `reasons` lists the decisions in the order the card
+# logs them: a stop is logged at once, an order's outcome on its last beat.
+#
+# Hand-built feeds put one packet in each frame, 1000 cycles apart, unless the entry says
+# otherwise. Book 7 is the usual target, and a message's side is S unless given.
+
+common:
+  flow0: &flow0 {flow: 0, seq: 1000, ack: 5000, ip_id: 7, token: 100}
+  flow1: &flow1 {flow: 1, seq: 77000, ack: 88000, ip_id: 1, token: 500}
+  armed: &armed {arm_all: true}
+  buy: &buy {side: B, quantity: 1, price: 100}
+  book7: &book7 {name: book7, order_book_id: 7, order: *buy, credits: 5}
+  book8: &book8 {name: book8, order_book_id: 8, order: *buy, credits: 5, flow: 1}
+  one_book: &one_book {flows: [*flow0], globals: *armed, rules: [*book7]}
+  two_flows: &two_flows {flows: [*flow0, *flow1], globals: *armed, rules: [*book7, *book8]}
+  # The synthetic scenarios' rule: Add Orders on the sell side of the busiest book.
+  synth_rule: &synth_rule
+    name: busiest
+    book: 0
+    types: A
+    sides: S
+    order: *buy
+    credits: 255
+  synth_image: &synth_image
+    flows: [*flow0]
+    globals: {arm_all: true, poison_period: 0}  # so rejects don't run into the poison limiter
+    rules: [*synth_rule]
+
+scenarios:
+  # A rule that takes all five tapped types, with a credit for each: five commits.
+  - name: commit_each_tapped_type
+    tier: T0
+    image: *one_book
+    stream:
+      - {add: {}}
+      - {execute: {}}
+      - {execute_with_price: {}}
+      - {delete: {}}
+      - {trade: {}}
+    expect:
+      reasons: [COMMITTED, COMMITTED, COMMITTED, COMMITTED, COMMITTED]
+      msgs: [[1, 0], [2, 0], [3, 0], [4, 0], [5, 0]]
+      credits: [0]
+
+  # A rule for Add Orders only: the other types and another book are not triggers at all.
+  - name: not_a_trigger
+    tier: T0
+    image: {flows: [*flow0], globals: *armed, rules: [{<<: *book7, types: A}]}
+    stream:
+      - {execute: {}}
+      - {delete: {}}
+      - {add: {order_book_id: 99}}
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED]
+      msgs: [[4, 0]]
+
+  # Price 100 is over the bound of 99. Speculative mode has started the frame by then, so it is
+  # poisoned and takes no credit; the next, at 99, takes the only one.
+  - name: rule_reject_speculative
+    tier: T0
+    image: &bounded
+      flows: [*flow0]
+      globals: *armed
+      rules: [{<<: *book7, price_max: 99, credits: 1}]
+    stream:
+      - {add: {price: 100}}
+      - {add: {price: 99}}
+    expect:
+      reasons: [POISON_RULE, COMMITTED]
+      credits: [0]
+
+  # The same feed, confirmed: the card waits for the price, so nothing goes out for the reject.
+  - name: rule_reject_confirmed
+    tier: T0
+    image:
+      flows: [*flow0]
+      globals: *armed
+      rules: [{<<: *book7, price_max: 99, credits: 1, mode: confirmed}]
+    stream:
+      - {add: {price: 100}}
+      - {add: {price: 99}}
+    expect:
+      reasons: [RULE_MISS, COMMITTED]
+      credits: [0]
+
+  # A frame that fails its FCS: the order is already on its way, so it ends with a bad FCS too.
+  - name: bad_ingress_fcs_speculative
+    tier: T0
+    image: *one_book
+    stream:
+      - {add: {}, bad: true}
+      - {add: {}}
+    expect:
+      reasons: [POISON_FCS, COMMITTED]
+      credits: [4]
+
+  # Confirmed mode sends once the rules pass, still before the FCS verdict: poisoned the same way.
+  - name: bad_ingress_fcs_confirmed
+    tier: T0
+    image: {flows: [*flow0], globals: *armed, rules: [{<<: *book7, mode: confirmed}]}
+    stream:
+      - {add: {}, bad: true}
+      - {add: {}}
+    expect:
+      reasons: [POISON_FCS, COMMITTED]
+      credits: [4]
+
+  # The deadline at its boundary, from the timing table of docs/t2t.md. One Add Order makes a
+  # 109-byte frame: the verdict comes at beat(109 + 4 - 1) + 2 = 16. Its Order Book ID ends at byte
+  # 80 (fire at beat(80) + 3 = 13) and its price at byte 97 (confirmed: fire at 15). The 171-byte
+  # order's last beat is fire + 1 + beat(8 + 171 + 4 - 1) = fire + 23. So speculative mode has 20
+  # cycles to spare and confirmed mode 22: that margin is met, and one more cycle is not.
+  - name: deadline_in_time
+    tier: T0
+    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 20}, rules: [*book7]}
+    stream:
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED]
+  - name: deadline_one_cycle_late
+    tier: T0
+    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 21}, rules: [*book7]}
+    stream:
+      - {add: {}}
+    expect:
+      reasons: [DEADLINE]
+      credits: [5]
+  - name: deadline_confirmed_in_time
+    tier: T0
+    image:
+      flows: [*flow0]
+      globals: {arm_all: true, deadline_margin: 22}
+      rules: [{<<: *book7, mode: confirmed}]
+    stream:
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED]
+  - name: deadline_confirmed_one_cycle_late
+    tier: T0
+    image:
+      flows: [*flow0]
+      globals: {arm_all: true, deadline_margin: 23}
+      rules: [{<<: *book7, mode: confirmed}]
+    stream:
+      - {add: {}}
+    expect:
+      reasons: [DEADLINE]
+      credits: [5]
+
+  # A hot frame cuts the first host frame: it goes out bad and takes no sequence space, so the
+  # next order's SEQ follows the order before it. The second host frame goes out whole and does.
+  - name: preempted_host_frame
+    tier: T0
+    image: {flows: [*flow0], globals: *armed, rules: [*book7], preempt: true}
+    stream:
+      - {add: {}}
+      - {host_send: {flow: 0, cut: true}}
+      - {add: {}}
+      - {host_send: {flow: 0}}
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED, COMMITTED, COMMITTED]
+      host_frames_bad: [true, false]
+
+  # Messages 2 to 4 go missing: the message that shows it, and all after, find no credit until
+  # the host arms again.
+  - name: disarm_mold_gap
+    tier: T0
+    image: *one_book
+    stream:
+      - {add: {}}
+      - {add: {}, seq: 5}
+      - {add: {}}
+      - {arm: {entry: 0, credits: 5}}
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED, NO_CREDIT, NO_CREDIT, COMMITTED]
+      events: {MOLD_GAP: 1}
+
+  # A heartbeat ahead of the expected number is a gap too.
+  - name: disarm_heartbeat_gap
+    tier: T0
+    image: *one_book
+    stream:
+      - {add: {}}
+      - {heartbeat: 9}
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED, NO_CREDIT]
+      events: {MOLD_GAP: 1}
+
+  # A replayed message is not a trigger, and it disarms.
+  - name: disarm_mold_duplicate
+    tier: T0
+    image: *one_book
+    stream:
+      - {add: {}}
+      - {add: {}, seq: 1}
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED, NO_CREDIT]
+      msgs: [[1, 0], [2, 0]]
+      events: {MOLD_DUPLICATE: 1}
+
+  # An Order Book State message for book 7 disarms book 7's entry only.
+  - name: disarm_order_book_state
+    tier: T0
+    image: *two_flows
+    stream:
+      - {add: {}}
+      - {add: {order_book_id: 8}}
+      - {state: {}}
+      - {add: {}}
+      - {add: {order_book_id: 8}}
+    expect:
+      reasons: [COMMITTED, COMMITTED, NO_CREDIT, COMMITTED]
+      events: {DISARM_STATE: 1}
+      credits: [0, 3]
+
+  # The exchange ends flow 0's session, three ways: flow 0's entry disarms, flow 1's does not.
+  - name: disarm_session_rst
+    tier: T0
+    image: *two_flows
+    stream: &after_session_end
+      - {order_port: {flow: 0, kind: rst}}
+      - {add: {}}
+      - {add: {order_book_id: 8}}
+    expect: &flow0_disarmed
+      reasons: [NO_CREDIT, COMMITTED]
+      events: {DISARM_SESSION: 1}
+      credits: [0, 4]
+  - name: disarm_session_fin
+    tier: T0
+    image: *two_flows
+    stream:
+      - {order_port: {flow: 0, kind: fin}}
+      - {add: {}}
+      - {add: {order_book_id: 8}}
+    expect: *flow0_disarmed
+  - name: disarm_session_end_of_session
+    tier: T0
+    image: *two_flows
+    stream:
+      - {order_port: {flow: 0, kind: end_of_session}}
+      - {add: {}}
+      - {add: {order_book_id: 8}}
+    expect: *flow0_disarmed
+
+  # No kick for 60000 cycles with a 50000-cycle watchdog. It disarms and holds triggers: arming
+  # alone does not help, a kick does.
+  - name: watchdog
+    tier: T0
+    image: {flows: [*flow0], globals: {arm_all: true, hb_timeout: 50000}, rules: [*book7]}
+    stream:
+      - {kick: true}
+      - {add: {}}
+      - {wait: 60000}
+      - {add: {}}
+      - {arm: {entry: 0, credits: 5}}
+      - {add: {}}
+      - {kick: true}
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED, WATCHDOG, WATCHDOG, COMMITTED]
+      events: {WATCHDOG: 1}
+
+  # The feed port is the port whose lock is lost, so the frame sent meanwhile is never seen (it
+  # carries an old number, so that its loss is not also a gap). Disarmed until armed again.
+  - name: disarm_link_loss
+    tier: T0
+    image: *one_book
+    stream:
+      - {add: {}}
+      - {link: {port: 0, up: false}}
+      - {add: {}, seq: 1}
+      - {link: {port: 0, up: true}}
+      - {add: {}}
+      - {arm: {entry: 0, credits: 5}}
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED, NO_CREDIT, COMMITTED]
+      events: {DISARM_LINK: 1}
+
+  # Three credits, five triggers.
+  - name: credits_run_out
+    tier: T0
+    image: {flows: [*flow0], globals: *armed, rules: [{<<: *book7, credits: 3}]}
+    stream:
+      - {add: {}, times: 5}
+    expect:
+      reasons: [COMMITTED, COMMITTED, COMMITTED, NO_CREDIT, NO_CREDIT]
+      credits: [0]
+
+  # A bucket of 2 with a token every 100000 cycles: two orders, then none until a token is due.
+  - name: token_bucket
+    tier: T0
+    image:
+      flows: [*flow0]
+      globals: {arm_all: true, bucket_period: 100000, bucket_burst: 2}
+      rules: [*book7]
+    stream:
+      - {add: {}, times: 3}
+      - {wait: 100000}
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED, COMMITTED, BUCKET, COMMITTED]
+      credits: [2]
+
+  # Two poisoned frames empty the limiter; then even a passing message is held until a token.
+  - name: poison_limiter
+    tier: T0
+    image:
+      flows: [*flow0]
+      globals: {arm_all: true, poison_period: 1000000, poison_burst: 2}
+      rules: [{<<: *book7, price_max: 99}]
+    stream:
+      - {add: {price: 100}, times: 3}
+      - {add: {price: 99}}
+      - {wait: 1000000}
+      - {add: {price: 99}}
+    expect:
+      reasons: [POISON_RULE, POISON_RULE, POISON_RATE, POISON_RATE, COMMITTED]
+      credits: [4]
+
+  # Two orders may be outstanding. Reporting one done lets exactly one more go.
+  - name: outstanding_limit
+    tier: T0
+    image: {flows: [*flow0], globals: {arm_all: true, max_outstanding: 2}, rules: [*book7]}
+    stream:
+      - {add: {}, times: 3}
+      - {done: {flow: 0, orders: 1}}
+      - {add: {}, times: 2}
+    expect:
+      reasons: [COMMITTED, COMMITTED, OUTSTANDING, COMMITTED, OUTSTANDING]
+      credits: [2]
+
+  # KILL holds everything until it is cleared.
+  - name: kill_switch
+    tier: T0
+    image: *one_book
+    stream:
+      - {add: {}}
+      - {kill: true}
+      - {add: {}}
+      - {kill: false}
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED, KILL, COMMITTED]
+
+  # The global arm is clear.
+  - name: not_armed
+    tier: T0
+    image: {flows: [*flow0], globals: {arm_all: false}, rules: [*book7]}
+    stream:
+      - {add: {}}
+    expect:
+      reasons: [DISARMED]
+
+  # Two messages of one packet are a few cycles apart, and an order takes over 20 to send: the
+  # second finds it in flight. Its stop is logged before the first order's commit.
+  - name: busy_same_flow
+    tier: T0
+    image: *one_book
+    stream:
+      - {packet: [{add: {}}, {add: {}}]}
+    expect:
+      reasons: [BUSY, COMMITTED]
+      msgs: [[2, 1], [1, 0]]
+      credits: [4]
+
+  # One MAC sends one frame at a time, so another flow's trigger is BUSY too.
+  - name: busy_other_flow
+    tier: T0
+    image: *two_flows
+    stream:
+      - {packet: [{add: {}}, {add: {order_book_id: 8}}]}
+    expect:
+      reasons: [BUSY, COMMITTED]
+      msgs: [[2, 1], [1, 0]]
+      credits: [4, 5]
+
+  # The host fires the entry: the same gates, and no message behind the decision. The wait lets
+  # the first order reach its last beat, where its credit goes.
+  - name: host_fire
+    tier: T0
+    image: {flows: [*flow0], globals: *armed, rules: [{<<: *book7, credits: 1}]}
+    stream:
+      - {fire: 0}
+      - {wait: 100}
+      - {fire: 0}
+    expect:
+      reasons: [COMMITTED, NO_CREDIT]
+      msgs: [null, null]
+
+  # A second fire before then finds the first still going out.
+  - name: host_fire_busy
+    tier: T0
+    image: *one_book
+    stream:
+      - {fire: 0}
+      - {fire: 0}
+    expect:
+      reasons: [BUSY, COMMITTED]
+      msgs: [null, null]
+
+  # BUSY at its boundary. A host fire's order has its last beat 23 cycles after the write (as
+  # above): a fire in that cycle is BUSY, logged after the commit of that beat, and a fire one
+  # cycle later goes.
+  - name: host_fire_on_the_last_beat
+    tier: T0
+    image: *one_book
+    stream:
+      - {fire: 0}
+      - {wait: 23}
+      - {fire: 0}
+    expect:
+      reasons: [COMMITTED, BUSY]
+      credits: [4]
+  - name: host_fire_after_the_last_beat
+    tier: T0
+    image: *one_book
+    stream:
+      - {fire: 0}
+      - {wait: 24}
+      - {fire: 0}
+    expect:
+      reasons: [COMMITTED, COMMITTED]
+      credits: [3]
+
+  # Synthetic market, one message a frame, 100 idle cycles apart, armed once the session's
+  # opening states are past. Each Add Order on the book commits if it is a sell, and otherwise
+  # is poisoned (speculative) or not sent (confirmed).
+  - name: synth_speculative
+    tier: T0
+    image: *synth_image
+    synth: &clean {seed: 11, events: 300, instruments: 4, one_per_frame: true, spacing: 100}
+    expect:
+      rule_split: POISON_RULE
+  - name: synth_confirmed
+    tier: T0
+    image:
+      flows: [*flow0]
+      globals: *armed
+      rules: [{<<: *synth_rule, mode: confirmed}]
+    synth: *clean
+    expect:
+      rule_split: RULE_MISS
+
+  # The image arms the entry before the session opens, so the opening state disarms it once
+  # (DISARM_STATE) until the arm that follows. Heartbeats at the expected number disarm nothing.
+  - name: synth_heartbeats
+    tier: T0
+    image: *synth_image
+    synth: {seed: 11, events: 300, instruments: 4, heartbeats: 5, one_per_frame: true,
+            spacing: 100}
+    expect:
+      rule_split: POISON_RULE
+      events: {DISARM_STATE: 1}
+
+  # Packets as the feed packs them, back to back. The opening packet's Add Orders come before the
+  # arm (NO_CREDIT). After it, one that meets an order still going out is BUSY, one with more of
+  # its frame to come than an order takes to send is DEADLINE, and the rest commit.
+  - name: synth_packed
+    tier: T0
+    image:
+      flows: [*flow0]
+      globals: *armed
+      rules: [{<<: *synth_rule, sides: BS}]
+    synth: {seed: 11, events: 300, instruments: 2}
+    expect:
+      packed: true
+
+  # A lost, repeated or late packet: every Add Order before it commits, and none from it on.
+  - name: synth_gap
+    tier: T0
+    image: &any_side
+      flows: [*flow0]
+      globals: *armed
+      rules: [{<<: *synth_rule, sides: BS}]
+    synth: {seed: 3, events: 600, instruments: 2, gaps: 1, one_per_frame: true, spacing: 100}
+    expect:
+      disarmed_from_disruption: true
+      events: {DISARM_STATE: 1, MOLD_GAP: 1}
+  - name: synth_duplicate
+    tier: T0
+    image: *any_side
+    synth: {seed: 3, events: 600, instruments: 2, duplicates: 1, one_per_frame: true,
+            spacing: 100}
+    expect:
+      disarmed_from_disruption: true
+      events: {DISARM_STATE: 1, MOLD_DUPLICATE: replayed}  # one record a message seen again
+  - name: synth_reorder
+    tier: T0
+    image: *any_side
+    synth: {seed: 3, events: 600, instruments: 2, reorders: 1, one_per_frame: true,
+            spacing: 100}
+    expect:
+      disarmed_from_disruption: true
+      # the early packet is a gap; each message of the late one is then a duplicate
+      events: {DISARM_STATE: 1, MOLD_GAP: 1, MOLD_DUPLICATE: replayed}
+
+  # A captured day from TESTDATA_DIR (skipped without one): the two busiest books its directory
+  # lists, three credits each, armed after the first `arm_after` frames. Only what must hold for
+  # any market is checked.
+  - name: capture_day
+    tier: T2
+    capture: {glob: "**/*.pcap", limit: 20000, arm_after: 100}
+    image:
+      flows: [*flow0]
+      globals: *armed
+      rules:
+        - {name: first, book: 0, order: *buy, credits: 3}
+        - {name: second, book: 1, order: *buy, credits: 3}
+    expect:
+      at_most_credits: true

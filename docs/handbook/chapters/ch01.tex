@@ -45,32 +45,35 @@ The book does not claim access to those documents.
 
 \subsection{What is built and what is not}
 
-The card side is built bottom-up, and the hot path is the last piece.
+The card side is built bottom-up, and the last piece of the hot path is the trigger that connects the feed decode to the order block.
 \Cref{tab:ovw-status} states plainly which blocks exist as RTL today, so the rest of the book can be read against it.
 
 \begin{table}[tbp]
   \centering
-  \caption{Status of the major blocks (from the status table in \file{README.md} and the tops in \file{rtl/board/}).}
+  \caption{Status of the major blocks (from the tops in \file{rtl/top} and \file{rtl/board}, and the design notes in \file{docs/}).}
   \label{tab:ovw-status}
-  \begin{tabularx}{\textwidth}{@{}lXl@{}}
+  \begin{tabularx}{\textwidth}{@{}p{4.6cm}Xl@{}}
     \toprule
     Block & State & Checked by \\
     \midrule
     Low-latency MAC and PCS, receive and transmit & built, on the board & simulation, board \\
-    Two-port NIC, host rings, match table & built; board-tested over JTAG & simulation, board \\
-    PCIe (XDMA) host channel & builds in Vivado; needs the card in a slot & simulation \\
+    Two-port NIC, host rings, match table & built; on the board over JTAG and PCIe & simulation, board \\
+    PCIe (XDMA) host channel & built; an hour of the console over PCIe & simulation, board \\
     Packet helpers (parsers, taps, checksums, stamper) & built & simulation, Vivado out of context \\
-    TCP flow table and stamper (\texttt{FLOWS} $>0$) & built & simulation \\
-    Feed handler, order templates, risk gate, trigger & not yet built in RTL & Python model, latency harness \\
+    TCP flow table and stamper (\texttt{FLOWS} $>0$) & built; hand-off run on the board & simulation, board \\
+    Retransmit ring & built & simulation \\
+    Feed decode (MoldUDP64, ITCH field taps) & built, in a simulation top & simulation \\
+    Trading block: tables, risk controls, host fire, order stream, log & built, in a simulation top & simulation \\
+    Feed trigger (decode to CAM, rules, fire) & not yet built in RTL & Python model, latency harness \\
     Host order book, order sessions, strategy, console & built & unit tests \\
     \bottomrule
   \end{tabularx}
 \end{table}
 
 The consequence for this book is that the card-side tick-to-trade path is described in two forms.
-The MAC, the classifier, the mux, the flow stamper and the host rings are real RTL with measured numbers.
-The trigger and the order path are specified by a Python model (\file{sw/hal/mock\_t2t.py}) and by a cycle-accurate latency harness (\file{tb/top/test\_latency\_harness.py}) that wires the real MAC and PCS to decision stages modelled register by register.
-The board tops tie the hot-path ports off (\file{rtl/board/top\_nic\_pcie.sv} drives the \sig{hot\_tx\_*} inputs to zero), so today no frame leaves the card by itself.
+The MAC, the classifier, the mux, the flow stamper, the host rings, the feed decode and the trading block behind a host fire are RTL.
+The trigger that would fire on a feed message is specified by a Python model (\file{sw/hal/mock\_t2t.py}) and by a cycle-accurate latency harness (\file{tb/top/test\_latency\_harness.py}) that wires the real MAC and PCS to decision stages modelled register by register.
+The board tops tie the hot-path ports off, and the trading block is in \file{rtl/top/top\_t2t.sv} only, so today no frame leaves the board by itself.
 \Cref{ch:t2t} explains that boundary in detail.
 
 \section{The AS02MC04 card}\label{sec:ovw-board}
@@ -122,10 +125,12 @@ The layer number says how far a module is from the wire, and it tells you which 
   \item[\texttt{l1\_host}] The host frame rings, which carry frames between the line clock and the host clock.
   \item[\texttt{l2\_pkt}] Packet helpers for the hot path: header parsers, a message framer, field taps, checksums, a field stamper and a template emitter.
   \item[\texttt{l2\_flow}] The TCP flow hand-off: a flow table, a stamper and the host command interface.
-  \item[\texttt{l3\_infra}] Infrastructure that has no protocol knowledge: AXI4-Lite front ends, FIFOs, RAMs, ring readers and writers, clock-domain crossings, an event log, latency probes and timestamps.
+  \item[\texttt{l3\_infra}] Infrastructure below the protocols: AXI4-Lite front ends, FIFOs, RAMs, ring readers and writers, clock-domain crossings, an event log, latency probes, timestamps, the CAM and banked tables, and the risk controls.
+  \item[\texttt{l4\_proto}] Feed receive: MoldUDP64 sequence tracking and the ITCH field taps.
+  \item[\texttt{l5\_t2t}] The trading block: its tables, host fire, order stream and event log.
 \end{description}
 
-The remaining directories hold the NIC that ties these layers together (\file{rtl/nic}), the board tops (\file{rtl/board}), generated register blocks (\file{rtl/csr}) and generated protocol packages (\file{rtl/proto}).
+The remaining directories hold the NIC that ties these layers together (\file{rtl/nic}), the tops that add the feed decode and the trading block to the NIC (\file{rtl/top}), the board tops (\file{rtl/board}), generated register blocks (\file{rtl/csr}) and generated protocol packages (\file{rtl/proto}).
 
 \Cref{tab:ovw-layout} lists every top-level directory.
 The repository follows two hard rules.
@@ -145,8 +150,11 @@ And every register offset and protocol byte offset comes from a YAML description
     \file{rtl/l1\_line} & Frame timestamps, receive classifier (\module{line\_demux}), transmit mux (\module{line\_mux}), pre-emption \\
     \file{rtl/l1\_host} & Host receive and transmit rings and their packet format \\
     \file{rtl/l2\_pkt} & Parsers, message framer, byte taps, checksums, stamper, template emitter \\
-    \file{rtl/l2\_flow} & Flow table, stamper, host command port \\
-    \file{rtl/l3\_infra} & AXI4-Lite, FIFOs, rings, clock-domain crossings, event log, latency probes \\
+    \file{rtl/l2\_flow} & Flow table, stamper, host command port, retransmit ring \\
+    \file{rtl/l3\_infra} & AXI4-Lite, FIFOs, rings, clock-domain crossings, event log, latency probes, CAM and banked tables, risk controls \\
+    \file{rtl/l4\_proto} & MoldUDP64 receive and ITCH field taps \\
+    \file{rtl/l5\_t2t} & The tick-to-trade block \\
+    \file{rtl/top} & \module{top\_feed} and \module{top\_t2t}, the NIC with the decode and the block \\
     \file{rtl/nic} & \module{nic\_port} (one cage), \module{nic\_core} (both cages and the host map), \module{port\_stats} \\
     \file{rtl/board} & Board tops \module{top\_nic}, \module{top\_nic\_pcie}, \module{top\_eth\_ll}; the transceiver wrapper \module{gt\_sfp\_pair} \\
     \file{rtl/csr}, \file{rtl/proto} & Generated register blocks and protocol offset packages \\
@@ -155,7 +163,7 @@ And every register offset and protocol byte offset comes from a YAML description
     \file{constraints/} & Timing constraints on top of the BSP board files \\
     \file{ip/} & Transceiver wizard and XDMA configuration scripts \\
     \file{scripts/} & Vivado batch builds, sign-off and out-of-context timing \\
-    \file{tests/hw/} & Board tests, driven over JTAG \\
+    \file{tests/hw/} & Board tests, over JTAG and PCIe \\
     \file{sw/} & Host software: \file{hal} (register and ring access), \file{proto} (codecs), \file{pktio} (raw frames, TAP, pcap), \file{flow} (TCP client), \file{book}, \file{strategy}, \file{apps} \\
     \file{tools/} & Generators, synthetic feed, exchange simulator, SystemVerilog lint, test-map check \\
     \file{docs/} & Design notes, latency budget, hardware evidence, this handbook \\
@@ -203,7 +211,7 @@ The host rings, the register block, the host channel (JTAG or PCIe) and the host
     \node[hot, text width=36mm] (t2t) at (6.5,-3.1) {tick-to-trade block\\parse, match, risk, fire};
     \node[ring] (htx)   at (6,-4.6) {host TX\\ring};
     \node[hot]  (hottx) at (7,-4.6) {hot input};
-    \node[hoc, text width=28mm] (core) at (4.1,-3.1) {\module{nic\_core} registers,\\nine AXI4-Lite windows};
+    \node[hoc, text width=28mm] (core) at (4.1,-3.1) {\module{nic\_core} registers,\\eleven AXI4-Lite windows};
     \node[hoc, text width=22mm] (chan)  at (2.45,-3.1) {host channel:\\JTAG-to-AXI\\or PCIe (XDMA)};
     \node[ext, text width=28mm] (sw) at (0.75,-3.1) {host software\\\file{sw/}: driver, book,\\sessions, strategy};
     \draw[arr] (dmx) -- (hrx);
@@ -237,7 +245,7 @@ The host rings, the register block, the host channel (JTAG or PCIe) and the host
     \node[hoc, text width=6mm, minimum height=4mm] (l3) at (5.7,-7.6) {};
     \node[right=1mm of l3] {host clock};
   \end{tikzpicture}
-  \caption{The data path of one cage, from the line to the host. Fill colours give the clock domain; the clock crossing and the host rings join two domains. Solid arrows exist as RTL. The orange blocks and the dashed arrows are the hot path, whose ports exist on \module{nic\_port} and are tied off on the board tops. The host software and the exchange simulator run on the host and on the partner side (\cref{ch:host,ch:software}).}
+  \caption{The data path of one cage, from the line to the host. Fill colours give the clock domain; the clock crossing and the host rings join two domains. Solid arrows exist as RTL. The orange blocks and the dashed arrows are the hot path, whose ports exist on \module{nic\_port}, are tied off on the board tops and are driven in simulation by \module{top\_t2t} (\cref{ch:t2t}). The host software and the exchange simulator run on the host and on the partner side (\cref{ch:host,ch:software}).}
   \label{fig:ovw-datapath}
 \end{figure}
 
@@ -547,7 +555,7 @@ The chapters follow the data path from the wire to the software, then turn to ve
   \item[\cref{ch:nic}: the NIC.]
     The classifier, the transmit mux and pre-emption, the host rings, the register map and the counters.
   \item[\cref{ch:t2t}: flows, the order port and tick-to-trade.]
-    The flow table, ownership hand-off, the trigger model and the latency budget.
+    The flow table, ownership hand-off, recovery from loss, the trading block and the latency budget.
   \item[\cref{ch:host}: host channels.]
     JTAG and PCIe/XDMA: address map, DMA and resets.
   \item[\cref{ch:software}: host software.]

@@ -33,6 +33,7 @@ BSP & Board support package. The author's project that supplies the AS02MC04's p
 Bus skew & The spread of arrival times between the bits of a bus that crosses clock domains. Gray-coded buses are constrained with \texttt{set\_bus\_skew}. & \cref{ch:verif} \\
 C2H & Card to host. The XDMA channel that moves data from the card to host memory. & \cref{ch:host} \\
 Cage (SFP) & The metal socket that holds a pluggable transceiver module. The card has two. & \cref{ch:phy} \\
+CAM & Content-addressable memory: a table looked up by its contents. The tick-to-trade block's CAM holds the armed Order Book IDs. & \cref{ch:t2t} \\
 CDC & Clock-domain crossing. A signal path between registers on unrelated clocks, which needs a synchroniser, a handshake or a Gray code. Also the name of Vivado's crossing report. & \cref{ch:verif} \\
 Classifier & The receive stage (\module{line\_demux}) that routes each frame to the host ring, the hot output or both, by comparing header fields with a match table. & \cref{ch:nic} \\
 cocotb & A Python framework for writing HDL testbenches. All module tests in the repository use it with Verilator. & \cref{ch:verif} \\
@@ -53,6 +54,7 @@ FIFO & First-in first-out buffer. The receive clock crossing is a small one. & \
 Flow (TCP) & One TCP connection, identified by its 4-tuple. The flow table holds its sequence number, acknowledgement number, IP identification and token counter. & \cref{ch:t2t} \\
 Flow stamper & The transmit stage that writes the owned flow's sequence number, IP identification, token and checksums into a frame as it passes. & \cref{ch:t2t} \\
 Frame & An Ethernet frame: destination and source MAC address, Ethertype, payload, FCS. In this design a frame never includes the preamble. & \cref{ch:mac} \\
+Go-back-N & Retransmission of the oldest unacknowledged segment and everything after it. & \cref{ch:net}, \cref{ch:t2t} \\
 Gearbox & A stage that converts between the transceiver's 64-bit words and 66-bit blocks. The receive gearbox also finds block boundaries. & \cref{ch:phy} \\
 Genium INET & Nasdaq's trading platform. The repository uses its message layouts as the baseline for the exchange protocols. & \cref{ch:market} \\
 GLIMPSE & The exchange's snapshot protocol. The ITCH layouts include its end-of-snapshot message. & \cref{ch:market} \\
@@ -60,6 +62,7 @@ Gray code & A code in which consecutive values differ in one bit. Used for FIFO 
 GT, GTY & Gigabit transceiver. The GTY is the Kintex UltraScale+ serial transceiver that drives each SFP cage. & \cref{ch:phy} \\
 H2C & Host to card. The XDMA channel that moves data from host memory to the card. & \cref{ch:host} \\
 Heartbeat & A periodic message or register write that shows a peer is alive: SoupBinTCP heartbeats on a session, and the host's heartbeat to the card's watchdog. & \cref{ch:market}, \cref{ch:t2t} \\
+Host fire & A write of the \reg{fire} register that sends an entry's order through the risk gates, with no feed message behind it. & \cref{ch:t2t} \\
 Hot output, hot input & The ports of \module{nic\_port} through which the classifier hands frames to the hot path and the hot path hands order frames to the transmit mux. & \cref{ch:nic} \\
 Hot path & The card-side route from a received market-data frame to an order on the wire, with no host involvement. & \cref{ch:t2t} \\
 IFG & Inter-frame gap. The minimum 12 bytes of idle between two Ethernet frames. & \cref{ch:mac} \\
@@ -96,8 +99,10 @@ Pre-emption & The transmit mux's ability to cut a host frame in progress so that
 Preamble & Seven bytes of \hex{55} before a frame, followed by the SFD. In 10GBASE-R the start block carries it, with the start character in place of the first \hex{55}. & \cref{ch:mac} \\
 QPLL & Quad phase-locked loop. The transceiver quad's clock multiplier that generates the line rate. & \cref{ch:phy} \\
 Receive ring, transmit ring & The host's frame queues in the card: 64 slots of 2 KB each, with indices that wrap at 128. & \cref{ch:nic} \\
+Retransmit ring & The card's copy of the frames it committed on flows it owns, 128 slots of 256 bytes, from which the host resends lost ones. & \cref{ch:t2t} \\
 Risk gate & The check stage of the order path: limits, credits and token buckets, which decide whether a speculative order commits or is poisoned. & \cref{ch:t2t} \\
 Scrambler & A self-synchronising bit scrambler on the 64b/66b payload, which gives the line the statistics of random data, with enough transitions and a balanced average. & \cref{ch:phy} \\
+Shadow bank & The copy of a double-banked table that the host writes while the hot path reads the other; a swap exchanges them. & \cref{ch:t2t} \\
 SEQ, ACK & The TCP sequence number and acknowledgement number. The card owns SEQ of a handed-over flow; the host keeps ACK current. & \cref{ch:net}, \cref{ch:t2t} \\
 Sequence number (Mold) & The number of the first message of a MoldUDP64 packet. A gap means lost messages. & \cref{ch:market} \\
 SFD & Start frame delimiter. The byte \hex{D5} that ends the preamble. & \cref{ch:mac} \\

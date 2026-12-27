@@ -44,8 +44,9 @@ flowchart LR
     gtrx --> rxpcs[RX PCS<br/>gearbox · block lock<br/>descrambler]
     rxpcs --> cdc[66-bit clock<br/>crossing]
     cdc --> rxmac[RX MAC<br/>deframer · early<br/>lane view]
-    rxmac --> parse[parse · book ID<br/>match]:::planned
-    parse --> risk[risk gate<br/>fire]:::planned
+    rxmac --> parse[parse<br/>MoldUDP64 · ITCH]
+    parse --> trig[book ID match<br/>trigger rules]:::planned
+    trig --> risk[risk gate<br/>fire]
     rxmac -. FCS verdict .-> risk
     risk --> txmac[TX MAC<br/>early start · poison]
     txmac --> txpcs[TX PCS<br/>scrambler · gearbox]
@@ -54,7 +55,8 @@ flowchart LR
     classDef planned stroke-dasharray: 5 5
 ```
 
-Dashed stages are still to be built.
+Dashed stages are still to be built. The parser, risk gate and fire path have run in simulation
+only, not yet on the board.
 
 ## Status
 
@@ -68,8 +70,10 @@ PCIe, the web console trades the same exchange through the card's rings for an h
 
 Not built yet:
 
-- The trigger and risk gate in RTL. The rules run in the host executor, a model of the block behind
-  the same register map, so orders leave from the host instead of the hot path.
+- The book ID match and trigger in RTL, which turn a feed message into an order. The rules run in
+  the host executor, a model of the block behind the same register map. The card's risk gate, emitter and
+  log are in RTL and match that model in simulation, with orders fired by the host.
+- The trading block on the board: no board top includes it yet.
 - The wire-to-wire measurement on a cable self-loop
   ([#11](https://github.com/yeoshuyi/SoupBinEngine/issues/11)).
 - A check of the protocol layouts against the SGX specifications.

@@ -1,6 +1,6 @@
 \begin{tikzpicture}[x=1cm,y=1cm,>={Stealth[length=2mm]},
   b/.style={draw,rounded corners,minimum height=0.9cm,align=center,font=\scriptsize,fill=blue!5}]
-\node[b,minimum width=2.4cm] (hot) at (0,1.2) {hot input\\ (tag: hot, flow, ctr)};
+\node[b,minimum width=2.4cm] (hot) at (0,1.2) {hot input\\ (tag: flow, ctr, stamp)};
 \node[b,minimum width=2.4cm] (ring) at (0,-0.4) {host transmit ring\\ (tag from header)};
 \node[b,minimum width=2.0cm] (mux) at (4,0.4) {transmit\\ mux};
 \node[b,minimum width=2.4cm,fill=yellow!20] (st) at (7.4,0.4) {\module{flow\_stamper}};
@@ -8,6 +8,8 @@
 \node[b,minimum width=2.4cm,fill=orange!15] (tbl) at (7.4,-2.0) {\module{flow\_table}};
 \node[b,minimum width=2.4cm,fill=gray!15] (fh) at (3.2,-2.0) {\module{flow\_host}};
 \node[b,minimum width=2.4cm,fill=gray!15] (regs) at (0,-2.0) {\sig{flow\_*}\\ registers};
+\node[b,minimum width=1.8cm,fill=orange!15] (retx) at (10.4,-2.0) {\module{retx\_ring}};
+\draw[->] ([xshift=0.45cm]st.east) |- (retx.west);
 \draw[->] (hot) -- (mux);
 \draw[->] (ring) -- (mux);
 \draw[->] (mux) -- (st);

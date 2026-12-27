@@ -53,9 +53,10 @@ Port 0 optionally carries a flow table and a stamper for TCP order flows (\cref{
 \end{figure}
 
 \Cref{fig:nic-arch} shows the structure.
-The host bus enters at the top, runs in \sig{host\_\allowbreak{}clk}, and is cut into nine windows.
+The host bus enters at the top, runs in \sig{host\_\allowbreak{}clk}, and is cut into eleven windows.
 Window 0 holds the register block and the SYSMON window.
-The other eight are the ring windows, four per port.
+Eight are the ring windows, four per port.
+Window 9 is the tick-to-trade block's (\sig{T2T} = 1, else DECERR) and window 10 reads port 0's retransmit ring (with flows, else DECERR).
 The frame datapath runs in \sig{clk}, the 161.13~MHz clock of the 10GBASE-R transmit path (6.206~ns a cycle, \file{docs/\allowbreak{}mac.md}).
 The receive side of the MAC runs in the transceiver's recovered clock and crosses into \sig{clk} inside \module{eth\_\allowbreak{}mac\_\allowbreak{}pcs\_\allowbreak{}ll} (\cref{ch:mac}).
 Everything in this chapter after that crossing is in \sig{clk}, except the host side of the rings and the registers, which run in \sig{host\_\allowbreak{}clk}.
@@ -84,6 +85,12 @@ The NIC gives it two ports per cage.
 \sig{hot\_\allowbreak{}rx\_\allowbreak{}*} is a frame stream out of the classifier for frames whose match entry selects sink 1.
 \sig{hot\_\allowbreak{}tx\_\allowbreak{}*} is a frame input into the transmit mux, with an early start strobe (\sig{hot\_\allowbreak{}tx\_\allowbreak{}tstart}) so that the start block can leave one cycle before the first data beat is ready.
 The NIC treats these as ordinary stream ports, so a design without a hot path ties them off.
+\file{rtl/top/top\_feed.sv} puts the feed decode on \sig{hot\_rx} (\cref{sec:mkt-feedrtl}), and \file{rtl/top/top\_t2t.sv} also drives port 0's \sig{hot\_tx} from the tick-to-trade block (\cref{sec:t2t-trigger}).
+
+On an order port a hot frame names its flow (\sig{hot\_tx\_flow}, \sig{hot\_tx\_ctr}) and may ask to be stamped (\sig{hot\_tx\_stamp}).
+\sig{hot\_tx\_end} pulses one cycle after the MAC takes a hot frame's last beat, with \sig{hot\_tx\_poisoned} if that beat had \sig{tuser}.
+For a hot frame the stamper stamps, \sig{hot\_tx\_seq\_valid} pulses with the SEQ written into it, one cycle after the first beat.
+\sig{flow\_owned} marks the flows the card owns, and \module{flow\_watch} reports the end of a card-owned session on \sig{flow\_end\_*}, 3 cycles after the frame's last beat.
 
 \subsection{Pipeline summary}
 
@@ -1011,8 +1018,9 @@ A partner NIC that is set to accept damaged frames, \texttt{ethtool -K <if> rx-a
 
 \subsection{Tags and the stamper}
 
-Each beat that leaves the mux carries a 7-bit tag: hot, stamp, ctr, and a 4-bit flow number.
-A host frame takes the last three from its ring header; a hot frame sets the hot bit and gives its flow and counter flag on \sig{hot\_\allowbreak{}tx\_\allowbreak{}flow} and \sig{hot\_\allowbreak{}tx\_\allowbreak{}ctr}.
+Each beat that leaves the mux carries an 8-bit tag: from the hot input, already stamped (hot), stamp, ctr, and a 4-bit flow number.
+A host frame takes the last three from its ring header.
+A hot frame gives its flow and counter flag on \sig{hot\_\allowbreak{}tx\_\allowbreak{}flow} and \sig{hot\_\allowbreak{}tx\_\allowbreak{}ctr}, and \sig{hot\_\allowbreak{}tx\_\allowbreak{}stamp} chooses between the stamp bit and the hot bit.
 The tag is held for the whole frame by its source, passes through the register stage with every beat, and for a cut frame it is still present on the dummy last beat.
 The mux itself does not use the tag.
 
@@ -1228,14 +1236,15 @@ Ascending order matters for the rings: a 64-bit data word or a 128-bit header is
 \module{bsp\_\allowbreak{}axil\_\allowbreak{}demux} cuts the 32-bit address space into windows of $2^{17}=128$~KB.
 Slave $n$ owns $[n\cdot2^{17}, (n+1)\cdot2^{17})$ and receives the 17-bit offset.
 An address beyond the last window answers DECERR, and a read returns 0.
-There are nine windows (\cref{tab:regs-map} in \cref{app:regs}).
+There are eleven windows (\cref{tab:regs-map} in \cref{app:regs}).
 Window 0 is further split by a second demux (\sig{reg\_\allowbreak{}demux\_\allowbreak{}i}) into two halves of $2^{16}=64$~KB.
 \begin{description}[nosep]
 \item[Low half] \module{nic\_\allowbreak{}csr}, which decodes 10 address bits, so its 1~KB block repeats 64 times through the half.
 \item[High half, at \hex{10000}] \module{bsp\_\allowbreak{}axil\_\allowbreak{}drp}, which decodes 10 address bits as well, so DRP register $n$ is at $\hex{10000}+4n$ and the window repeats every 1~KB.
 \end{description}
 Windows 1 to 4 are the first port's rings and windows 5 to 8 the second's, in the order receive data, receive headers, transmit data, transmit headers.
-A tick-to-trade design adds window 9 at \hex{120000}.
+Window 9, at \hex{120000}, goes to the tick-to-trade block in a design built with \sig{T2T}; otherwise \module{axil\_\allowbreak{}null} answers it with DECERR.
+Window 10, at \hex{140000}, reads the retransmit ring of port 0 through an \module{axil\_\allowbreak{}cdc} into \sig{clk} (\cref{sec:t2t-retx}); writes, and everything in a design without flows, answer DECERR.
 
 The repeats are a consequence of decoding only the low address bits; software uses the documented offsets.
 
@@ -1387,11 +1396,12 @@ The same file documents that one read and one write can be in flight.
 \toprule
 Group & Offsets & Contents \\
 \midrule
-Identity & \hex{000}--\hex{00C} & \reg{id} (\texttt{"AS02"}), \reg{version} (\hex{00010001}), \reg{design} (\texttt{"NIC1"}), \reg{scratch} \\
+Identity & \hex{000}--\hex{00C} & \reg{id} (\texttt{"AS02"}), \reg{version} (\hex{00010002}), \reg{design} (\texttt{"NIC1"}), \reg{scratch} \\
 Control, status & \hex{010}, \hex{014} & transceiver loopback, polarity, \reg{preempt\_\allowbreak{}en}, \reg{gt\_\allowbreak{}reset}; locks, SFP pins, sticky overflow flags, \reg{ring\_\allowbreak{}reset} \\
 Ring state & \hex{040}$+\hex{20}p$ .. \hex{05C}$+\hex{20}p$ & \reg{rx\_\allowbreak{}head}, \reg{rx\_\allowbreak{}tail}, \reg{rx\_\allowbreak{}drops}, \reg{rx\_\allowbreak{}oversize}, \reg{tx\_\allowbreak{}head}, \reg{tx\_\allowbreak{}tail}, \reg{tx\_\allowbreak{}bad}, \reg{preemptions} \\
 Match table & \hex{100}$+\hex{40}e$ .. \hex{120}$+\hex{40}e$ & eight entries, $e=4p+i$ for entry $i$ of port $p$: control, value and mask of MAC, ethertype, IP, protocol, port \\
 Flow command & \hex{300}--\hex{31C} & port 0's flow table, when built with flows \\
+Retransmit ring & \hex{320}, \hex{324} & \reg{retx\_\allowbreak{}head}, \reg{retx\_\allowbreak{}oversize} \\
 Port counters & \hex{380}$+\hex{20}p$ .. \hex{39C}$+\hex{20}p$ & frames, bytes (low and high), bad frames, each way \\
 \bottomrule
 \end{tabularx}
@@ -1408,9 +1418,10 @@ The host may rewrite its own indices only forward.
 \texttt{Nic} checks both at start-up and raises \texttt{NicError} if either differs.
 Software never sees a refused BAR read as an error: the CPU's load returns \hex{FFFFFFFF} (\file{docs/\allowbreak{}host.md}), so this check is also what notices a card that is not there or is in the wrong state.
 \reg{version} is \texttt{0xMMMMmmmm}.
-The value \hex{00010001} has major 1 and minor 1.
+The value \hex{00010002} has major 1 and minor 2.
 The driver refuses a different major.
 Minor 1 added the traffic counters and the SYSMON window; \texttt{Nic.has\_\allowbreak{}telemetry} is true from minor 1, and an older bitstream makes \texttt{Nic.traffic} and \texttt{Nic.sysmon} return \texttt{None}.
+Minor 2 added the retransmit ring (\reg{retx\_head}, \reg{retx\_oversize} and the window at \hex{140000}); \texttt{Nic.retx\_head} refuses an older bitstream.
 
 \subsection{The match table registers}
 

@@ -412,7 +412,7 @@ In this build the clock is \qty{250}{MHz}, a 4~ns period (the clock table of \fi
 The same clock is called \sig{host\_clk} in the top level.
 
 The 2~MiB size of the AXI4-Lite BAR is chosen to cover the NIC's address map.
-The map is nine \qty{128}{KB} windows: window 0, shared by the register block and the SYSMON window, and eight ring windows (\file{docs/nic.md}), with the tick-to-trade block's window above them at \hex{120000} (\cref{ch:t2t}).
+The map is eleven \qty{128}{KB} windows: window 0, shared by the register block and the SYSMON window, and eight ring windows (\file{docs/nic.md}), with the tick-to-trade block's window above them at \hex{120000} (\cref{ch:t2t}) and the retransmit ring's at \hex{140000} (\cref{sec:t2t-retx}).
 \cref{tab:host-map} lists them.
 The BSP's own example sized it differently, which is why the file notes that it widens the BAR from the BSP's.
 
@@ -432,6 +432,7 @@ Address & Contents & Reached by DMA \\
 \hex{80000} & Port 0 transmit ring headers & no: it starts at 512 KiB \\
 \hex{A0000} to \hex{100000} & Port 1 rings & no: above 512 KiB \\
 \hex{120000} & Tick-to-trade block & no \\
+\hex{140000} & Port 0 retransmit ring (read only) & no: above 512 KiB \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -835,6 +836,10 @@ The register maps it uses (\file{sw/hal/regmaps/}) are generated from \file{csr/
 On start it checks the card's identity and register map version.
 It also reads the ring indices the host owns (\sig{tx\_head}, \sig{rx\_tail}) from the card, so a restarted host carries on where the last one stopped.
 Only one \texttt{Nic} may drive a card at a time.
+
+Two groups of calls serve the order session while the card owns a connection (\cref{sec:t2t-recovery}).
+\texttt{tx\_mark(port)} counts the frames this driver has handed over, and \texttt{tx\_done(port, mark)} says whether the card has taken that many from the transmit ring.
+\texttt{retx\_head()} and \texttt{retx\_frames(since)} read the retransmit ring of a NIC with flows (\cref{sec:t2t-retx}).
 
 \begin{lstlisting}[language=Python,caption={Queueing frames on a transmit ring (\file{sw/hal/nic.py}).},label=lst:host-nicsend]
 count = min(len(frames), self.tx_free(port))

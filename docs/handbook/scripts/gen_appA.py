@@ -136,7 +136,8 @@ A read or write of an offset with no register answers SLVERR, and a write to a r
 \Cref{tab:regs-map} gives the host address map of \module{nic\_core}, which is a 32-bit AXI4-Lite space cut into 128 KB windows (\cref{ch:nic}).
 Window 0 is shared by two halves of 64 KB, the register block and the DRP window of the SYSMONE4.
 Windows 1 to 4 belong to port 0 and windows 5 to 8 to port 1.
-The tick-to-trade block, in the designs that have it, takes window 9 (\cref{ch:t2t}).
+Window 9 is the tick-to-trade block's, in the designs that have it (\cref{ch:t2t}), and window 10 reads port 0's retransmit ring, in designs with flows (\cref{sec:t2t-retx}).
+A design without one of these answers DECERR in its window.
 An address past the last window of a design answers DECERR.
 
 \begin{table}[ht]
@@ -158,6 +159,7 @@ Address & Window & Access & Contents \\
 \hex{E0000} & 7, port 1 & w & transmit ring data \\
 \hex{100000} & 8, port 1 & w & transmit ring headers \\
 \hex{120000} & 9 & rw & tick-to-trade block (\module{t2t\_csr}, \cref{sec:regs-t2t}); the 512-byte block repeats through the window \\
+\hex{140000} & 10 & r & port 0's retransmit ring (\cref{sec:t2t-retx}); the 32 KB ring repeats through the window, a write answers DECERR \\
 \bottomrule
 \end{tabularx}
 \end{table}

@@ -559,6 +559,69 @@ Live packets that overlap the snapshot are dropped as duplicates.
 The snapshot service itself is not implemented: the test builds its snapshot from the reference book (\file{sw/book/test\_market.py}).
 How SGX carries a GLIMPSE session is not in the repository and is not verified here.
 
+\section{Feed receive on the card}\label{sec:mkt-feedrtl}
+
+The host's copy of the feed does its own sequencing and recovery.
+The hot path only has to know, packet by packet, whether it can trust what follows.
+The RTL of \file{rtl/l4\_proto} reads the packet header (\module{moldudp64\_rx}) and the fields of each message (\module{sgx\_titan\_itch\_taps}), and never holds a packet: a held message is stale by the time it could be acted on (\file{docs/feed.md}).
+
+\subsection{Sequence tracking}
+
+\module{mold\_hdr\_tap} takes the session name, sequence number and message count with four field taps, at any alignment.
+\module{mold\_seq\_check} keeps the next expected number and the last gap per session entry and gives one event per header (\cref{tab:mkt-moldev}), 4 cycles after the beat that holds the header's last byte.
+
+\begin{table}[ht]
+\centering
+\caption{Events of the MoldUDP64 receive (\file{docs/feed.md}).}
+\label{tab:mkt-moldev}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Event & When \\
+\midrule
+\texttt{NEW} & the sequence number is the next expected, or the entry learns it from this packet \\
+\texttt{GAP} & ahead of the next expected (a heartbeat ahead is a gap too); gives the first missing number and the count \\
+\texttt{DUP} & every message seen already \\
+\texttt{OVERLAP} & the leading messages seen already, the rest new; gives how many to skip \\
+\texttt{LATE} & out of order: the packet has messages from the session's last gap \\
+\texttt{END} & end of session (message count \hex{FFFF}) \\
+\texttt{UNKNOWN} & no entry holds the session name \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+After a gap the tracker goes on at once from the packet's next number, as the host's sequencer does when it gives up, so the packet that would have filled the hole arrives as \texttt{LATE}.
+The event comes before the frame's FCS is checked, and acting on it early fails safe.
+The entry itself moves only on a good verdict, so a corrupt sequence number never moves the tracker.
+The host writes an entry's name, expected number and flags in the datapath clock, and a write drops any change still pending for that entry.
+
+\subsection{Field taps}
+
+\module{sgx\_titan\_itch\_taps} gives one record per message with the type, Order Book ID, side, quantity, price, timestamp, second and printable flag, wherever the type has them, from the generated offset sets.
+The path is \module{msg\_framer}, then \module{msg\_head}, which gives each message's type byte in its beat, then a register that picks the offset set, then three \module{byte\_tap\_msg} that take the messages in turn (\cref{ch:net}).
+The register is there for timing: the framer's length decode and the taps' arm logic do not fit one cycle together.
+Three taps are needed because a message's fields are still being read when the next one starts, and with two a Seconds message followed by two more could re-arm a tap before its record is out.
+A record comes 1 cycle after the beat holding the message's last tapped byte, and no sooner than 3 cycles after the beat holding its type byte, which keeps records in order.
+An Order Book State message that holds its Order Book ID is marked, so a truncated one cannot disarm book 0.
+A message whose field lies past the end of a cut frame is dropped.
+Frames must be at least a cycle apart, which the MAC's inter-frame gap and preamble always give.
+
+\subsection{The decode on the feed port}
+
+\module{feed\_rx} is the whole decode for one hot receive stream.
+\module{hdr\_parse\_l2l4} gives the UDP payload's offset and length, and both the MoldUDP64 receive and the taps take the payload from there, so a SoupBinTCP frame reaches neither.
+The last beat's \sig{tuser} (bad FCS) keeps the session entry where it was.
+The records do not wait for the verdict; whatever acts on them holds them against it.
+\file{rtl/top/top\_feed.sv} is \module{nic\_core} with \module{feed\_rx} on \sig{hot\_rx[FEED\_PORT]} (a build parameter, 0 by default).
+The session table's ports and the events and records are plain ports, for a trigger that is not yet built.
+It is a simulation top: no build script targets it.
+The module header gives 16\,013 LUTs and 3\,981 flip-flops for \module{feed\_rx} with four sessions.
+
+\paragraph{Tests.}
+\file{tb/l4\_proto/test\_moldudp64\_rx.py} sends 800 packets over five session names, one unknown, against a Python model of the rules.
+\file{tb/l4\_proto/test\_sgx\_titan\_itch\_taps.py} sends 1\,400 packets of random messages at every byte alignment, and each record must match the host decoder's, in order and in the expected cycle.
+\file{tb/top/test\_top\_feed.py} checks the decode log of the whole NIC against the host software, with \sig{FEED\_PORT} 0 and 1: gaps, duplicates, reordering, heartbeats and unrelated frames.
+\file{tb/top/sim\_wrap\_feed.sv} replays beats from a file and writes the log itself, so it runs a million messages per port in about 10 minutes; CI runs 100\,000.
+
 \section{SoupBinTCP}\label{sec:mkt-soup}
 
 TCP gives a reliable byte stream with no message boundaries.
@@ -810,6 +873,7 @@ It takes the old order off the book and enters the new one, so the replaced orde
 \input{figures/ch05-t-ouch-cancel-order}
 \input{figures/ch05-t-ouch-replace-order}
 
+\clearpage
 \subsection{The replies}
 
 The server answers with one of four messages.
@@ -979,7 +1043,18 @@ Each package also has \texttt{VERIFIED}, a bit that is 0 while the layouts are u
 
 The package comment says what the offsets mean: bytes from the start of a message, with integers big-endian.
 These are the numbers for the \texttt{OFFS} and \texttt{WIDTHS} tables of \module{byte\_tap}, which are packed parameters with room for 16 fields in 16 sets so that a generator can fill them (\cref{ch:net}).
-At this revision no RTL module imports the packages directly.
+The ITCH package also carries the field taps of the feed decode on the card (\cref{sec:mkt-feedrtl}).
+A protocol the hot path reads lists its \emph{taps} in the YAML, each naming the field it takes from every message that has one, since one value goes by different names:
+
+\begin{lstlisting}[language=yaml,caption={Taps in a protocol description (\file{docs/protocols.md}).},label=lst:mkt-taps]
+taps:
+  - {name: order_book_id, fields: [order_book_id]}
+  - {name: quantity, fields: [quantity, executed_quantity]}
+  - {name: price, fields: [price, trade_price]}
+\end{lstlisting}
+
+A message has at most one of a tap's fields, a tap's fields share one size of at most 8 bytes, and there are at most 16 taps.
+From them the package gets \module{byte\_tap}'s parameters: \texttt{TAP\_N} and one index per tap, \texttt{TAP\_SETS} (one offset set per typed message, and one for any other type), \texttt{TAP\_TYPES}, \texttt{TAP\_WIDTHS} and \texttt{TAP\_OFFS}, with \hex{FFFF} where a message lacks the field.
 
 \subsection{The generated Python}
 

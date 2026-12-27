@@ -555,8 +555,9 @@ Both stacks in this project use a fixed timeout and \emph{go-back-N}: when the o
 The receiving side accepts a segment only if its sequence number equals the next expected number, \texttt{rcv\_nxt}.
 A segment that arrives ahead of it is dropped and answered with the current acknowledgement, which tells the sender where the hole is.
 That is the only loss recovery the lab needs, and it works because both ends do it.
-The card keeps no copy of the frames it sent, so only the host can resend.
-The hand-over of \cref{sec:net-handoff} is therefore made only when everything sent has been acknowledged.
+The card runs no retransmission timer, so only the host can resend.
+It keeps no copy of the data the host sent before the hand-over, so the hand-over of \cref{sec:net-handoff} is made only when everything sent has been acknowledged.
+What the card commits after that it copies into a retransmit ring, from which the host resends (\cref{sec:t2t-retx,sec:t2t-recovery}).
 
 \subsection{The TCP checksum}
 
@@ -587,6 +588,8 @@ Module & Latency (cycles) & Role \\
 \module{hdr\_parse\_l2l4} & 1, from the beat with a header's last byte & window, offsets and the streaming IP sum around the three above \\
 \module{msg\_framer} & 0 & finds length-prefixed records (MoldUDP64) in a payload \\
 \module{byte\_tap\_field}, \module{byte\_tap} & 1, from the block with a field's last byte & latches fields at given offsets \\
+\module{byte\_tap\_msg} & 1, as \module{byte\_tap}, at least 2 after the reference & one record per message \\
+\module{msg\_head} & 0 & each record's first byte, with its offset and length \\
 \module{csum16} & 1, from the beat with the range's last byte & Internet checksum of a byte range \\
 \module{csum\_incr} & 0 & RFC 1624 update of a checksum \\
 \module{field\_stamp} & 0 & overwrites fields and fixes their checksums \\
@@ -801,6 +804,16 @@ They arm each field while its bytes are still to come, on the bus, a block late,
 A model in \file{tb/lib/taps.py} gives the exact cycle of every \sig{valid} or \sig{missed}.
 The \module{byte\_tap} test uses an ITCH-shaped table with four fields in three layouts, a selector past the table, lengths that cut fields off, and up to three messages per frame.
 
+\subsection{Records per message}
+
+\module{byte\_tap\_msg} is a \module{byte\_tap} that waits for all of a message's fields and gives them together, with a tag carried from the reference (for ITCH, the type byte).
+The record comes with the last field's \sig{valid}, but no sooner than 2 cycles after the reference, so a message with no fields cannot overtake a longer one before it.
+A reference or a flush while a message is waiting drops it, unless it completes in that cycle.
+\module{msg\_head} turns the framer's records into references: up to two first bytes a beat, in the beat that carries them.
+A third in one beat needs records of 3 bytes or less; it is dropped and \sig{lost} pulses.
+\file{tb/l2\_pkt/test\_msg\_head.py} plays the framer over 400 frames of records from 0 to 60 bytes, and \file{test\_byte\_tap\_msg.py} runs 300 frames with the tap test's tables.
+The feed decode uses both (\cref{sec:mkt-feedrtl}).
+
 \subsection{Checksum helpers}\label{sec:net-csum-mods}
 
 \module{csum16} sums the Internet checksum of a byte range of a frame as the frame streams.
@@ -875,7 +888,7 @@ A frame that ended in error, was poisoned or was cut by pre-emption changes noth
 \item The host keeps receiving.
 It reads each ACK and updates the flow's ACK, the only field the host may write while the card owns the flow.
 It sends its own pure ACKs through the card's stamp, because only the card knows SEQ.
-\item \texttt{take\_back} reads the final SEQ, IP ID and token, and the host resumes the connection from them.
+\item \texttt{take\_back} reads the final SEQ, IP ID and token, and the host resumes the connection from them, resending what the peer has not yet acknowledged (\cref{sec:t2t-recovery}).
 \end{enumerate}
 
 \Cref{ch:t2t} describes the flow table, the stamper and the trigger.

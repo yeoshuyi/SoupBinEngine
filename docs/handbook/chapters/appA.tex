@@ -10,7 +10,8 @@ A read or write of an offset with no register answers SLVERR, and a write to a r
 \Cref{tab:regs-map} gives the host address map of \module{nic\_core}, which is a 32-bit AXI4-Lite space cut into 128 KB windows (\cref{ch:nic}).
 Window 0 is shared by two halves of 64 KB, the register block and the DRP window of the SYSMONE4.
 Windows 1 to 4 belong to port 0 and windows 5 to 8 to port 1.
-The tick-to-trade block, in the designs that have it, takes window 9 (\cref{ch:t2t}).
+Window 9 is the tick-to-trade block's, in the designs that have it (\cref{ch:t2t}), and window 10 reads port 0's retransmit ring, in designs with flows (\cref{sec:t2t-retx}).
+A design without one of these answers DECERR in its window.
 An address past the last window of a design answers DECERR.
 
 \begin{table}[ht]
@@ -32,6 +33,7 @@ Address & Window & Access & Contents \\
 \hex{E0000} & 7, port 1 & w & transmit ring data \\
 \hex{100000} & 8, port 1 & w & transmit ring headers \\
 \hex{120000} & 9 & rw & tick-to-trade block (\module{t2t\_csr}, \cref{sec:regs-t2t}); the 512-byte block repeats through the window \\
+\hex{140000} & 10 & r & port 0's retransmit ring (\cref{sec:t2t-retx}); the 32 KB ring repeats through the window, a write answers DECERR \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -74,7 +76,7 @@ Offset & Register / field & Bits & Acc & Reset & Description \\
 \endfoot
 
 \rowcolor{gray!12} \texttt{0x000} & \texttt{id} & 31:0 & const & \texttt{0x41533032} & Board family, "AS02". \\
-\rowcolor{gray!12} \texttt{0x004} & \texttt{version} & 31:0 & const & \texttt{0x00010001} & Register map version, 0xMMMMmmmm. \\
+\rowcolor{gray!12} \texttt{0x004} & \texttt{version} & 31:0 & const & \texttt{0x00010002} & Register map version, 0xMMMMmmmm. \\
 \rowcolor{gray!12} \texttt{0x008} & \texttt{design} & 31:0 & const & \texttt{0x4E494331} & Design, "NIC1". \\
 \rowcolor{gray!12} \texttt{0x00C} & \texttt{scratch} & 31:0 & rw & \texttt{0} & Free for software, to check register access. \\
 \rowcolor{gray!12} \texttt{0x010} & \texttt{ctrl} & & & & Transceiver and transmit controls. \\
@@ -139,6 +141,8 @@ Offset & Register / field & Bits & Acc & Reset & Description \\
 \rowcolor{gray!12} \texttt{0x314} & \texttt{flow\_\allowbreak{}rd\_\allowbreak{}lo} & 31:0 & ro & \texttt{0} & The last read's value, bits 31..0. \\
 \rowcolor{gray!12} \texttt{0x318} & \texttt{flow\_\allowbreak{}rd\_\allowbreak{}hi} & 31:0 & ro & \texttt{0} & The last read's value, bits 63..32. \\
 \rowcolor{gray!12} \texttt{0x31C} & \texttt{flow\_\allowbreak{}lost} & 31:0 & ro & \texttt{0} & Commands sent while busy, and so ignored. \\
+\rowcolor{gray!12} \texttt{0x320} & \texttt{retx\_\allowbreak{}head} & 31:0 & ro & \texttt{0} & Frames written to the retransmit ring since reset: committed frames of card-owned flows that take sequence space. The newest is in slot (retx\_\allowbreak{}head - 1) mod 128. \\
+\rowcolor{gray!12} \texttt{0x324} & \texttt{retx\_\allowbreak{}oversize} & 31:0 & ro & \texttt{0} & Such frames too long for a ring slot (over 248 bytes), and so not kept. \\
 \rowcolor{gray!12} \texttt{0x380}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}frames} & 31:0 & ro & \texttt{0} & Frames received, the bad ones included. \\
 \rowcolor{gray!12} \texttt{0x384}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}bytes\_\allowbreak{}lo} & 31:0 & ro & \texttt{0} & Bytes received, without the FCS, bits 31..0. Read rx\_\allowbreak{}bytes\_\allowbreak{}hi, this, then rx\_\allowbreak{}bytes\_\allowbreak{}hi again; if it changed, read again. \\
 \rowcolor{gray!12} \texttt{0x388}\newline $+\,$\texttt{0x20}$\,i$, $i<2$ & \texttt{rx\_\allowbreak{}bytes\_\allowbreak{}hi} & 31:0 & ro & \texttt{0} & Bytes received, bits 63..32. \\
@@ -244,7 +248,7 @@ Offset & Register / field & Bits & Acc & Reset & Description \\
 \endfoot
 
 \rowcolor{gray!12} \texttt{0x000} & \texttt{id} & 31:0 & const & \texttt{0x54325431} & Block, "T2T1". \\
-\rowcolor{gray!12} \texttt{0x004} & \texttt{version} & 31:0 & const & \texttt{0x00020000} & Register map version, 0xMMMMmmmm. \\
+\rowcolor{gray!12} \texttt{0x004} & \texttt{version} & 31:0 & const & \texttt{0x00030000} & Register map version, 0xMMMMmmmm. \\
 \rowcolor{gray!12} \texttt{0x008} & \texttt{geometry} & & & & Sizes this build was made with. \\
  & \quad \texttt{cam\_\allowbreak{}entries} & 7:0 & const & \texttt{0x40} &  Build parameter. \\
  & \quad \texttt{tpl\_\allowbreak{}slots} & 15:8 & const & \texttt{0x40} &  Build parameter. \\
@@ -293,7 +297,7 @@ Offset & Register / field & Bits & Acc & Reset & Description \\
 \rowcolor{gray!12} \texttt{0x0CC} & \texttt{hb} & & & & The host heartbeat. With hb\_\allowbreak{}timeout set, the watchdog expires when no kick comes for that many cycles: every entry is disarmed and triggers stop until the next kick. \\
  & \quad \texttt{kick} & 0 & wo & \texttt{0} &  \\
  & \quad \texttt{expired} & 8 & ro & \texttt{0} &  \\
-\rowcolor{gray!12} \texttt{0x0D0} & \texttt{hb\_\allowbreak{}timeout} & 31:0 & rw & \texttt{0} & Watchdog timeout in cycles; 0 turns it off. \\
+\rowcolor{gray!12} \texttt{0x0D0} & \texttt{hb\_\allowbreak{}timeout} & 31:0 & rw & \texttt{0} & Watchdog timeout in cycles; 0 turns it off. A write restarts the count. \\
 \rowcolor{gray!12} \texttt{0x0D4} & \texttt{bucket\_\allowbreak{}period} & 31:0 & rw & \texttt{0x003A8A0D} & Each flow's token bucket gains a token every this many cycles; 0 turns it off. At reset, a token every 1/42 s, which with a burst of 8 keeps a flow at or under 50 orders in any second. \\
 \rowcolor{gray!12} \texttt{0x0D8} & \texttt{limits} & & & & Risk limits. \\
  & \quad \texttt{bucket\_\allowbreak{}burst} & 7:0 & rw & \texttt{8} & Tokens a flow's bucket holds. \\
@@ -306,6 +310,8 @@ Offset & Register / field & Bits & Acc & Reset & Description \\
 \rowcolor{gray!12} \texttt{0x0E4} & \texttt{outstanding\_\allowbreak{}cmd} & & & & The host reports orders of a flow done (filled, canceled or rejected). \\
  & \quad \texttt{flow} & 3:0 & wo & \texttt{0} &  \\
  & \quad \texttt{done} & 15:8 & wo & \texttt{0} &  \\
+\rowcolor{gray!12} \texttt{0x0E8} & \texttt{fire} & & & & The host fires an entry's order: the risk gates and BUSY as for a trigger, then the flow's header row and the entry's template, stamped by the flow stamper (docs/t2t.md). \\
+ & \quad \texttt{entry} & 5:0 & wo & \texttt{0} &  \\
 \rowcolor{gray!12} \texttt{0x180}\newline $+\,$\texttt{0x4}$\,i$, $i<16$ & \texttt{bucket\_\allowbreak{}level} & 7:0 & ro & \texttt{0} & Tokens in each flow's bucket. \\
 \rowcolor{gray!12} \texttt{0x1C0}\newline $+\,$\texttt{0x4}$\,i$, $i<16$ & \texttt{outstanding} & 7:0 & ro & \texttt{0} & Each flow's committed orders not yet reported done. \\
 \rowcolor{gray!12} \texttt{0x100}\newline $+\,$\texttt{0x4}$\,i$, $i<32$ & \texttt{count} & 31:0 & ro & \texttt{0} & Counters by reason (docs/t2t.md), running freely from reset. \\

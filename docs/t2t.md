@@ -138,7 +138,7 @@ For each message of a feed frame on the feed port, the block does the following:
    | `POISON_RATE` | the poison limiter is empty (this also raises `poison_limited`) |
    | `RULE_MISS` | confirmed mode only: a rule fails |
    | `BUSY` | the order port is still sending a hot frame, of any flow (one MAC sends one frame at a time) |
-   | `DEADLINE` | the ingress FCS verdict would come later than the order's last beat minus `deadline_margin` |
+   | `DEADLINE` | the ingress FCS verdict would come later than `deadline_margin` cycles before the last cycle the order can be poisoned in |
 
    Hard stops come first, then the entry's arming, the flow, the rate limits, the rules, and the
    line's timing last.
@@ -300,23 +300,39 @@ Time is in card cycles (8 bytes a cycle), counted from the ingress frame's first
 | Point in time | When |
 |---|---|
 | fire, speculative | 3 cycles after the beat with the Order Book ID's last byte |
-| fire, confirmed | 3 cycles after the beat with the last rule field's last byte |
+| fire, confirmed | 4 cycles after the beat with the last rule field's last byte |
 | order's preamble | 1 cycle after fire |
+| order's last chance to be poisoned (`poison_at`) | fire + ceil(length / 8) - 1: the emitter's last beat |
 | order's last beat | fire + 1 + the beat of the order's last FCS byte, counted from its preamble |
-| ingress FCS verdict | 2 cycles after the ingress frame's last beat |
+| ingress FCS verdict | 7 cycles after the ingress frame's last beat |
 
-- The 3 cycles to fire are the FIFO write, the synchroniser and the match register.
-- The ingress frame's end comes from its IPv4 Total Length, so it is known before the frame ends.
+- **Fire.** The 3 cycles are the FIFO write, the synchroniser and the match register. Confirmed
+  mode takes one more: the rules are read at the match and compared a cycle later, and a Trade
+  message's price can end in the same block as its Order Book ID.
+- **Verdict.** The first cycle in which a registered poison can use `eth_rx_fcs`'s verdict.
+  `fcs_valid` itself comes after the clock crossing, the deframer's register and the check's two:
+  counted from the beat of the last FCS byte, 5 or 6 for a frame starting in lane 0 and 6 for one
+  starting in lane 4 (`tb/l0_eth/test_eth_rx_ll.py`). The poison is registered, which adds one:
+  `tuser` runs through `line_mux` and the flow stamper into the MAC, and no combinational path
+  from the receive check joins it. The model has no start lane, so it takes 7. The ingress
+  frame's end comes from its IPv4 Total Length, so the figure is known before the frame ends.
+- **Poisoning.** The poison is `tuser` on the emitter's last beat, which it hands over
+  ceil(length / 8) - 1 cycles after it starts. That is 2 or 3 cycles before the order's last
+  beat on the line (`order_end`), which is what `BUSY` and the log record use.
+- **Margin.** A receive gearbox pause between the fire and the frame's end delays the verdict by
+  a cycle, and the model counts none. A transmit pause delays the emitter's last beat, which only
+  helps. A margin of 1 or more covers the receive pause in a frame short enough to pass the gate.
 
 In RTL the `DEADLINE` gate is `deadline_check` (`rtl/l5_t2t`), not yet wired into `t2t_top`. It
 takes the ingress frame's IPv4 Total Length, the fire cycle (which carries the send mode), the
 flow header row's length and `deadline_margin`. One cycle later it gives `late`, the model's
-`verdict + deadline_margin > order_end`, with that `verdict` and `order_end` for the log record.
-As in the model and `t2t_fire`, a header length above 240 bytes counts as 240.
+`verdict + deadline_margin > poison_at`, with that `verdict` and the `order_end` for the log
+record. As in the model and `t2t_fire`, a header length above 240 bytes counts as 240.
 
-These follow the trigger path in [latency_budget.md](latency_budget.md); the trigger RTL's tests
-are to confirm them. `sw/hal/test_mock_t2t.py` asserts the largest ingress frame that commits for
-a given order length and margin.
+The fire times follow the trigger path in [latency_budget.md](latency_budget.md); the trigger
+RTL's tests are to confirm them. The verdict and the emitter's last beat are measured on the MAC
+and the block (`tb/top/test_top_t2t.py`). `sw/hal/test_mock_t2t.py` asserts the largest ingress
+frame that commits for a given order length and margin.
 
 ## A host fire
 
@@ -442,7 +458,7 @@ them: a stop at once, an order's commit or poison on its last beat.
 | `reason` | the `Reason` of the log record |
 | `order` | the frame on the wire, stamped, without FCS; `None` when suppressed |
 | `busy_slack` | cycles from the previous order's last beat to this fire: `BUSY` at 0 or below |
-| `deadline_slack` | the order's last beat, less `deadline_margin`, less the verdict: `DEADLINE` below 0 |
+| `deadline_slack` | `poison_at`, less `deadline_margin`, less the verdict: `DEADLINE` below 0 |
 
 The slacks are set for a trigger that got as far as the `BUSY` gate (`None` otherwise). A host
 fire has no `deadline_slack`, and there is no `busy_slack` before the first order.

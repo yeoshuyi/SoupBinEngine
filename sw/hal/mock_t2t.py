@@ -48,10 +48,17 @@ from sw.hal.t2t import (
 )
 
 BYTES_PER_CYCLE = 8
-FIRE_DELAY = 3  # from the beat with the last needed byte to fire: FIFO write, synchroniser, match
+# from the beat with the Order Book ID's last byte to a speculative fire: FIFO write, synchroniser,
+# match register
+FIRE_DELAY = 3
+# from the beat with the last rule byte to a confirmed fire: one more, for the rules' compare
+CONFIRMED_DELAY = 4
 TX_START = 1  # from fire to the preamble block in the transmitted word
 PREAMBLE = 8
-VERDICT_DELAY = 2  # from the ingress frame's last beat to its FCS verdict
+# from the ingress frame's last beat to the first cycle a registered poison can use its FCS
+# verdict: the clock crossing, the deframer's register, the check's two and the poison's own, over
+# both start lanes
+VERDICT_DELAY = 7
 FCS = 4
 UDP_PAYLOAD_AT = 14 + 20 + 8  # IPv4 without options
 TCP_AT = 14 + 20  # the TCP header, after an IPv4 header without options
@@ -93,6 +100,12 @@ def order_end(fire: int, length: int) -> int:
     """The cycle of an order's last beat, on the same count as fire. A header row's length above
     MAX_FRAME counts as MAX_FRAME, the frame a whole template slot fills."""
     return fire + TX_START + beat(PREAMBLE + min(length, MAX_FRAME) + FCS - 1)
+
+
+def poison_at(fire: int, length: int) -> int:
+    """The cycle of the emitter's last beat for an order fired at `fire`: it starts in fire's cycle,
+    and its last beat is the latest that can still poison the frame."""
+    return fire + beat(min(length, MAX_FRAME) + BYTES_PER_CYCLE - 1) - 1
 
 
 @dataclass(frozen=True)
@@ -509,7 +522,7 @@ class MockT2t:
                 last = max(last, at + offset + size - 1)
         confirmed = bool(self._field("flow_mode", "confirmed", cam.flow))
         passes = rule.passes(side, quantity, price)
-        fire = beat(last if confirmed else obid_end - 1) + FIRE_DELAY
+        fire = beat(last) + CONFIRMED_DELAY if confirmed else beat(obid_end - 1) + FIRE_DELAY
         self._attempt(
             entry, cam, fire, Order(confirmed, passes, verdict, bad_fcs, frame[at], obid, seq, sof,
                                     price or 0, quantity or 0),
@@ -573,7 +586,7 @@ class MockT2t:
             Reason.RULE_MISS: lambda: order.confirmed and not order.passes,
             Reason.BUSY: lambda: now <= self.busy_until,
             Reason.DEADLINE: lambda: (
-                order.verdict + self._field("ctrl", "deadline_margin") > end
+                order.verdict + self._field("ctrl", "deadline_margin") > poison_at(fire, length)
                 if order.feed
                 else False
             ),

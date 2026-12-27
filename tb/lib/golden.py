@@ -25,9 +25,9 @@ from sw.apps.t2tsession.session import TOKEN
 from sw.flow.packet import ACK, FIN, PSH, RST, Segment, build_segment
 from sw.hal.flows import Flow, FlowTag
 from sw.hal.mock_nic import MockNic, SentFrame
-from sw.hal.mock_t2t import feed_packet
+from sw.hal.mock_t2t import feed_packet, poison_at
 from sw.hal.nic import Nic
-from sw.hal.t2t import LogRecord, Reason, T2t
+from sw.hal.t2t import LogRecord, Reason, T2t, Table
 from sw.pktio import pcap
 from sw.pktio.profile import ORDER_PORT, Profile, apply_port_roles
 from sw.proto import soupbintcp
@@ -373,7 +373,8 @@ class _Run:
         if not record.msg_type:  # a host fire has no deadline
             return busy, None
         margin = self.image.rules.globals.deadline_margin
-        return busy, record.order_end - record.verdict - margin
+        length = self.block.banks[self.block.active][Table.HEADERS][record.flow][12]
+        return busy, poison_at(record.fire, length) - record.verdict - margin
 
     def _decision(self, record: LogRecord, sent: int | None, before: int) -> Decision:
         msg = None

@@ -690,7 +690,7 @@ In this design \sig{tuser} on the last beat of a transmit frame means poison, an
 Why do this rather than not send the frame?
 A frame that has started on the wire cannot be recalled, and the start of an order has to leave before everything is known.
 The hot path fires an order when its trigger matches, before the ingress frame's FCS has been checked.
-The verdict arrives 2 cycles after the ingress frame's last beat, and the poison decision is made on the order's last beat (\file{docs/latency_budget.md}).
+The verdict arrives 2 cycles after the last beat of the aligned stream, and the poison decision is made on the order's last beat (\file{docs/latency_budget.md}).
 A bad FCS makes the exchange's MAC drop the order before TCP sees it, so the order never took effect.
 The \texttt{tuser} bit costs no cycle, because it rides on the last beat that was going out anyway.
 Poisoning has a second use in the flow stamper (\cref{ch:t2t}), which poisons a frame whose 4-tuple does not belong to its flow, so the exchange drops it and the flow does not advance.

@@ -496,8 +496,8 @@ If a check fails, the transmit MAC replaces the FCS with a bad value (\emph{pois
 Sequence numbers, order tokens and credits advance only for frames that commit.
 
 The risk is the ingress frame's own FCS.
-A committed order must not leave before that FCS has been checked, so the verdict arrives two cycles after the ingress frame's last beat and the poison decision is made on the order's last beat.
-With a 171-byte order, an ingress frame of up to 229 bytes including FCS gets its verdict in time (\file{docs/latency\_budget.md}, \texttt{ELIGIBLE\_INGRESS\_BYTES} in the harness).
+A committed order must not leave before that FCS has been checked: the trading block's registered poison can first use the verdict 7 cycles after the beat with the ingress frame's last FCS byte, and the poison decision is made on the order's last beat as the emitter hands it on.
+With a 171-byte order in speculative mode, an ingress frame of up to 224 bytes including FCS passes the deadline gate with no margin, and up to 208 bytes with the default margin of 2 cycles, for a message first in its packet (\file{docs/latency\_budget.md}).
 Each cycle saved on the trigger path shrinks that limit by eight bytes.
 
 \subsection{Everything else goes through the host}

@@ -110,20 +110,21 @@ scenarios:
       credits: [4]
 
   # The deadline at its boundary, from the timing table of docs/t2t.md. One Add Order makes a
-  # 109-byte frame: the verdict comes at beat(109 + 4 - 1) + 2 = 16. Its Order Book ID ends at byte
-  # 80 (fire at beat(80) + 3 = 13) and its price at byte 97 (confirmed: fire at 15). The 171-byte
-  # order's last beat is fire + 1 + beat(8 + 171 + 4 - 1) = fire + 23. So speculative mode has 20
-  # cycles to spare and confirmed mode 22: that margin is met, and one more cycle is not.
+  # 109-byte frame: the verdict comes at beat(109 + 4 - 1) + 7 = 21. Its Order Book ID ends at byte
+  # 80 (fire at beat(80) + 3 = 13) and its price at byte 97 (confirmed: fire at beat(97) + 4 = 16).
+  # The 171-byte order's last beat can still be poisoned at fire + ceil(171 / 8) - 1 = fire + 21.
+  # So speculative mode has 34 - 21 = 13 cycles to spare and confirmed mode 37 - 21 = 16: that
+  # margin is met, and one more cycle is not.
   - name: deadline_in_time
     tier: T0
-    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 20}, rules: [*book7]}
+    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 13}, rules: [*book7]}
     stream:
       - {add: {}}
     expect:
       reasons: [COMMITTED]
   - name: deadline_one_cycle_late
     tier: T0
-    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 21}, rules: [*book7]}
+    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 14}, rules: [*book7]}
     stream:
       - {add: {}}
     expect:
@@ -133,7 +134,7 @@ scenarios:
     tier: T0
     image:
       flows: [*flow0]
-      globals: {arm_all: true, deadline_margin: 22}
+      globals: {arm_all: true, deadline_margin: 16}
       rules: [{<<: *book7, mode: confirmed}]
     stream:
       - {add: {}}
@@ -143,7 +144,7 @@ scenarios:
     tier: T0
     image:
       flows: [*flow0]
-      globals: {arm_all: true, deadline_margin: 23}
+      globals: {arm_all: true, deadline_margin: 17}
       rules: [{<<: *book7, mode: confirmed}]
     stream:
       - {add: {}}
@@ -462,8 +463,9 @@ scenarios:
       events: {DISARM_STATE: 1}
 
   # Packets as the feed packs them, back to back. The opening packet's Add Orders come before the
-  # arm (NO_CREDIT). After it, one that meets an order still going out is BUSY, one with more of
-  # its frame to come than an order takes to send is DEADLINE, and the rest commit.
+  # arm (NO_CREDIT). After it, one that meets an order still going out is BUSY, one whose frame's
+  # verdict would come after the order's last beat can be poisoned is DEADLINE, and the rest
+  # commit.
   - name: synth_packed
     tier: T0
     image:

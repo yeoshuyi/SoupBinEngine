@@ -1117,7 +1117,7 @@ The card's clock is 161.13~MHz, so a cycle is about 6.2~ns.
 Global & Default & Meaning \\
 \midrule
 \texttt{arm\_all} & false & Master switch. While clear, no trigger fires (gate \texttt{DISARMED}). \\
-\texttt{deadline\_margin} & 2 cycles & A fire is refused if the ingress FCS verdict would arrive later than the order frame's last beat minus this margin. \\
+\texttt{deadline\_margin} & 2 cycles & A fire is refused if the ingress FCS verdict would arrive later than this margin before the last cycle the order can be poisoned in. \\
 \texttt{hb\_timeout} & 0 (off) & The watchdog, in cycles. The runtime must kick at least this often, or every entry disarms. \\
 \texttt{bucket\_period} & 0 (off) & Cycles per token of a flow's token bucket. \\
 \texttt{bucket\_burst} & 8 & Capacity of the bucket. \\

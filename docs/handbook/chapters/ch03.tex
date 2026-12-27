@@ -599,10 +599,10 @@ This is cut-through, and its consequences are the main design rule for everythin
 \item The check is enforced on the transmit side.
   The order is sent as a frame whose last beat has \sig{tuser} set to poison it: the transmitter replaces the FCS by its inverted value, so the far end drops the frame.
   The poison decision is made on the order's last beat.
-\item The verdict arrives 2 cycles after the ingress frame's last beat.
-  \file{docs/latency\_\allowbreak{}budget.md} gives the consequence: with a 171-byte order, ingress frames of up to \textbf{229 bytes including FCS} get their verdict in time.
+\item The verdict arrives 2 cycles after the last beat of the aligned stream, which is at most 6 cycles after the beat with the last FCS byte as the trading block counts from the line; its registered poison uses it a cycle later.
+  \file{docs/latency\_\allowbreak{}budget.md} gives the consequence: with a 171-byte order in speculative mode, ingress frames of up to \textbf{224 bytes including FCS} get their verdict in time with no margin.
   Every cycle saved on the trigger path moves the order's end earlier and shrinks this limit by 8 bytes.
-  A test asserts the limit.
+  A test asserts the verdict's place.
 \item Store-and-forward consumers use \module{eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs}, where \sig{tuser} on the last beat carries the verdict, and they discard a frame with \sig{tuser} set.
 \end{itemize}
 

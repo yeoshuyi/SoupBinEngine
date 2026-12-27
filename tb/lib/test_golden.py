@@ -144,8 +144,9 @@ def check_synthetic(scenario: Scenario, result: golden.Result) -> None:
 
 def check_packed(scenario: Scenario, result: golden.Result, seen: list[tuple[int, bytes]]) -> None:
     """Every outcome of the packed feed from the timing table of docs/t2t.md alone: frames back to
-    back, fire 3 cycles after the Order Book ID's last byte, the order's last beat and the FCS
-    verdict counted from the frame's first."""
+    back, fire 3 cycles after the Order Book ID's last byte, the FCS verdict 7 after the frame's
+    last, the order's poisonable last beat ceil(length / 8) - 1 after fire and its last on the line
+    1 + beat(8 + length + 4 - 1) after it."""
     assert scenario.feed is not None
     margin = scenario.image.rules.globals.deadline_margin
     length = next(len(d.order) for d in result.decisions if d.order is not None)
@@ -155,12 +156,13 @@ def check_packed(scenario: Scenario, result: golden.Result, seen: list[tuple[int
     sof, busy_until = 0, -1
     for _, packet in scenario.feed.sent:
         size = len(frame(packet, scenario.image.feed).data)
-        verdict = (size + 4 - 1) // 8 + 2
+        verdict = (size + 4 - 1) // 8 + 7
         at = 14 + 20 + 8 + 20  # the first message block
         for i, m in enumerate(packet.messages):
             seq = packet.sequence + i
             fire = (at + 2 + 17 - 1) // 8 + 3
             order_end = fire + 1 + (8 + length + 4 - 1) // 8
+            poisonable = fire + (length + 7) // 8 - 1
             at += 2 + len(m)
             if seq not in triggers:
                 continue
@@ -168,7 +170,7 @@ def check_packed(scenario: Scenario, result: golden.Result, seen: list[tuple[int
                 want[seq] = Reason.NO_CREDIT
             elif sof + fire <= busy_until:
                 want[seq] = Reason.BUSY
-            elif verdict + margin > order_end:
+            elif verdict + margin > poisonable:
                 want[seq] = Reason.DEADLINE
             else:
                 want[seq], busy_until = Reason.COMMITTED, sof + order_end
@@ -361,14 +363,16 @@ def test_decisions_give_their_distance_from_the_timing_boundaries() -> None:
     busy, committed, fired = result.decisions
     assert committed.order is not None
     send = 1 + (8 + len(committed.order) + 4 - 1) // 8  # fire to the order's last beat
-    verdict = (len(one.data) + 4 - 1) // 8 + 2
+    poisonable = (len(committed.order) + 7) // 8 - 1  # fire to the emitter's last beat
+    verdict = (len(one.data) + 4 - 1) // 8 + 7
     price_at = 14 + 20 + 8 + 20 + 2 + 30 + 4 - 1  # the last byte of the first price
-    first, second = (price_at // 8 + 3, (price_at + 2 + len(add)) // 8 + 3)
-    assert (committed.busy_slack, committed.deadline_slack) == (None, first + send - verdict - 3)
+    first, second = (price_at // 8 + 4, (price_at + 2 + len(add)) // 8 + 4)
+    slack = first + poisonable - verdict - 3
+    assert (committed.busy_slack, committed.deadline_slack) == (None, slack)
     assert busy.reason is Reason.BUSY
     assert (busy.busy_slack, busy.deadline_slack) == (
         second - (first + send),
-        second + send - verdict - 3,
+        second + poisonable - verdict - 3,
     )
     line = -(-(len(one.data) + 24) // 8)
     assert (fired.busy_slack, fired.deadline_slack) == (line + 100 - (first + send), None)

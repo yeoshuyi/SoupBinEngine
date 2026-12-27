@@ -760,7 +760,7 @@ The block has its own window of the card's address map: \qty{128}{KB} at \hex{12
 Its 512-byte register block (\file{csr/t2t.yaml}, \reg{id} \hex{54325431}, ASCII ``T2T1'') repeats through the window.
 \Cref{fig:t2t-e2e} shows where the block sits between the feed and the order port.
 In RTL, \module{t2t\_top} (\file{rtl/l5\_t2t}) holds the registers, the tables, the risk controls, the host fire, the order emitter and the log, and its test checks it against the card model through the driver.
-The CAM's compare inputs and the rules' read port are tied off, \reg{mold\_next} reads 0, and \reg{ctrl.deadline\_margin} and \reg{flow\_mode} are only held and read back: they belong to the feed trigger, which is not built.
+The CAM's compare inputs are tied off and the rules' whole-row read and type masks are left open, \reg{mold\_next} reads 0, and \reg{ctrl.deadline\_margin} and \reg{flow\_mode} are only held and read back: they belong to the feed trigger, which is not built.
 In simulation the host can ask the block to send an order (\cref{sec:t2t-fire}).
 
 \subsection{What it does}
@@ -785,7 +785,8 @@ The whole block runs in the line clock, so the window crosses into it through on
 \toprule
 Module & Role & Latency and size \\
 \midrule
-\module{t2t\_tables} & the table port: CAM, rules, templates, header rows (\module{t2t\_hdr\_regs}), log read & a command takes 1 to 22 cycles; a swap also waits for the frame in flight \\
+\module{t2t\_tables} & the table port: CAM, rules (\module{t2t\_rule\_tbl}), templates, header rows (\module{t2t\_hdr\_regs}), log read & a command takes 1 to 22 cycles (address and data commands at the CAM and rules take at most 3); a swap also waits for the frame in flight \\
+\module{t2t\_rule\_tbl} & the rules in two banks of distributed RAM; the matched entry's whole row, and every entry's type and side masks in flip-flops & the row in the same cycle as the entry it is given; 1.0k LUTRAM, 0.9k flip-flops at 64 entries \\
 \module{t2t\_risk} & KILL, watchdog, buckets, poison limiter, outstanding counts, credits, auto-disarm, risk gate & decision from the cycle before; 2.2k flip-flops, 6.4k LUTs at 64 entries and 16 flows \\
 \module{t2t\_fire} & the host fire: gates, \texttt{BUSY}, commit or poison & \sig{go} 1 cycle after the write; about 110 flip-flops \\
 \module{t2t\_emit} & streams the header row, then the template slot & beat 0 and \sig{tstart} in \sig{go}'s cycle (combinational), \sig{tstart} held until \sig{hot\_tx\_started}, then a beat a cycle; about 160 flip-flops, 290 LUTs \\
@@ -796,7 +797,7 @@ Module & Role & Latency and size \\
 \end{table}
 
 The tables of the lower layers are general parts.
-\module{obid\_cam} is the CAM (\cref{sec:t2t-trigger-steps}), and \module{lut\_banked} is a double-banked table with one \module{ram\_sdp} per bank, both in the datapath clock so that a table may sit in UltraRAM.
+\module{obid\_cam} is the CAM (\cref{sec:t2t-trigger-steps}), and \module{lut\_banked}, which holds the templates, is a double-banked table with one \module{ram\_sdp} per bank, both in the datapath clock so that a table may sit in UltraRAM.
 
 \paragraph{Crossing into the line clock.}
 \module{axil\_cdc} (\file{rtl/l3\_infra}) takes one AXI4-Lite transaction at a time across two unrelated clocks.

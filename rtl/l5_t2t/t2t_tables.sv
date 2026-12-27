@@ -15,27 +15,28 @@
 // dst_hold).
 //
 // Layouts: a CAM row is two words, of which word 1 keeps only valid, flow and slot (the other bits
-// read 0). A rule row is 8 words at {row, word} of one RAM. A template slot is 48 words split over
+// read 0). A rule row is 8 words in t2t_rule_tbl. A template slot is 48 words split over
 // two RAMs: word 2k goes to the even one and word 2k+1 to the odd one, both at {slot, k} (32
 // places a slot, 24 used), so beat k of a slot is one read at {slot, k} with word 2k in the low
-// half. The hot path's read ports are rule_rd_* and tpl_rd_* (they read the live bank); a host
-// read of the live rules or templates waits for a cycle with that port's rd_en low. The log RAM is
-// outside: log_rd_data must follow log_rd_en by one cycle.
+// half. The hot path's template read port is tpl_rd_* (it reads the live bank); a host read of the
+// live templates waits for a cycle with rd_en low. rule_row is the live rule row of the CAM's
+// hit_idx, in the same cycle as the hit, and rule_masks every live entry's type and side masks
+// (t2t_rule_tbl). The log RAM is outside: log_rd_data must follow log_rd_en by one cycle.
 //
 // Parameters : N (CAM entries, up to 64), SLOTS (templates, up to 64), F (flows, up to 16),
 //              LOG_RECORDS (log ring size); all powers of two but F
-// Latency    : rule_rd_data and tpl_rd_data 1 cycle after their rd_en. busy, counted from the
-//              cycle of the command's strobe up to the last cycle it is high:
-//                tbl_addr       3 to the CAM, headers or log; 12 to rules or templates; 2 outside
-//                tbl_wdata      3 to the CAM or headers; 21 to rules or templates; 1 dropped;
+// Latency    : tpl_rd_data 1 cycle after its rd_en; rule_row 0 cycles after the hit. busy,
+//              counted from the cycle of the command's strobe up to the last cycle it is high:
+//                tbl_addr       3 to the CAM, rules, headers or log; 12 to templates; 2 outside
+//                tbl_wdata      3 to the CAM, rules or headers; 21 to templates; 1 dropped;
 //                               if the cursor then lies outside, 2 and 11
-//                swap           13 with the cursor at the CAM, headers or log; 22 at rules or
+//                swap           13 with the cursor at the CAM, rules, headers or log; 22 at
 //                               templates; 12 outside; plus the wait for swap_ok
 //                after reset    2
-//              (a fetch from the live rules or templates also waits for its free cycle)
+//              (a fetch from the live templates also waits for its free cycle)
 // Back-press.: busy
-// Resources  : obid_cam, t2t_hdr_regs and three lut_banked (W 32): 2 x (8 N + 64 SLOTS) x 32 bits
-//              of block RAM
+// Resources  : obid_cam, t2t_hdr_regs, t2t_rule_tbl and two lut_banked (W 32): 2 x 64 SLOTS x
+//              32 bits of block RAM
 
 `default_nettype none
 
@@ -47,7 +48,6 @@ module t2t_tables #(
     localparam int unsigned IW  = $clog2(N),
     localparam int unsigned FW  = F > 1 ? $clog2(F) : 1,
     localparam int unsigned LW  = $clog2(LOG_RECORDS),
-    localparam int unsigned RAW = $clog2(8 * N),
     localparam int unsigned TAW = $clog2(32 * SLOTS)
 ) (
     input  wire                 clk,
@@ -93,10 +93,11 @@ module t2t_tables #(
     output logic [N-1:0][3:0]   live_flow,
     output logic [N-1:0][5:0]   live_slot,
 
-    // rules and templates, live bank
-    input  wire                 rule_rd_en,
-    input  wire  [RAW-1:0]      rule_rd_addr,  // {row, word}
-    output logic [31:0]         rule_rd_data,
+    // the live rules (t2t_rule_tbl)
+    output logic [7:0][31:0]    rule_row,      // of hit_idx
+    output logic [N-1:0][6:0]   rule_masks,    // {side mask, type mask} of every entry
+
+    // templates, live bank
     input  wire                 tpl_rd_en,
     input  wire  [TAW-1:0]      tpl_rd_addr,   // {slot, beat}
     output logic [63:0]         tpl_rd_data,
@@ -176,10 +177,9 @@ module t2t_tables #(
     wire at_tpl     = tbl_cursor_table == TBL_TEMPLATES;
     wire at_headers = tbl_cursor_table == TBL_HEADERS;
     wire at_tpl_odd = at_tpl && tbl_cursor_word[0];
-    wire at_luts    = at_rules || at_tpl;
 
-    logic        rules_busy, even_busy, odd_busy;
-    wire         luts_busy = rules_busy || even_busy || odd_busy;
+    logic        even_busy, odd_busy;
+    wire         luts_busy = even_busy || odd_busy;
     logic [31:0] cam_rdata, rules_rdata, even_rdata, odd_rdata, hdr_rdata;
 
     logic [31:0] fetched;
@@ -206,7 +206,7 @@ module t2t_tables #(
                 end
                 if (do_write) begin
                     if (tbl_cursor_autoinc) tbl_cursor_word <= tbl_cursor_word + 8'd1;
-                    state <= at_luts ? S_WAIT_LUTS : S_FETCH;
+                    state <= at_tpl ? S_WAIT_LUTS : S_FETCH;
                 end
                 if (do_swap) begin
                     arm_count <= 3'd1;
@@ -269,16 +269,15 @@ module t2t_tables #(
                       : tbl_cursor_from_active ? OP_READ_LIVE : OP_READ_SHADOW;
     wire lut_go = do_write || do_read;
 
-    wire [RAW-1:0] rules_addr = {tbl_cursor_row[IW-1:0], tbl_cursor_word[2:0]};
-    wire [TAW-1:0] tpl_addr   = {tbl_cursor_row[TAW-6:0], tbl_cursor_word[5:1]};
-
-    lut_banked #(.W(32), .DEPTH(8 * N)) u_rules (
-        .clk, .rst, .rd_en(rule_rd_en), .rd_addr(rule_rd_addr), .rd_data(rule_rd_data),
-        .swap_ok(swap_now), .live(), .swapped(),
-        .h_clk(clk), .h_rst(rst), .h_go(do_swap || (lut_go && at_rules)), .h_op(lut_op),
-        .h_addr(rules_addr), .h_wdata(tbl_wdata), .h_busy(rules_busy), .h_rdata(rules_rdata),
-        .h_live(), .h_lost()
+    t2t_rule_tbl #(.N(N)) u_rules (
+        .clk, .rst,
+        .h_wr(do_write && at_rules), .h_row(tbl_cursor_row[IW-1:0]),
+        .h_word(tbl_cursor_word[2:0]), .h_wdata(tbl_wdata), .h_rd(do_read && at_rules),
+        .h_rd_live(tbl_cursor_from_active), .h_rdata(rules_rdata), .swap(swap_now), .live(),
+        .hit_idx, .rule_row, .masks(rule_masks)
     );
+
+    wire [TAW-1:0] tpl_addr = {tbl_cursor_row[TAW-6:0], tbl_cursor_word[5:1]};
 
     lut_banked #(.W(32), .DEPTH(32 * SLOTS)) u_tpl_even (
         .clk, .rst, .rd_en(tpl_rd_en), .rd_addr(tpl_rd_addr), .rd_data(tpl_rd_data[31:0]),

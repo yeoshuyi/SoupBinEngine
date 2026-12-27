@@ -57,7 +57,7 @@ class Port:
             getattr(dut, name).value = 0
         for name in ("tbl_addr_from_active", "tbl_wdata", "in_mask", "in_word", "take"):
             getattr(dut, name).value = 0
-        for name in ("rule_rd_en", "rule_rd_addr", "tpl_rd_en", "tpl_rd_addr", "hdr_sel"):
+        for name in ("tpl_rd_en", "tpl_rd_addr", "hdr_sel"):
             getattr(dut, name).value = 0
         dut.log_rd_data.value = 0
         dut.swap_ok.value = 1
@@ -234,27 +234,35 @@ async def check_hot_side(port: Port, rng: random.Random) -> None:
         dut.hdr_sel.value = f
         await FallingEdge(dut.clk)
         assert int(dut.hdr_head.value) == sum(w << 32 * i for i, w in enumerate(header[:12]))
+    assert int(dut.rule_masks.value) == masks_of(bank[Table.RULES])
     for row in (0, 63):
-        for at, want in enumerate(bank[Table.RULES][row]):
-            dut.rule_rd_en.value, dut.rule_rd_addr.value = 1, row * 8 + at
-            await FallingEdge(dut.clk)
-            assert int(dut.rule_rd_data.value) == want
         template = bank[Table.TEMPLATES][row]
         for beat in range(24):
             dut.tpl_rd_en.value, dut.tpl_rd_addr.value = 1, row * 32 + beat
             await FallingEdge(dut.clk)
             assert int(dut.tpl_rd_data.value) == template[2 * beat] | template[2 * beat + 1] << 32
-    dut.rule_rd_en.value = dut.tpl_rd_en.value = 0
+    dut.tpl_rd_en.value = 0
 
-    row = next(i for i, e in enumerate(cam) if e[1] >> 31)
-    dut.take.value = 1 << row
-    for mask, value, first, last in chunks(cam[row][0], rng):
-        dut.in_valid.value, dut.in_mask.value, dut.in_word.value = 1, mask, value
-        dut.in_first.value, dut.in_last.value = int(first), int(last)
-        await FallingEdge(dut.clk)
-    dut.in_valid.value = dut.in_first.value = dut.in_last.value = 0
-    assert int(dut.hit.value) and int(dut.hit_idx.value) == row
-    assert int(dut.hit_slot.value) == cam[row][1] & 63
+    armed = [i for i, e in enumerate(cam) if e[1] >> 31]
+    assert armed
+    for row in armed:
+        dut.take.value = 1 << row
+        for mask, value, first, last in chunks(cam[row][0], rng):
+            dut.in_valid.value, dut.in_mask.value, dut.in_word.value = 1, mask, value
+            dut.in_first.value, dut.in_last.value = int(first), int(last)
+            await FallingEdge(dut.clk)
+        dut.in_valid.value = dut.in_first.value = dut.in_last.value = 0
+        assert int(dut.hit.value) and int(dut.hit_idx.value) == row
+        assert int(dut.hit_slot.value) == cam[row][1] & 63
+        assert int(dut.rule_row.value) == row_of(bank[Table.RULES][row])  # in the hit's cycle
+
+
+def row_of(words: list[int]) -> int:
+    return sum(w << 32 * i for i, w in enumerate(words))
+
+
+def masks_of(rules: list[list[int]]) -> int:
+    return sum((w[0] & 0x1F | (w[0] >> 8 & 3) << 5) << 7 * i for i, w in enumerate(rules))
 
 
 @cocotb.test()
@@ -281,30 +289,32 @@ async def a_swap_waits_for_swap_ok_and_flips_every_table_at_once(dut: Any) -> No
             bank[t][0] for t in (Table.RULES, Table.TEMPLATES, Table.HEADERS)
         )
         valid = sum((e[1] >> 31) << row for row, e in enumerate(bank[Table.CAM]))
-        return [valid, rules[0], template[0] | template[1] << 32, header[12], header[0]]
+        pair = template[0] | template[1] << 32
+        masks = masks_of(bank[Table.RULES])
+        return [valid, row_of(rules), pair, masks, header[12], header[0]]
 
     async def hot() -> list[int]:
-        dut.tpl_rd_en.value, dut.rule_rd_en.value = 1, 1
+        dut.tpl_rd_en.value = 1
         await FallingEdge(dut.clk)
-        signals = (dut.live_valid, dut.rule_rd_data, dut.tpl_rd_data)
+        signals = (dut.live_valid, dut.rule_row, dut.tpl_rd_data, dut.rule_masks)
         length = int(dut.hdr_len.value) & 0xFFFFFFFF
         head = int(dut.hdr_head.value) & 0xFFFFFFFF
         return [*(int(s.value) for s in signals), length, head]
 
-    dut.rule_rd_addr.value = dut.tpl_rd_addr.value = dut.hdr_sel.value = 0
+    dut.tpl_rd_addr.value = dut.hdr_sel.value = 0
     dut.swap_ok.value = 0
     before = live()
     assert await hot() == before
-    dut.tpl_rd_en.value = dut.rule_rd_en.value = 0
+    dut.tpl_rd_en.value = 0
     port.ask_swap()
     after = live()
-    assert all(a != b for a, b in zip(after[:3], before[:3], strict=True))
+    assert all(a != b for a, b in zip(after[:4], before[:4], strict=True))
     await port.strobe("bank_wr")
     for _ in range(60):
         await FallingEdge(dut.clk)
         assert int(dut.busy.value) and int(dut.active.value) != port.model.active
     assert await hot() == before
-    dut.tpl_rd_en.value = dut.rule_rd_en.value = 0
+    dut.tpl_rd_en.value = 0
     dut.swap_ok.value = 1
     await FallingEdge(dut.clk)
     dut.swap_ok.value = 0  # one cycle is enough
@@ -314,7 +324,7 @@ async def a_swap_waits_for_swap_ok_and_flips_every_table_at_once(dut: Any) -> No
     for _ in range(40):
         await FallingEdge(dut.clk)
         assert int(dut.busy.value)
-    dut.tpl_rd_en.value = dut.rule_rd_en.value = 0
+    dut.tpl_rd_en.value = 0
     await port.idle()
     await port.read()
     port.check()
@@ -324,7 +334,7 @@ async def a_swap_waits_for_swap_ok_and_flips_every_table_at_once(dut: Any) -> No
 async def busy_lasts_the_stated_cycles(dut: Any) -> None:
     port = Port(dut)
     await port.start()
-    short, long = (Table.CAM, Table.HEADERS), (Table.RULES, Table.TEMPLATES)
+    short, long = (Table.CAM, Table.RULES, Table.HEADERS), (Table.TEMPLATES,)
     for table in (*short, *long, Table.LOG):
         assert await port.address(table, 0, 0) == (12 if table in long else 3)
     assert await port.address(5, 0, 0) == 2

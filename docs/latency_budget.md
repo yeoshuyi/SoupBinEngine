@@ -51,7 +51,8 @@ a quiet line its start block leaves 1 cycle after the fire decision (`docs/t2t.m
 Compared with the BSP path, the changes are:
 - the descrambler has no register of its own;
 - there is no XGMII decode, no hold-for-FCS and no FCS-delay stages on receive;
-- there is no table read after the match;
+- no table read after the match costs a cycle: the flow and template slot come from the CAM's
+  registers, and the rule row is read from distributed RAM in the same cycle (`t2t_rule_tbl`);
 - the preamble block goes out the same cycle `fire` is decided;
 - one register stands between a transmit beat and the gearbox.
 

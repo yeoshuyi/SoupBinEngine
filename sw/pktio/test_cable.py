@@ -10,6 +10,7 @@ from sw.flow.tcp import Counter, Endpoint, TcpClient
 from sw.hal.flows import CtrFormat
 from sw.pktio.cable import Direction
 from sw.pktio.feed import FeedCopy
+from sw.pktio.loss import Drop, Drops, tcp_payload_has
 from sw.pktio.profile import Profile
 from sw.proto import ouch, soupbintcp
 from sw.proto.model import Value
@@ -161,3 +162,33 @@ def test_a_restarted_host_reconnects_from_the_same_port_and_frames_are_padded() 
     again = connected(lab)  # a new client, a new ISN, the same 4-tuple
     assert again.state.value == "established" and lab.exchange.stats.logins == 2
     assert all(len(c.frame) >= 60 for c in lab.captured if c.direction is Direction.TO_CARD)
+
+
+def test_the_drop_hook_loses_frames_from_the_card_and_counts_them() -> None:
+    lab = new_lab()
+    offered: list[tuple[Direction, bytes]] = []
+
+    def drop(direction: Direction, data: bytes) -> bool:
+        offered.append((direction, data))
+        return True
+
+    lab.cable.drop = drop
+    sent = EXCHANGE_MAC + bytes(PROFILE.card_mac) + b"\x88\xb5" + bytes(46)
+    lab.nic.send(0, [sent])
+    lab.nic.send(0, [sent], poison=True)  # lost anyway: not offered to the hook
+    lab.cable.pump()
+    assert offered == [(Direction.FROM_CARD, sent)] and lab.stack.stats.frames_in == 0
+    assert (lab.cable.stats.dropped, lab.cable.stats.from_card) == (1, 0)
+    assert lab.cable.stats.rx_crc_errors == 1
+    assert [(c.bad_fcs, c.dropped) for c in lab.captured] == [(False, True), (True, False)]
+
+
+def test_a_dropped_syn_ack_is_recovered_by_the_clients_resend() -> None:
+    lab = new_lab()
+    drops = Drops([Drop(Direction.TO_CARD, tcp_payload_has(b""))])  # the first TCP segment
+    lab.cable.drop = drops
+    client = connected(lab)
+    assert client.state.value == "established" and lab.cable.stats.dropped == 1
+    ((direction, _),) = drops.dropped
+    (lost,) = [c for c in lab.captured if c.dropped]
+    assert direction is Direction.TO_CARD and lost.direction is Direction.TO_CARD

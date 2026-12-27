@@ -85,6 +85,20 @@ def test_untagged_and_host_owned_frames_pass_untouched() -> None:
     assert nic.flows().read(0, Field.SEQ) == FLOW.seq
 
 
+def test_a_resent_ring_copy_passes_untouched_and_commits_nothing() -> None:
+    mock, nic = card()
+    zero = order(bytes(14))
+    nic.send(0, [frame(0, 0, 0, zero)] * 2, tags=[FlowTag(0, True)] * 2)
+    nic.receive(1)
+    head, kept = nic.retx_frames()
+    state = [nic.flows().read(0, f) for f in (Field.SEQ, Field.IP_ID, Field.CTR)]
+    older = kept[0].data
+    nic.send(0, [older])  # no tag: stamp=False
+    assert [(f.data, f.bad) for f in nic.receive(1)] == [(older, False)]
+    assert [nic.flows().read(0, f) for f in (Field.SEQ, Field.IP_ID, Field.CTR)] == state
+    assert mock.flow_table.retx.head == head == 2
+
+
 def test_hot_frames_advance_their_flow_unless_poisoned() -> None:
     mock, nic = card()
     rng = random.Random(1)

@@ -57,8 +57,9 @@ in time. Instead every frame carries a tag: from the hot input, already stamped 
 stamped, counter, flow. The host sets it through its ring, and the hot path on its inputs. The
 flow's state is read at the frame's first beat.
 
-**Host frames on a flow the card owns** get the IP ID, SEQ, ACK and, with the counter flag, the
-Order Token written in as they pass. Both checksums are fixed by adding the new values' words. The
+**Host frames tagged for stamping on a flow the card owns** get the IP ID, SEQ, ACK and, with the
+counter flag, the Order Token written in as they pass (an untagged one passes untouched; see
+Resending). Both checksums are fixed by adding the new values' words. The
 contract, as for a template, is that the host leaves those fields zero and computes its checksums
 that way.
 
@@ -93,12 +94,15 @@ beat; the TCP checksum doesn't pass until beat 6.
   change nothing);
 - poisoned and cut frames;
 - frames of flows the host owns;
+- resends of frames that went out earlier, with neither the stamp nor the hot bit;
 - frames with one wrong field each: a stranger's 4-tuple, real IP options, an IHL of 6 alone, a TCP
   data offset of 6 alone, the wrong message type.
 
 Every frame out must equal scapy's build with the expected values, poisoned exactly when it should
 be. Every flow's SEQ, IP ID and token must end as the model's. The frames that went out whole must
-carry SEQ without a gap and tokens that only go up.
+carry SEQ without a gap and tokens that only go up. The flow table must hear of the stamped and hot
+frames of the card's flows and of no others, so a stamper that tracks every frame of an owned flow
+fails the test.
 
 ## On the order port
 
@@ -171,14 +175,20 @@ segment, the host can resend it as sent, even a frame only the card built.
   `Nic.retx_frames(since)` gives the frames written after the first `since`, oldest first: at
   most the newest 127, because the card may be writing the slot after them during the read.
 
+#### Resending
+
+To resend, the host takes the ring's stamped copy and sends it as an untagged frame. The stamper
+passes it as it is: the flow's SEQ, IP ID and counter do not move, and the ring keeps no second
+copy.
+
 ### One rule for the hot path
 
 A pre-stamped hot frame takes its numbers from the flow's state when it fires. If a host frame of
 the same flow is ahead of it in the mux and reaches the wire whole, that frame advances the flow
 after the hot frame was stamped. The two frames would then carry the same SEQ. So the hot path fires
 on a flow only while the host has no frame of that flow queued, which is the normal case: once a
-flow is the card's, the host sends on it only through the card's stamp. The test keeps to this rule
-too.
+flow is the card's, the host sends on it only through the card's stamp. The one exception is a
+resend of a ring copy, which advances nothing when it goes out. The test keeps to this rule too.
 
 ### Tests
 

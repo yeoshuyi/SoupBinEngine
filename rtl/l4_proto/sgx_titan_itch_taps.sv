@@ -29,7 +29,7 @@
 //              price ends 33 bytes in, at least 4 beats after its type byte, so only short
 //              messages wait for the 3.
 // Back-press.: none; s_axis_tvalid may have gaps
-// Resources  : msg_framer, msg_head, three byte_tap_msg of TAP_N fields (11,902 LUTs, 1,602 FFs)
+// Resources  : msg_framer, msg_head, three byte_tap_msg of TAP_N fields (12,782 LUTs, 1,586 FFs)
 
 `default_nettype none
 

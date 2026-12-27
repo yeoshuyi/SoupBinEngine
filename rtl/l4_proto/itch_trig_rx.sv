@@ -32,14 +32,15 @@
 //              mold_valid for a gap or duplicate at the first message is at t0 + 9 (lane 0) or
 //              t0 + 10 (lane 4), before the first ID's match.
 // Back-press.: none; every input may have gaps
-// Resources  : hdr_parse_l2l4, msg_framer, msg_head, itch_trig_win, mold_next_track (2,277 LUTs,
-//              1,475 FFs)
-// Timing     : 161.13 MHz out of context. in_word and in_valid are combinational from the heads
-//              and the early window (hq_byte to in_word is 4.68 ns, with 1 ns of output delay).
-//              Placed and routed with a 64-entry obid_cam behind it and 3 ns of input delay on
-//              the early window's FIFO-read signals (bytes, valid, last, n; blk, prev and shift
-//              are registers), the slack is +0.091 ns (Vivado 2025.1, xcku3p-1, a throwaway
-//              wrapper of the two run through scripts/ooc_timing.tcl).
+// Resources  : hdr_parse_l2l4, msg_framer, msg_head, itch_trig_win, mold_next_track (3,138 LUTs,
+//              1,401 FFs)
+// Timing     : +0.422 ns slack at 161.13 MHz out of context. in_word and in_valid are
+//              combinational from the heads and the early window.
+//              Before the framer supported four records per beat, a routed wrapper with a
+//              64-entry obid_cam behind itch_trig_rx had +0.091 ns slack (Vivado 2025.1,
+//              xcku3p-1, scripts/ooc_timing.tcl). It used 3 ns of input delay on the early
+//              window's FIFO-read signals (bytes, valid, last, n). blk, prev and shift
+//              were registered.
 
 `default_nettype none
 

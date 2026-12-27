@@ -766,23 +766,26 @@ Output & Meaning \\
 \sig{lane\_off} & its offset in that message; 0 is the first byte, for ITCH the message type \\
 \sig{lane\_idx} & the record's index in the payload, from 0 \\
 \sig{rec\_valid}, \sig{rec\_start}, \sig{rec\_len}, \sig{rec\_idx} & records whose length completed in this beat \\
-\sig{error} & a record runs past the payload, or three lengths complete in one beat; framing stops for the frame \\
+\sig{error} & a record runs past the payload or framing has already stopped for this frame after such an overrun \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-The latency is zero: the marks for the beat on the bus are decoded from registered state and the beat itself.
-The state is kept relative to the next beat.
-It holds how far ahead the next length starts, where the payload and the current message end, and how many payload bytes remain after the next length.
-Each beat moves the first three back by its byte count, and only a record changes the last.
-A length may begin in one beat and end in the next.
-Two lengths can complete in the same beat when a short message sits between them: the 5-byte ITCH Seconds message fits between two lengths.
-A third needs two messages of 3 bytes or less, which no ITCH message is, so it sets \sig{error}.
+The framer marks the current beat with zero cycles of latency.
+It tracks the next length and the payload end relative to the next beat, the next record index, and the index and byte offset of any message still in progress.
+Eight fixed windows decode possible lengths in parallel, one ending in each lane.
+A window can include bytes from the previous beat.
+The saved position selects the first window, and each selected length gives the distance to the next one.
+Only selection bits pass between slots.
+The last accepted record determines where the next length starts.
+Even an empty record takes \sig{LEN\_W} bytes for its length, so at most $\lceil 8 / \mathrm{LEN\_W} \rceil$ records can be announced per beat (four for MoldUDP64).
 The payload's offset comes from the header parser a cycle after the UDP header ends, so the first length must come at least 16 bytes into the payload.
 MoldUDP64's 20-byte header satisfies that.
 
-\file{tb/l2\_pkt/test\_msg\_framer.py} runs 500 frames per run at every payload alignment, with messages down to 0 bytes so that two or three lengths often land in one beat.
-It covers MoldUDP64's layout and two others, a 1-byte length after 16 bytes and a 4-byte length after 24.
+\file{tb/l2\_pkt/test\_msg\_framer.py} exercises all 64 pairs of message lengths from 0 to 7 bytes at each of eight payload alignments.
+Each pair is followed by enough empty records to fill a beat and then a nonempty record.
+Another 500 random frames per layout cover gaps, cuts mid-message and payload overruns.
+The four layouts use 1-, 2-, 3- and 4-byte lengths after 16, 20, 20 and 24 header bytes respectively.
 
 \subsection{Field taps}
 

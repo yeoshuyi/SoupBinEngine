@@ -2,10 +2,10 @@
 
 A model walks the records and gives, for every beat, the lanes' message, offset and index, the
 records announced, and the error. Payloads start at every offset modulo 8; messages are often
-tiny (down to 0 bytes) so that several lengths can complete in one beat, and
-the last record sometimes runs past the payload (an error). Beats have gaps, and the payload's
-offset arrives as hdr_parse_l2l4 gives it: the cycle after the beat that completes the UDP
-header, held from the previous frame through the next frame's first beat.
+tiny (down to 0 bytes) so several lengths can complete in one beat. The last record sometimes
+runs past the payload (an error). Beats have gaps. As in hdr_parse_l2l4, the payload offset
+arrives the cycle after the beat that completes the UDP header and stays valid through the
+next frame's first beat.
 """
 
 from __future__ import annotations
@@ -76,7 +76,14 @@ async def records_at_every_alignment(dut: Any) -> None:
     await RisingEdge(dut.clk)
     await FallingEdge(dut.clk)
     dut.rst.value = 0
-    seen = {"two_in_a_beat": 0, "errors": 0, "records": 0, "straddled": 0, "cut_mid_message": 0}
+    seen = {
+        "two_in_a_beat": 0,
+        "three_or_more": 0,
+        "errors": 0,
+        "records": 0,
+        "straddled": 0,
+        "cut_mid_message": 0,
+    }
     # Every pair of short messages, then enough empty messages to fill a beat
     # and a nonempty record whose length and first byte must not be lost.
     cases = []
@@ -152,6 +159,7 @@ async def records_at_every_alignment(dut: Any) -> None:
             error = want.error_beat is not None and k >= want.error_beat
             assert bool(int(dut.error.value)) == error, (k, want.error_beat)
             seen["two_in_a_beat"] += len(recs) == 2
+            seen["three_or_more"] += len(recs) >= 3
             seen["records"] += len(recs)
             seen["straddled"] += any((s - len_w) // 8 < k for s, _, _ in recs)
             await RisingEdge(dut.clk)
@@ -170,6 +178,8 @@ async def records_at_every_alignment(dut: Any) -> None:
         dut.s_axis_tvalid.value = 0
     if len_w == 1:
         del seen["straddled"]  # a one-byte length never straddles two beats
+    if len_w == 4:
+        del seen["three_or_more"]  # at most two four-byte lengths fit
     assert min(seen.values()) >= 20, seen
 
 

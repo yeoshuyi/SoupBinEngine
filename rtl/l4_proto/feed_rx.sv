@@ -15,7 +15,7 @@
 //              record as sgx_titan_itch_taps gives it. The payload location is known 1 cycle
 //              after the beat with the UDP header's last byte, as both blocks expect.
 // Back-press.: none; s_axis_tvalid may have gaps
-// Resources  : hdr_parse_l2l4, moldudp64_rx, sgx_titan_itch_taps (16,013 LUTs, 3,981 FFs at S 4)
+// Resources  : hdr_parse_l2l4, moldudp64_rx, sgx_titan_itch_taps (16,964 LUTs, 3,965 FFs at S 4)
 
 `default_nettype none
 

@@ -60,7 +60,7 @@ class Card:
         # the test brings the timers up to date itself
         setattr(self.model, "_catch_up", lambda *_, **__: None)  # noqa: B010
         setattr(self.model, "_disarm", lambda *a, **kw: self.due.append((a, kw)))  # noqa: B010
-        setattr(self.model, "_log", self.records.append)  # noqa: B010
+        setattr(self.model, "_log", lambda record, sent=None: self.records.append(record))  # noqa: B010
 
     def put(self, name: str, **fields: int) -> None:
         """A setting held in a register, without a write's side effects."""

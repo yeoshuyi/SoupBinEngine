@@ -198,11 +198,14 @@ async def a_trigger_order_is_poisoned_until_a_good_verdict(dut: Any) -> None:
     # 1 from the cycle after the take; 0 from the cycle after a good verdict, and it stays
     want = [0, 1, 1, 1, 0, 0]
     assert await levels([take("trig"), quiet, quiet, good, quiet, quiet]) == want
-    # only the first verdict after the take counts; fcs_bad without fcs_valid is no verdict
+    # only the first verdict from the take on counts; fcs_bad without fcs_valid is no verdict
     assert await levels([take("trig"), good, bad, quiet]) == [0, 1, 0, 0]
     assert await levels([take("trig"), {"fcs_bad": 1}, bad, good, quiet]) == [0, 1, 1, 1, 1]
-    # a verdict in the take's cycle is the frame before's
-    assert await levels([take("trig") | good, quiet, quiet]) == [1, 1, 1]
+    # a verdict in the take's cycle is the order's own: the frame before's comes long before
+    # (the first level is the one the order before left)
+    assert await levels([take("trig") | good, quiet, quiet]) == [1, 0, 0]
+    assert await levels([take("trig") | bad, good, quiet]) == [0, 1, 1]
+    assert await levels([take("trig") | good | miss, quiet]) == [1, 1]
     # a rules fail, before, with or after the verdict, or in the take's cycle
     assert await levels([take("trig"), miss, good, quiet]) == [1, 1, 1, 1]
     assert await levels([take("trig"), good | miss, quiet]) == [1, 1, 1]

@@ -7,8 +7,8 @@
 // to the model's last beat of the frame on the line (line, order_end in mock_t2t). The host's fire
 // strobe (fire_wr) comes out as host_fire, one cycle later if the trigger decides (trig_decide, a
 // go or a stop) in that cycle, so only one order is decided at a time and the host sees the
-// trigger's order as BUSY. The trigger's decisions are at least 2 cycles apart, and it must not
-// decide twice in a row. The entry is held by the fire register until the next write.
+// trigger's order as BUSY. The trigger's decisions are at least 2 cycles apart. The entry is held
+// by the fire register until the next write.
 //
 // busy lasts for line cycles, and until 1 cycle after hot_tx_end. A host frame ahead in the
 // transmit mux, or the MAC's own delays, put the real end after the model's, so only one order is
@@ -18,9 +18,11 @@
 // tx_poison goes to t2t_emit, which puts it on the order's last beat. It is 0 for a host order. A
 // trigger order is poisoned from its take until a good FCS verdict (fail safe), for good if the
 // verdict is bad, and if rules_fail pulses. rules_fail is this order's own, from the take's cycle
-// on and no later than the verdict. The verdict taken is the first fcs_valid after the take's
-// cycle: every frame the receive MAC starts gets exactly one, cut ones too. The level is registered and follows fcs_valid and rules_fail by 1 cycle. It is frozen,
-// with the causes of the end reason, once the emitter's last beat is taken (emit_last).
+// on and no later than the verdict. The verdict taken is the first fcs_valid from the take's
+// cycle on: every frame the receive MAC starts gets exactly one, cut ones too, and the frame
+// before has its verdict long before a message of this one can be taken. The level is
+// registered and follows fcs_valid and rules_fail by 1 cycle. It is frozen, with the causes of
+// the end reason, once the emitter's last beat is taken (emit_last).
 //
 // The end reason of a poisoned order is the model's: POISON_RULE, else POISON_FCS (a bad verdict,
 // or none by the last beat), else BAD_TEMPLATE, the stamper's poison of a frame that is not of its
@@ -131,11 +133,14 @@ module t2t_inflight (
     always_ff @(posedge clk) begin
         if (emit_last) sent <= 1'b1;
         if (take) begin
+            // a verdict in the take's cycle is this order's own: the frame before it has its
+            // verdict long before any of its messages can be taken
             feed      <= trig_take;
             sent      <= 1'b0;
-            seen      <= 1'b0;
+            seen      <= trig_take && fcs_valid;
+            bad       <= fcs_bad;
             failed    <= trig_take && rules_fail;
-            tx_poison <= trig_take;
+            tx_poison <= trig_take && (rules_fail || !(fcs_valid && !fcs_bad));
         end else if (feed && !sent && !emit_last) begin
             failed    <= rule_miss;
             tx_poison <= rule_miss || !good;

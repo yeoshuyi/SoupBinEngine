@@ -518,7 +518,7 @@ def load_length(card: Card, length: int) -> None:
 @pytest.mark.parametrize("length", [*range(168, 176), MAX_FRAME])
 @pytest.mark.parametrize("host", [True, False])
 @pytest.mark.parametrize("late", [0, 1])
-def test_busy_ends_where_the_cards_does(length: int, host: bool, late: int) -> None:
+def test_busy_ends_where_the_card_ends_it(length: int, host: bool, late: int) -> None:
     """A fire in the last BUSY cycle is stopped, and one a cycle later goes. The card's port
     reports a host fire's order 0 or 1 cycles after order_end (tb/top/test_top_t2t.py measures
     it) and BUSY lasts a cycle more. A trigger's order starts a cycle sooner: that case is

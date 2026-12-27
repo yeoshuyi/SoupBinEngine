@@ -63,7 +63,7 @@ module t2t_emit_tables #(
         .in_valid(1'b0), .in_first(1'b0), .in_last(1'b0), .in_mask('0), .in_word('0), .take('0),
         .match(), .hit(), .hit_idx(), .hit_flow(), .hit_slot(), .live_valid(), .live_flow(),
         .live_slot(),
-        .rule_rd_en(1'b0), .rule_rd_addr('0), .rule_rd_data(),
+        .rule_row(), .rule_masks(),
         .tpl_rd_en, .tpl_rd_addr, .tpl_rd_data,
         .hdr_len, .hdr_ok(), .hdr_sel(sel), .hdr_head(head),
         .log_rd_en(), .log_rd_row(), .log_rd_word(), .log_rd_data('0)

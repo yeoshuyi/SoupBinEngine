@@ -1,8 +1,8 @@
 // The tick-to-trade block (docs/t2t.md): its registers, tables, risk controls, host fire, order
 // stream and event log. A host fire (fire.entry) goes through the risk gates and BUSY and, if it
 // passes, out of hot_tx as the flow's header row and the entry's template, for the order port's
-// stamper. There is no feed trigger yet: the CAM's compare inputs and the rules' read port are
-// tied off, and mold_next reads 0. ctrl.deadline_margin, flow_mode and FEED_PORT are only held and
+// stamper. There is no feed trigger yet: the CAM's compare inputs are tied off, the rules' row
+// and masks are left open, and mold_next reads 0. ctrl.deadline_margin, flow_mode and FEED_PORT are only held and
 // read back. The card model is sw/hal/mock_t2t.py. Wiring only, apart from two decodes of the
 // AXI-Lite handshakes that the register block has no strobe for (a tbl_rdata read and a write of
 // risk_status).
@@ -216,7 +216,7 @@ module t2t_top #(
         .in_valid(1'b0), .in_first(1'b0), .in_last(1'b0), .in_mask('0), .in_word('0), .take('0),
         .match(), .hit(), .hit_idx(), .hit_flow(), .hit_slot(), .live_valid, .live_flow,
         .live_slot,
-        .rule_rd_en(1'b0), .rule_rd_addr('0), .rule_rd_data(),
+        .rule_row(), .rule_masks(),
         .tpl_rd_en, .tpl_rd_addr, .tpl_rd_data,
         .hdr_len, .hdr_ok, .hdr_sel, .hdr_head,
         .log_rd_en, .log_rd_row, .log_rd_word, .log_rd_data

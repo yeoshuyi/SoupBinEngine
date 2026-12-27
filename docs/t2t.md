@@ -74,7 +74,7 @@ the shadow, so it still holds the image from before. Host software writes a whol
 each swap. A row written alone goes live with the other rows of the image two swaps back.
 Credits, counters and the log are live, not banked.
 
-In RTL each banked table is a `lut_banked` (`rtl/l3_infra`): one `ram_sdp` per bank, both in the
+In RTL the templates are in `lut_banked` (`rtl/l3_infra`): one `ram_sdp` per bank, both in the
 datapath clock, so a table may sit in UltraRAM, which has a single clock. Host commands (write a
 shadow word, read either bank, swap) reach it one at a time through `cdc_cmd`; the whole block
 runs in the line clock, behind one AXI-Lite crossing (`axil_cdc`) from the host clock.
@@ -83,14 +83,21 @@ read of the active bank waits for a cycle in which the hot path does not read, a
 for `swap_ok`, which the trigger raises between feed frames. Each hot read carries the bank it was
 issued to, so a read in flight across a swap still returns the bank it asked for.
 
+The rules are in `t2t_rule_tbl` (`rtl/l5_t2t`): two banks of 64 rows of 8 words in distributed
+RAM. The trigger reads the matched entry's whole row from the active bank in the cycle the CAM
+gives the hit, with no register on the way. The type and side masks of word 0 are also kept in
+registers for every entry, written and swapped with the rows, so the CAM knows which entries
+take a message's type before any row is read. A host access to the rules never waits for the
+hot path.
+
 `t2t_tables` (`rtl/l5_t2t`) is the indirect port in RTL. It drives the CAM, the rules and the
 templates (each template slot split into even and odd 32-bit words, so the emitter reads a whole
 8-byte beat at once), the header rows (`t2t_hdr_regs`, in registers, double-banked) and the log's
 read port. It fetches the word at the cursor whenever the cursor moves, so `tbl_rdata` is ready
 when read, and raises `busy` until then; `busy` holds the next host access in the clock crossing.
-A command takes 2 to 22 cycles, the most for the RAM tables. A swap also waits for `swap_ok`, at
-most the frame in flight, and every host access waits behind it, `kill` included. A CAM entry
-keeps only valid, flow and slot of its word 1; the other bits read back 0.
+A command takes 2 to 22 cycles, the most for the templates, which are in block RAM. A swap also
+waits for `swap_ok`, at most the frame in flight, and every host access waits behind it, `kill`
+included. A CAM entry keeps only valid, flow and slot of its word 1; the other bits read back 0.
 
 ## The order frame
 

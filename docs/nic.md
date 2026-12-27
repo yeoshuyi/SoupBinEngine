@@ -1,11 +1,14 @@
 # The two-port NIC
 
 `top_nic` turns the AS02MC04 into a two-port 10GbE NIC on the low-latency MAC/PCS:
-- every frame received on either SFP cage reaches the host;
-- every frame the host hands over goes out of the cage it chose.
+- By default, both cages route incoming frames to their host receive rings. A full ring or
+  an oversized frame causes a drop.
+- The host selects the transmit cage by writing to that port's ring.
 
-It is the base the feed handler and the order path build on: their ports into the receive
-classifier and the transmit mux are already in place.
+The diagram shows the interfaces in `nic_core`. Both board tops (`top_nic` and `top_nic_pcie`)
+leave the hot receive outputs unconnected and the hot transmit inputs idle. A rule that sends
+traffic only to the hot output therefore loses that traffic on these builds. Use the mirror bit
+to keep a host copy. The separate `top_t2t` design connects the feed decoder and order path.
 
 ```text
             ┌──────────────────────────── nic_port (one per cage) ──────────────────────────────┐

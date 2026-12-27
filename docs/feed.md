@@ -130,9 +130,10 @@ on them holds them against it.
 `rtl/top/top_feed.sv` is `nic_core` with `feed_rx` on `hot_rx[FEED_PORT]`. `FEED_PORT` is a build
 parameter, 0 by default; the match table decides which frames of that port reach the hot path, and
 the other port's hot stream is unused. The session table's write and read ports and the decode's
-events and records are plain ports, for the trigger that follows. The `feed_port` register field
-of the tick-to-trade block (`csr/t2t.yaml`) reports the same parameter once that block's registers
-join the top.
+events and records are plain ports, for the trigger that follows. In `rtl/top/top_t2t.sv`, the same parameter
+selects the decoder input and supplies the `feed_port` register (`csr/t2t.yaml`). The decoder
+outputs are still exposed as ports. A host write can fire an order, but feed events cannot yet
+fire one in RTL.
 
 **Tests.** `tb/top/test_top_feed.py` checks the decode log against the host software: for every
 packet, the event the MoldUDP64 sequence model gives, and for every message, the record built from

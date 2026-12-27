@@ -166,7 +166,7 @@ loads a starting value, such as a session prefix and a count, and every committe
 
 With the digits come their contribution to the TCP checksum:
 - `sum` is the ones'-complement sum of the digits on the checksum grid. A template's partial
-  checksum leaves the token out, and the FPGA adds `sum` to it (R11). `ODD` says whether the token's
+  checksum leaves the token out, and the FPGA adds `sum` to it. `ODD` says whether the token's
   first byte is at an odd grid position.
 - `delta` is the change from the previous value, for a frame that already carries the old token:
   the checksum becomes ~(~HC + delta).
@@ -213,13 +213,13 @@ checksums change. The layout is set by packed parameters: field offsets (from by
 
 ## Template emitter
 
-`tpl_emit` streams a host-built frame from template RAM when the trigger fires. The order path
-sends this way: every byte of an order comes from a template, and only a few fields are stamped
-(R11).
+`tpl_emit` streams a host-built frame from template RAM when the trigger fires. This standalone
+helper stores whole frames. The trading block uses `t2t_emit` instead. It reads the first 48
+bytes from the flow's header row and the remaining bytes from a banked template, then asks
+`flow_stamper` to stamp the frame.
 
 - **Templates:** `SLOTS` slots of `SLOT_WORDS` 64-bit words in block RAM, each with a length,
-  written by the host. A template must not be rewritten while it streams; a double-banked table
-  (`lut_banked`) will swap between frames later.
+  written by the host. Wait for the frame to finish before rewriting its slot.
 - **Fire:** `fire` with a slot starts its frame. `tvalid` and word 0 come the next cycle, straight
   from the block RAM's output register, which is the "fire and word 0 in one register" step of
   the latency budget.

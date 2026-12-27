@@ -15,7 +15,8 @@ connection to the card so the card can trade on it. One `OrderSession` per parti
    gives the connection to a card flow. From then on the card owns SEQ:
    - **Orders** go through the card's stamp (SEQ, ACK, IP ID, checksums) with the session's own
      token. The card's token counter belongs to its trigger.
-   - **Heartbeats and cancels** go through the stamp too, without a token.
+   - **Heartbeats and cancels** use the same stamp without advancing the token counter.
+     A Cancel carries the original order's token.
    - **Replies** still arrive on the host. The host reads them and keeps the card's ACK current.
 3. **Take back.** `take_back()` returns the connection to the host, which carries on from the
    card's counter: past the tokens the trigger used.
@@ -28,8 +29,9 @@ alike. `server_silent` turns true after 15 s without hearing from the server.
 
 ## Tokens
 
-Tokens are 14 decimal digits right after the OUCH message type. Each partition draws from its own
-range of 10^12 (`token_base`), so tokens never repeat across partitions within a day. Within a
+Tokens are 14 decimal digits right after the OUCH message type. Give each partition a distinct
+range of 10^12 tokens by setting `token_base` on each `OrderSession`. The default is 1 for
+every instance. The console assigns the ranges in `sw/apps/console/runtime.py`. Within a
 range:
 - **The lower half** is counted by `next_token`: the host's orders on the host, and the card's
   counter while it owns the connection, which only the card's trigger uses.

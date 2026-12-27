@@ -1,7 +1,7 @@
 # Protocol layouts
 
-Every byte offset the design uses comes from one place: a YAML description per protocol in
-`proto/`. `make gen` turns each one into:
+The exchange message layouts live in `proto/`, one YAML file per protocol. `make gen` produces
+two files from each description.
 
 | Output | What it is |
 |---|---|
@@ -9,8 +9,7 @@ Every byte offset the design uses comes from one place: a YAML description per p
 | `sw/proto/fields/<protocol>.py` | The same layouts for host software (`PROTOCOL`) |
 
 The RTL's field taps and parsers, the host codecs, the order book and the test models all read
-these, so hardware and software cannot disagree about a layout, and no offset is written as a
-literal anywhere else. The generated files are committed. `make gen-check` (also run in CI) fails if
+these tables. The generated files are committed. `make gen-check` (also run in CI) fails if
 any of them no longer matches its YAML.
 
 | File | Protocol |
@@ -40,22 +39,27 @@ status: unverified
 source: The specification the layouts come from or are checked against.
 messages:
   - name: add_order
-    type: A                       # the type byte at offset 0; leave out for a header record
+    type: A                       # the type byte at offset 0
     description: A new visible order.
     fields:
       - {name: timestamp_ns, offset: 1, size: 4, kind: uint}
+      - {name: order_id, offset: 5, size: 8, kind: uint}
       - {name: order_book_id, offset: 13, size: 4, kind: uint}
+      - {name: side, offset: 17, size: 1, kind: alpha}
+      - {name: order_book_position, offset: 18, size: 4, kind: uint}
+      - {name: quantity, offset: 22, size: 8, kind: uint}
       - {name: price, offset: 30, size: 4, kind: int, none: 0x80000000}
-  - name: sequenced_data
-    type: S
-    variable: true                # a payload follows the fixed fields
-    fields: []
+      - {name: order_attributes, offset: 34, size: 2, kind: uint}
+      - {name: lot_type, offset: 36, size: 1, kind: uint}
+      - {name: ranking_time, offset: 37, size: 8, kind: uint}
 ```
 
 - Offsets are bytes from the start of the message. A typed message has its type byte at 0, so its
   first field is at 1.
 - The fields must cover the message in order with no gaps or overlaps. Unknown bytes get a
   `reserved_<n>` field, so every byte is accounted for and a typo in an offset is an error.
+- Omit `type` for a header record. Set `variable: true` when a payload follows the fixed fields,
+  as in SoupBinTCP's `sequenced_data`.
 - Integers are big-endian.
 
 | Kind | Encoding |
@@ -132,7 +136,8 @@ specification may have appended to a fixed message.
 
 ## Synthetic feed
 
-Licensed captures never enter the repository, so every test runs on a synthetic market instead:
+The regular test suite uses synthetic data. The [nightly replays](feed.md#replaying-pcap-files)
+can also use licensed captures kept on the runner. To generate a synthetic feed, run
 
 ```bash
 python -m tools.synth_titan_feed --out feed.pcap --seed 1 --events 100000 \

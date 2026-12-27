@@ -87,3 +87,18 @@ def test_a_session_logs_in_through_the_cards_second_port() -> None:
     assert session.state is SessionState.OPEN
     assert not hasattr(lab, "card")  # the lab used the card it was given
     assert len(lab.captured) > 2 and not any(card.wire)  # all through the cable
+
+
+def test_the_drop_hook_loses_frames_both_ways() -> None:
+    _, nic = cabled()
+    far, seen = Far(), list[Captured]()
+    lost = {frame(1), frame(3)}
+    cable = PortCable(nic, 1, far, lambda: 0, [seen.append], drop=lambda _, data: data in lost)
+    nic.send(0, [frame(1), frame(2)])
+    far.out = [frame(3), frame(4)]
+    cable.pump()
+    assert far.got == [frame(2)] and [f.data for f in nic.receive(0)] == [frame(4)]
+    assert (cable.stats.from_card, cable.stats.to_card, cable.stats.dropped) == (1, 1, 2)
+    assert [(c.frame, c.dropped) for c in seen] == [
+        (frame(1), True), (frame(2), False), (frame(3), True), (frame(4), False),
+    ]  # fmt: skip

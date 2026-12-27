@@ -367,5 +367,8 @@ reads the records written since the last call and moves `log_tail`.
 
 ## Not in the model
 
-The model sends a hot frame at once and does not model it cutting short a host frame on the
-line, so `preemptions` stays 0.
+The model sends a hot frame at once, so none ever meets a host frame on the line. A test makes the
+cut instead: `MockNic.cut_host` picks the port 0 host frames that are cut, while `preempt_en` is
+set. A cut frame goes out with a bad FCS, counts in `preemptions` and `tx_fcs_errors`, and neither
+advances its flow nor enters the retransmit ring. The model does not place the cut: the frame
+reaches the wire whole, so `tx_bytes` counts all of it.

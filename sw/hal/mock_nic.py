@@ -8,6 +8,9 @@ error responses (docs/nic.md). The line side is Python:
 - A frame the host sends goes to `wire[port]`; or back into the same port when that port's
   transceiver is in near-end PMA loopback; or into the other port when `cable` joins them.
   `hold_tx[port]` keeps frames in the transmit ring, as a busy line would, so the ring can fill.
+- `cut_host(frame)` returning True cuts a port-0 host frame on the line, as a hot frame does while
+  `preempt_en` is set: it goes out with a bad FCS, is counted in `preemptions` and
+  `tx_fcs_errors`, and neither advances its flow nor enters the retransmit ring.
 - With `flows`, port 0 is an order port (sw.hal.mock_flows): its frames pass the stamper, and
   `send_hot(flow, frame, ctr, poison)` is a frame from the hot path.
 - With `t2t`, the tick-to-trade block (sw.hal.mock_t2t) sits in its window: feed frames the match
@@ -20,6 +23,7 @@ counter that advances by each frame's time on the wire.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from sw.hal.csr import WORD_BYTES, Access, BusError, CsrBlock, Register, WordBus
@@ -80,6 +84,7 @@ class MockNic(WordBus):
         self.block_lock = [True, True]
         self.hold_tx = [False, False]  # frames wait in the transmit ring until released
         self.cable: dict[int, int] = {}
+        self.cut_host: Callable[[bytes], bool] | None = None
         self.wire: list[list[SentFrame]] = [[] for _ in range(PORTS)]
         self.hot: list[list[bytes]] = [[] for _ in range(PORTS)]
         self.cycles = 0  # the card's time base, 161.13 MHz cycles
@@ -184,11 +189,19 @@ class MockNic(WordBus):
             start = slot * SLOT_BYTES
             data = bytes(self._tx_data[port][start : start + header.length])
             poison = header.poison
-            if port == 0:
+            if port == 0 and self._cut(data):
+                poison = True
+                self._count("preemptions", port)
+            elif port == 0:
                 data, poison = self.flow_table.send(
                     data, header.stamp, header.ctr, header.flow, poison
                 )
             self._line_out(port, SentFrame(data, poison))
+
+    def _cut(self, frame: bytes) -> bool:
+        """A hot frame cuts this host frame: only with preempt_en, and when the test says so."""
+        preempt = BLOCK.register("ctrl").field("preempt_en").get(self._reg("ctrl"))
+        return bool(preempt) and self.cut_host is not None and self.cut_host(frame)
 
     # Registers
 

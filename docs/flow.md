@@ -174,12 +174,16 @@ segment, the host can resend it as sent, even a frame only the card built.
 - The host reads the ring through its own window after the tick-to-trade block's.
   `Nic.retx_frames(since)` gives the frames written after the first `since`, oldest first: at
   most the newest 127, because the card may be writing the slot after them during the read.
+  `Nic.retx_head()` gives the count alone. The driver reads each frame from the card once and keeps
+  it, so several connections can follow the ring. A count that has gone back means the card was
+  reset.
 
 #### Resending
 
-To resend, the host takes the ring's stamped copy and sends it as an untagged frame. The stamper
-passes it as it is: the flow's SEQ, IP ID and counter do not move, and the ring keeps no second
-copy.
+To resend, the host takes the ring's stamped copy, puts the current ACK number in it (a peer may
+drop a segment whose ACK is too old), fixes the checksum, and sends it as an untagged frame.
+Everything else is as it first went out: SEQ, IP ID and token. The stamper passes it as it is: the
+flow's SEQ, IP ID and counter do not move, and the ring keeps no second copy.
 
 ### One rule for the hot path
 
@@ -224,14 +228,32 @@ flow: everything sent must be acknowledged first, since the card keeps no copy o
 It writes SEQ, ACK, IP ID, the 4-tuple and the counter layout, then gives the flow to the card.
 
 **While the card owns it.**
-- `send_order` sends a message for the card to stamp, with its token bytes zeroed.
+- `send_order` sends a message for the card to stamp, with its token bytes zeroed. It refuses a
+  message whose frame would be over 248 bytes: the ring would keep no copy to resend.
 - The host keeps receiving. For each segment from the exchange it writes the new ACK into the
-  flow, then sends its pure ACK through the card's stamp, because only the card knows SEQ.
+  flow if it has changed, then sends its pure ACK through the card's stamp, because only the card
+  knows SEQ.
+- A segment that repeats bytes already taken and carries new ones after them gives up its new part.
 - Whatever the exchange acknowledges, the host takes as acknowledged.
 
+**Resending what the card sent.** `give_to_fpga` needs a card with a retransmit ring, and notes its
+count before the card gets the flow. From then on every `poll()` reads the ring's new frames of the
+flow and keeps them until they are acknowledged (`sw.flow.card_sent.CardSent`). They are resent as
+described under Resending, with the current ACK, and counted in `card_retransmits`:
+- after `rto` without an acknowledgement, everything outstanding (go-back-N);
+- after three duplicate ACKs, the oldest at once, then the next one on each partial ACK (NewReno).
+
+Two losses cannot be repaired, and raise `TcpError`. The connection is then finished; a new one has
+to be made.
+- A frame overwritten in the ring before the host read it leaves a hole in the stream that nobody
+  has the bytes of. This is fatal if the exchange has not acknowledged it within `rto`. The host
+  sees the hole as a jump in SEQ, or, when frames were overwritten with none of the flow's after
+  them, from the flow's SEQ.
+- A card reset takes the ring and the flow table with it.
+
 **Taking back.** `take_back()` takes the flow back and returns the next Order Token. The client
-then carries on from the card's SEQ and IP ID. It can't resend what the card sent; the card's
-retransmit ring is for that.
+then carries on from the card's SEQ and IP ID. What the card sent and the exchange has not
+acknowledged by then is not resent afterwards.
 
 **Counters.** `Counter` gives the counter's layout and encodes its starting value: BCD digits for
 decimal, the value itself for hex and binary.
@@ -263,5 +285,9 @@ The tests cover:
 - the refusals: handing over with data in flight, sending on a flow the card owns, a short
   order;
 - an ARP timeout.
+
+`sw/flow/test_card_resend.py` loses chosen frames between the two (`sw.pktio.loss`) while the card
+owns the connection: each way of resending, the holes, a card reset and the refusals.
+`sw/flow/test_card_sent.py` tests `CardSent` alone.
 
 `sw/flow/test_packet.py` checks segments and ARP against scapy, and what parsing refuses.

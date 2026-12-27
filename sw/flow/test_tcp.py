@@ -1,8 +1,9 @@
 """Tests for the TCP client on MockNic, with a cable to a minimal peer on the other port.
 
 The peer accepts only in-order data and checks that every byte it is sent again matches what it
-already has. It can drop segments, which the client must resend, and it can send data, which the
-client must take and acknowledge. Time is fake: every look at the clock lets the peer run.
+already has. It can drop segments, which the client must resend (at random, or by the rules of a
+`Drops` as a cable would), and it can send data, which the client must take and acknowledge. Time
+is fake: every look at the clock lets the peer run.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ from sw.flow.tcp import Counter, Endpoint, State, TcpClient, TcpError
 from sw.hal.flows import CtrFormat, Field
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import Nic
+from sw.pktio.cable import Direction
+from sw.pktio.loss import Drops
 
 CLIENT = Endpoint(b"\x02\x00\x00\x00\x00\x01", "10.0.0.1", 40000)
 PEER = Endpoint(b"\x02\x00\x00\x00\x00\x02", "10.9.0.1", 9000)
@@ -54,6 +57,8 @@ class Peer:
     segments: list[Segment] = field(default_factory=list)
     fin: bool = False
     ip_id: int = 0
+    lose: Drops | None = None
+    frames: list[bytes] = field(default_factory=list)  # as they arrived, one per segment
 
     def send(self, flags: int, payload: bytes = b"") -> None:
         s = Segment(
@@ -63,6 +68,8 @@ class Peer:
         self.ip_id += 1
         self.snd_nxt = (self.snd_nxt + s.length) % (1 << 32)
         frame = build_segment(s)
+        if self.lose is not None and self.lose(Direction.TO_CARD, frame):
+            return
         assert self.nic.send(1, [frame.ljust(60, b"\0")]) == 1
 
     def poll(self) -> None:
@@ -77,7 +84,10 @@ class Peer:
             s = parse_segment(rx.data)  # checks both checksums
             if self.rng.random() < self.drop:
                 continue
+            if self.lose is not None and self.lose(Direction.FROM_CARD, rx.data):
+                continue
             self.segments.append(s)
+            self.frames.append(rx.data)
             if s.flags & SYN:
                 self.rcv_nxt = self.start = (s.seq + 1) % (1 << 32)
                 self.snd_nxt = self.isn

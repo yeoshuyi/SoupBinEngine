@@ -7,8 +7,9 @@ card flow and hands the flow over. From then on the card owns SEQ, the IP ID and
 - the host sends orders with `send_order`: the card stamps them (docs/flow.md);
 - the host still receives. It keeps the card's ACK current, and sends its pure ACKs through the
   card's stamp, since only the card knows SEQ.
-`take_back` resumes from the card's state. The card keeps no copy of what it sent, so the host
-can't resend that; the card's retransmit ring is for that.
+While the card owns the connection the host also resends what the card sent and the peer has not
+acknowledged, from the card's retransmit ring (sw.flow.card_sent). `take_back` resumes from the
+card's state; what is unacknowledged at that point is not resent afterwards.
 
 One connection per port: `poll` takes every frame the port receives, answers ARP for the local
 address, and keeps the frames that aren't this connection's in `other`. Time comes from `now`, so
@@ -24,31 +25,33 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Protocol
 
+from sw.flow.card_sent import CardSent
 from sw.flow.packet import (
     ACK,
     ARP_REPLY,
     ARP_REQUEST,
     FIN,
+    HEADERS_LEN,
     PSH,
     RST,
+    SEQ_MOD,
     SYN,
     Arp,
     Segment,
+    TcpError,
     build_arp,
     build_segment,
     parse_arp,
     parse_segment,
+    seq_lt,
 )
-from sw.hal.flows import CtrFormat, Field, Flow, Flows, FlowTag, ctr_cfg
-from sw.hal.nic import RxFrame
+from sw.hal.flows import RETX_MAX, CtrFormat, Field, Flow, Flows, FlowTag, RetxFrame, ctr_cfg
+from sw.hal.nic import NicError, RxFrame
 from sw.pktio.udp import FrameError
 
+__all__ = ["MSS", "Counter", "Endpoint", "PortIo", "State", "TcpClient", "TcpError", "seq_lt"]
+
 MSS = 1400
-SEQ_MOD = 1 << 32
-
-
-class TcpError(RuntimeError):
-    pass
 
 
 class PortIo(Protocol):
@@ -59,6 +62,14 @@ class PortIo(Protocol):
     ) -> int: ...
 
     def receive(self, port: int) -> list[RxFrame]: ...
+
+    def tx_mark(self, port: int) -> int: ...
+
+    def tx_done(self, port: int, mark: int) -> bool: ...
+
+    def retx_head(self) -> int: ...
+
+    def retx_frames(self, since: int = 0) -> tuple[int, list[RetxFrame]]: ...
 
 
 class State(Enum):
@@ -108,10 +119,6 @@ def _zero_token(payload: bytes, counter: Counter) -> bytes:
     return payload[: counter.offset] + bytes(counter.width) + payload[end:]
 
 
-def seq_lt(a: int, b: int) -> bool:
-    return 0 < (b - a) % SEQ_MOD < SEQ_MOD // 2
-
-
 @dataclass
 class _Unacked:
     seq: int
@@ -138,11 +145,14 @@ class TcpClient:
     received: bytearray = field(default_factory=bytearray)
     other: list[bytes] = field(default_factory=list)
     retransmits: int = 0
+    card_retransmits: int = 0  # frames resent from the card's ring
     _unacked: list[_Unacked] = field(default_factory=list)
     _peer_fin: bool = False
     _flows: Flows | None = None
     _flow: int = -1
     _counter: Counter | None = None
+    _card: CardSent | None = None
+    _card_ack: int = 0  # the ACK number the card's flow holds
 
     # ------------------------------------------------------------------ the slow path
 
@@ -202,6 +212,10 @@ class TcpClient:
         self._need(State.ESTABLISHED, owned=False)
         if self.snd_una != self.snd_nxt:
             raise TcpError("hand over a quiet connection: data is still unacknowledged")
+        try:
+            since = self.nic.retx_head()  # before the card can send: nothing is missed
+        except NicError as e:
+            raise TcpError(f"the card could not resend its frames: {e}") from e
         flows.set_up(
             flow,
             Flow(
@@ -218,6 +232,7 @@ class TcpClient:
         )
         flows.give(flow)
         self._flows, self._flow, self._counter = flows, flow, counter
+        self._card, self._card_ack = CardSent(flow, since, self.snd_nxt), self.rcv_nxt
 
     def send_order(self, payload: bytes, with_token: bool = True) -> None:
         """An order (or any message) for the card to stamp: its token bytes are left zero."""
@@ -225,6 +240,8 @@ class TcpClient:
             raise TcpError("the card doesn't own this connection")
         if with_token:
             payload = _zero_token(payload, self._counter)
+        if HEADERS_LEN + len(payload) > RETX_MAX:  # the ring would not keep a copy to resend
+            raise TcpError(f"a payload of {len(payload)} bytes makes a frame over {RETX_MAX}")
         self._send_stamped(PSH | ACK, payload, with_token)
 
     def stamped_frame(self, payload: bytes, counter: Counter) -> bytes:
@@ -243,6 +260,7 @@ class TcpClient:
         self.snd_nxt, self.ip_id = back.seq, back.ip_id
         token = self._counter.decode(back.ctr)
         self._flows, self._flow, self._counter = None, -1, None
+        self._card = None
         return token
 
     def card_token(self) -> int:
@@ -259,14 +277,40 @@ class TcpClient:
 
     def poll(self) -> None:
         """Take what the port received, and resend what has waited too long for an ACK."""
-        for rx in self.nic.receive(self.port):
+        received = self.nic.receive(self.port)
+        if self._card is not None:
+            self._read_ring(self._card)  # after receiving: it holds all these ACKs can cover
+        for rx in received:
             if not rx.bad:
                 self._receive(rx.data)
+        if self._card is not None:
+            self._card.check_holes(self.snd_una, self.now(), self.rto)
+            self._resend_card(self._card.due(self.now(), self.rto))
         if self._unacked and self.now() - self._unacked[0].sent_at >= self.rto:
             for u in self._unacked:  # go back N: everything from the oldest
                 self._send_frames([build_segment(replace(u.segment, ack=self.rcv_nxt))])
                 u.sent_at = self.now()
                 self.retransmits += 1
+
+    def _read_ring(self, card: CardSent) -> None:
+        try:
+            if card.on_ring(*self.nic.retx_frames(card.since), self.now()):
+                # The newest frame may be among the overwritten, with none after it to show
+                # the gap: only the flow's SEQ says. Read it first, then the ring up to it.
+                assert self._flows is not None
+                seq = self._flows.read(self._flow, Field.SEQ)
+                card.on_ring(*self.nic.retx_frames(card.since), self.now())
+                card.reach(seq, self.now())
+        except NicError as e:
+            raise TcpError(f"the card was reset, the connection is lost: {e}") from e
+
+    def _resend_card(self, frames: Sequence[bytes]) -> None:
+        """Send the card's frames again, as they went out but with the current ACK (a peer drops
+        one that is too old). Untagged, so the stamper passes them and the card's SEQ stays."""
+        for frame in frames:
+            s = replace(parse_segment(frame), ack=self.rcv_nxt)
+            self._send_frames([build_segment(s)])
+            self.card_retransmits += 1
 
     def _receive(self, frame: bytes) -> None:
         arp = parse_arp(frame)
@@ -310,11 +354,17 @@ class TcpClient:
             return
         if s.flags & ACK:
             self._acked(s.ack)
+            if self._card is not None:
+                pure = s.flags == ACK and not s.payload
+                self._resend_card(self._card.on_ack(s.ack, pure, self.now()))
         if s.length == 0:
             return
-        if s.seq == self.rcv_nxt:
-            self.received += s.payload
-            self.rcv_nxt = (self.rcv_nxt + s.length) % SEQ_MOD
+        # A resent segment may start with bytes already taken (a peer can merge segments);
+        # one that starts past rcv_nxt wraps to a huge skip and is left alone.
+        skip = (self.rcv_nxt - s.seq) % SEQ_MOD
+        if skip < s.length:
+            self.received += s.payload[skip:]
+            self.rcv_nxt = (self.rcv_nxt + s.length - skip) % SEQ_MOD
             if s.flags & FIN:
                 self._peer_fin = True
         self._send_ack()  # in order or not: say where we are
@@ -335,7 +385,9 @@ class TcpClient:
     def _send_ack(self) -> None:
         if self.owned:
             assert self._flows is not None
-            self._flows.write(self._flow, Field.ACK, self.rcv_nxt)
+            if self._card_ack != self.rcv_nxt:  # a flow command: not for every duplicate
+                self._flows.write(self._flow, Field.ACK, self.rcv_nxt)
+                self._card_ack = self.rcv_nxt
             self._send_stamped(ACK, b"", False)
         else:
             self._send_frames([build_segment(self._segment(ACK, b"", self.snd_nxt))])

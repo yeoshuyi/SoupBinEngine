@@ -21,6 +21,9 @@ from sw.flow.packet import (
     parse_arp,
     parse_segment,
 )
+from sw.hal.flows import Flow, FlowTag
+from sw.hal.mock_nic import MockNic
+from sw.hal.nic import Nic
 from sw.pktio.udp import FrameError
 
 A, B = b"\x02\x00\x00\x00\x00\x01", b"\x02\x00\x00\x00\x00\x02"
@@ -92,3 +95,18 @@ def test_arp_matches_scapy_and_parses_back() -> None:
     reply = Arp(ARP_REPLY, B, "10.9.0.1", A, "10.0.0.1")
     assert build_arp(reply)[:6] == A and parse_arp(build_arp(reply)) == reply
     assert parse_arp(scapy_frame()) is None
+
+
+@pytest.mark.parametrize("payload", [b"", b"abc", b"order" * 30])
+def test_a_frame_the_card_stamped_rebuilds_byte_for_byte(payload: bytes) -> None:
+    """The host resends a ring copy by parsing it and building it again."""
+    nic = Nic(MockNic(flows=1))
+    flows = nic.flows()
+    local, remote = 0x0A000001, 0x0A090001
+    flows.set_up(0, Flow(local, remote, 40000, 9000, seq=0xFFFFFFF0, ack=0xFFFF0000, ip_id=0xFFFF))
+    flows.give(0)
+    unstamped = Segment(A, B, "10.0.0.1", "10.9.0.1", 40000, 9000, 0, 0, PSH | ACK | FIN, payload)
+    assert nic.send(0, [build_segment(unstamped).ljust(60, b"\0")], tags=[FlowTag(0, False)]) == 1
+    _, (kept,) = nic.retx_frames()
+    assert parse_segment(kept.data).seq == 0xFFFFFFF0
+    assert build_segment(parse_segment(kept.data)).ljust(60, b"\0") == kept.data

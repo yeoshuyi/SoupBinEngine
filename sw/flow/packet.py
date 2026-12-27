@@ -21,6 +21,16 @@ HEADERS_LEN = ETH_LEN + IPV4_LEN + TCP_LEN  # 54: where the payload starts
 BROADCAST = b"\xff" * 6
 
 FIN, SYN, RST, PSH, ACK = 0x01, 0x02, 0x04, 0x08, 0x10
+SEQ_MOD = 1 << 32
+
+
+class TcpError(RuntimeError):
+    pass
+
+
+def seq_lt(a: int, b: int) -> bool:
+    """Whether sequence number `a` is before `b`, across the wrap."""
+    return 0 < (b - a) % SEQ_MOD < SEQ_MOD // 2
 
 
 def ip_bytes(ip: str) -> bytes:

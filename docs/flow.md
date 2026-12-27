@@ -1,9 +1,10 @@
 # TCP flow hand-off
 
-Orders go to SGX over TCP, but the card does not run a TCP stack. The host does ARP, the handshake,
-the SoupBinTCP login, retransmission and teardown through the NIC's slow path. Then it hands the
-flow to the card. From then on the card owns the flow's sequence numbers and the Order Token, so
-orders can leave without asking the host. Frames of the flow pass through the card in wire order,
+Orders go to SGX over TCP, but the card does not run a TCP stack. The host handles ARP, the TCP
+handshake and the SoupBinTCP login through the NIC's slow path. It can then hand the flow to
+the card while retaining responsibility for retransmission and teardown. The card owns the
+flow's send sequence and the trigger's Order Token counter, so orders can leave without asking
+the host. Frames of the flow pass through the card in wire order,
 whether they come from the hot path or from the host.
 
 ## The flow table
@@ -24,7 +25,7 @@ Every other write is refused. To take the flow back, the host asks for the flip 
 final SEQ, IP ID and counter.
 
 **Frames.** The datapath:
-1. finds a frame's flow by its 4-tuple;
+1. selects the flow by the frame's tag (the stamper checks the 4-tuple as it stamps);
 2. reads the state to stamp;
 3. ends the frame.
 
@@ -228,8 +229,10 @@ flow: everything sent must be acknowledged first, since the card keeps no copy o
 It writes SEQ, ACK, IP ID, the 4-tuple and the counter layout, then gives the flow to the card.
 
 **While the card owns it.**
-- `send_order` sends a message for the card to stamp, with its token bytes zeroed. It refuses a
-  message whose frame would be over 248 bytes: the ring would keep no copy to resend.
+- By default, `send_order` zeroes the token bytes for the card to stamp. With `with_token=False`
+  it preserves the payload and leaves the card's token counter alone. The host's
+  [order session](order_session.md) uses this mode for its own orders, cancels and heartbeats.
+  Either mode refuses frames over 248 bytes because the ring could keep no copy to resend.
 - The host keeps receiving. For each segment from the exchange it writes the new ACK into the
   flow if it has changed, then sends its pure ACK through the card's stamp, because only the card
   knows SEQ.
@@ -279,8 +282,8 @@ card's SEQ and IP ID:
    tagged frame that reached the stamper after the flip would go out unstamped, with SEQ 0. If the
    card takes longer than a second, `TcpError`, and the flow stays the card's.
 2. It takes the flow back.
-3. It reads the ring a last time. Every committed frame is in it, so a host frame it does not show
-   was cut.
+3. It reads the ring a last time and accounts for any overwritten frames as described above.
+   Only then can it treat the remaining unaccounted host frames as cut.
 4. What the card sent and the exchange has not acknowledged joins the host's own retransmission.
 5. Holes in the stream are still checked by `poll()`.
 6. Cut frames are sent from the host as new data. One that needs the card to write its token is

@@ -179,10 +179,10 @@ checks the card's identity when it starts. DMA errors raise `BusError`.
 `sw/hal/test_xdma.py` runs the backend against the BSP's mock card. `tb/nic/test_nic_pcie_path.py`
 runs the NIC driver against the RTL of the PCIe host path, with ring runs as DMA bursts.
 
-Still to check on the board, which needs the card in a slot:
-- that the XDMA reports a host-to-card transfer complete only after its writes have landed, which
-  `Nic.send` relies on before it writes the header and index over the BAR;
-- the throughput.
+The [hour-long console run](evidence/console_hw_host_rules.log) exercised the PCIe rings on
+the board with the host executor. It did not measure peak throughput or verify DMA ordering
+independently. `Nic.send` relies on XDMA writes reaching the card before the host publishes
+the frame header and ring index over the BAR.
 
 ## The JTAG session
 

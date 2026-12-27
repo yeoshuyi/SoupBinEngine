@@ -15,17 +15,19 @@ Both directions of trading traffic share card port 0 (SFP0):
  └──────────────────────────────┘              └──────────────────────────────────────────┘
 ```
 
+The diagram shows the paths in `top_t2t` simulation. The [board builds](nic.md) use the
+host rings and leave the hot ports disconnected.
+
 ## Why one port
 
-The lab has one cable between the card and the partner NIC. Nothing in the NIC ties a role to a
-port:
-- the receive side of each port has its own match table, so the feed can be routed on either;
-- the flow table and stamper sit on port 0's transmit side, so orders leave on port 0.
+The lab has one cable between the card and the partner NIC. The two roles have different
+constraints.
+- The receive side of each port has its own match table, so the feed can be routed on either.
+- The flow table and stamper sit on port 0's transmit side, so orders leave on port 0.
 
-Putting the feed on port 0 too means one link carries everything the engine does. The feed-decode
-input will select its port with a build parameter (`FEED_PORT`, default 0) that a register reports:
-the topology only changes when cables move, and a run-time multiplexer would sit on the trigger
-path.
+Both `top_feed` and `top_t2t` select the decoder's port at build time with `FEED_PORT` (default 0).
+Set the profile's `feed_port` to match. Changing the profile moves the match rule but cannot
+rewire the decoder. In `top_t2t`, the `feed_port` register reports the built value.
 
 ## The lab profile
 

@@ -343,8 +343,8 @@ It passes when the rules still fire at the end, nothing disarmed before its clos
 host's books equal the exchange's at the same feed message, no frame dropped at the card after
 the start, tokens are unique with every fill matched and the throttle never exceeded, the
 capture stayed live, and KILL stops the orders. `docs/evidence/console_hw_host_rules.log` is an
-hour of it. The runtime kicks the card's 500 ms watchdog between steps, so a step that stalls
-that long disarms every rule; the console logs any step past a quarter of the watchdog with
+hour of it. The runtime kicks the host executor's 500 ms watchdog between steps. A stall
+that long disarms every rule. The console logs any step past a quarter of the watchdog with
 where its time went. Keep heavy jobs (synthesis, parallel test builds) off the machine during a
 soak: the one stall seen, about 16 minutes into an earlier run, came while they ran.
 

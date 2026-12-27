@@ -905,7 +905,7 @@ A rejected login raises \texttt{SessionError}.
 \item \textbf{Hand off.} Once logged in, \texttt{hand\_off(flows, flow)} flushes what the host has in flight and gives the connection to a card flow.
 From then on the card owns SEQ.
 Orders go through the card's stamp (SEQ, ACK, IP ID, checksums) with the session's own token.
-Heartbeats and cancels go through the stamp too, without a token.
+Heartbeats and cancels pass through the stamper without advancing the counter. A cancel carries the original order's token.
 Replies still arrive on the host, which reads them and keeps the card's ACK current.
 \item \textbf{Take back.} \texttt{take\_back()} returns the connection to the host, which carries on from the card's counter, past the tokens the trigger used.
 \item \textbf{Log out,} or keep the session for the next run. \texttt{logout()} needs the connection back on the host, and closes it.
@@ -923,7 +923,7 @@ The card writes the token with a counter in its stamper (\cref{ch:t2t}), and the
 The session partitions the token space so that every token's owner is known when it is used.
 
 \begin{itemize}
-\item Each partition draws from its own range of $10^{12}$ (\texttt{token\_base}), so tokens never repeat across partitions within a day.
+\item The console budgets $10^{12}$ tokens per partition. Each session defaults to \texttt{token\_base=1}. Callers that create several sessions must space the bases far enough apart for both counters. The session does not stop \texttt{host\_token} at the next partition's base.
 \item Within a range, the lower half is counted by \texttt{next\_token}: the host's orders on the host, and the card's counter while it owns the connection, which only the card's trigger uses.
 \item The upper half (\texttt{host\_token}, from \texttt{token\_base} + \texttt{HOST\_TOKENS}, with \texttt{HOST\_TOKENS} = $5\times 10^{11}$) is for host orders sent while the card owns the connection.
 They carry their token and the card sends them without stamping one.
@@ -932,7 +932,7 @@ They carry their token and the card sends them without stamping one.
 The trigger may fire at any moment, even between a host order and its frame going out, and it changes nothing for the host's tokens.
 On the card, an order takes its token only once it is sent: a send that fails never reached the card, so the token is used again.
 On the card, a host frame can be cut short on the line when a hot frame takes the port.
-The client sends it again, so the order still reaches the exchange.
+The client retries the cut frame up to three times (\cref{sec:sw-session-loss}).
 On the host, a send that raises is still queued and retransmitted by TCP, so the order is filed all the same.
 
 \subsection{Recovering from loss}\label{sec:sw-session-loss}
@@ -1014,7 +1014,7 @@ Either can return a new \module{RuleSet}, or \texttt{None} to keep the current o
 \module{Runner} connects a strategy to a \module{Controller} (\cref{lst:sw-runner}).
 It validates each rule set against the card as it is at that moment, because the flows the card owns change with hand-offs.
 A refused set is kept in \texttt{refused} with its reasons, and the card carries on with the last set applied.
-The accepted set is applied with \texttt{keep\_spent}, so moving a limit never hands back credits the card has already spent.
+The controller uses \texttt{keep\_spent} to carry the credit count across limit changes.
 The runner also passes every update to the controller, so rules marked \texttt{rearm} get their credits back when a book returns to continuous trading.
 
 \begin{lstlisting}[language=Python,caption={Putting a strategy's rule set on the block (\file{sw/strategy/api.py}).},label=lst:sw-runner]
@@ -1033,7 +1033,7 @@ The runner also passes every update to the controller, so rules marked \texttt{r
 
 \module{BboLifter} arms one rule per book it trades.
 The rule buys any new offer (an ITCH Add Order on the sell side) at or under the best-bid-and-offer mid less an edge, with an IOC order at that limit.
-It re-centres when the top of the book moves (\cref{lst:sw-lifter}).
+It re-centres when the top changes and both sides have quotes. If either side empties, the previous limit stays in place (\cref{lst:sw-lifter}).
 
 \begin{lstlisting}[language=Python,caption={Re-centring on the best bid and offer (\file{sw/strategy/api.py}).},label=lst:sw-lifter]
     def on_update(self, update: Update, market: MarketBook) -> RuleSet | None:
@@ -1193,7 +1193,7 @@ The tables are written to the shadow bank and swapped, so a trigger sees the old
 Credits sit beside the banks, so an entry whose rows change is disarmed before the swap and gets its new credits after it.
 An entry whose rows, credits and mode all stay the same keeps the credits it has left, so re-applying a rule set after a trade does not hand the spent credits back.
 \texttt{keep\_spent=True} goes further for a moving limit: a changed rule with the name of one in the live image starts with its credits less what that rule has spent.
-The card's credit is read just before the entry is disarmed, so orders still in flight count.
+The controller reads the credit just before it disarms the entry. An order fired between those two accesses can escape the count.
 Credits are then a budget per rule name, not per version of the rule.
 \texttt{apply} writes only the global registers whose value changes, because a write of \texttt{hb\_timeout} restarts the watchdog's count, and re-applying the same watchdog with each new limit would hide a heartbeat that has stopped.
 
@@ -1311,7 +1311,7 @@ There is no cable model, so the capture has no cable rows, and the daemon's \tex
 
 \file{tests/hw/console\_soak.py} serves the console in hw mode and checks it over a run.
 \file{docs/evidence/console\_hw\_host\_rules.log} is an hour of it: 558 orders, 557 fills and 558 commits with unique tokens and no throttle breach, 98\,932 book comparisons with no mismatch, and no frame dropped at the card after the start.
-The runtime kicks the card's \qty{500}{ms} watchdog between steps, so a step that stalls that long disarms every rule; the console logs any step past a quarter of it, with where the time went.
+The runtime kicks the host executor's \qty{500}{ms} watchdog between steps. A stall that long disarms every rule. The console logs where the time went for any step past a quarter of the timeout.
 Heavy jobs on the machine were running during the one stall seen, so keep them off during a soak.
 
 \subsection{One owner thread}

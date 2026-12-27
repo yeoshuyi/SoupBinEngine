@@ -218,13 +218,13 @@ The flip is therefore requested and then granted only when no frame of that flow
 \draw[->] (p) -- node[above,font=\footnotesize]{no frame in progress} (c);
 \draw[->,bend left=35] (c) to node[below,font=\footnotesize]{\sig{own\_req}, then the same wait} (h);
 \end{tikzpicture}
-\caption{Ownership of a flow. The pending state lasts at most the length of one frame. A pending request waits for the frame in progress, and for a frame that is about to begin in the same cycle.}
+\caption{Ownership of a flow. If another frame of the same flow starts as the previous one ends, the request stays pending through the new frame.}
 \label{fig:t2t-owner}
 \end{figure}
 
 The grant logic is short.
 Each flow has a \sig{busy} flag set by \sig{frm\_begin} and cleared by \sig{frm\_end}.
-A pending flip applies when the flow is not busy and no frame of it begins this cycle.
+A pending flip applies on an edge when the flow is idle, no frame of that flow begins and no new ownership request targets it.
 
 \begin{lstlisting}[language=SystemVerilog,caption={The ownership flip and the frame commit (\file{rtl/l2\_flow/flow\_table.sv}).},label=lst:t2t-flip]
 if (own_req) want_fpga[own_flow] <= own_fpga;
@@ -642,17 +642,18 @@ The session reads them and updates its order table (\cref{ch:software}).
 \item \textbf{ACKs.}
 For every segment from the exchange the host writes the new ACK into the flow (the one write the table accepts from the host), then sends its pure ACK through the card's stamp, because only the card knows SEQ.
 \item \textbf{Host orders.}
-\cmd{send\_order} builds a frame with the stamp tag and the token bytes zeroed.
+By default, \cmd{send\_order} zeroes the token bytes for the card to stamp.
+The order session passes \texttt{with\_token=False} to preserve its own token and leave the card's counter alone.
 It refuses a message whose frame would be over 248 bytes, since the ring would keep no copy to resend.
 \item \textbf{Recovery.}
 Every \cmd{poll} reads the ring's new frames of the flow and resends what was lost or cut (\cref{sec:t2t-recovery}).
 \end{itemize}
 
 The token ranges separate the sources of orders so that each token's owner is known.
-A partition draws from its own range of $10^{12}$ tokens.
+The console budgets $10^{12}$ tokens per partition. The host counter has no check against the next partition's base.
 The lower half is counted by \texttt{next\_token}: the host's own orders while it owns the connection, and the card's counter while the card owns it, which only the block's own orders use.
 The card's counter starts where the host's count stopped, and \cmd{take\_back} reads it back, so the two never overlap.
-The upper half starts at \sig{HOST\_TOKENS} = $5\times10^{11}$ and belongs to host orders sent while the card owns the connection.
+The upper half starts $5\times10^{11}$ tokens above the partition base and belongs to host orders sent while the card owns the connection.
 Those frames carry their token and are sent with \sig{s\_ctr} clear, so the card does not stamp one (\file{docs/order\_session.md}).
 
 \subsection{Taking back}
@@ -666,7 +667,7 @@ A tagged frame that reached the stamper after the flip would go out unstamped, w
 If the card takes longer than a second, it raises \texttt{TcpError} and the flow stays the card's.
 \item It flips the flow back, with the same wait for a frame in progress, and reads SEQ, IP ID and counter.
 \item It reads the ring a last time.
-Every committed frame is in it, so a host frame it does not show was cut.
+After accounting for overwritten records, it treats any remaining unaccounted host frames as cut.
 \item What the card sent and the exchange has not acknowledged joins the host's own retransmission.
 \item Cut frames are sent from the host as new data.
 One that needs the card to write its token is given up.
@@ -760,7 +761,7 @@ Its 512-byte register block (\file{csr/t2t.yaml}, \reg{id} \hex{54325431}, ASCII
 \Cref{fig:t2t-e2e} shows where the block sits between the feed and the order port.
 In RTL, \module{t2t\_top} (\file{rtl/l5\_t2t}) holds the registers, the tables, the risk controls, the host fire, the order emitter and the log, and its test checks it against the card model through the driver.
 The CAM's compare inputs and the rules' read port are tied off, \reg{mold\_next} reads 0, and \reg{ctrl.deadline\_margin} and \reg{flow\_mode} are only held and read back: they belong to the feed trigger, which is not built.
-What the block can do on the card today is send an order when the host asks for one (\cref{sec:t2t-fire}).
+In simulation the host can ask the block to send an order (\cref{sec:t2t-fire}).
 
 \subsection{What it does}
 

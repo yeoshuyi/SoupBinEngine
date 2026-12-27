@@ -1,10 +1,16 @@
 # Chapter 11 generators
 
-These scripts turn the packet capture of chapter 11 into LaTeX tables and plot data under
-`data/`.
+The [handbook](../../../../README.md#docs) builds from the tables and plot data in
+`docs/handbook/data/`. You only need the original capture to regenerate them.
 
-The capture is the one `make hw-port0-duplex` saves at `build/port0_duplex.pcap`, copied to
-`data/port0_duplex_jtag.pcap`. Its frame numbers (0-based record index) appear in the scripts.
+## Capture
+
+The [logged run](../../../evidence/port0_duplex_jtag.log) of `make hw-port0-duplex` saved
+1,251 frames to `build/port0_duplex.pcap`. Git ignores pcap files. If you have that capture,
+copy it to `docs/handbook/data/port0_duplex_jtag.pcap`. The scripts use zero-based record
+numbers specific to that run. A new run can change the frame numbers and timestamps.
+
+## Regenerate the tables
 
 Run from the repository root with the repo's Python (the scripts import `sw.pktio` and
 `sw.proto`). The three generators are independent; `cap.py`, `lib.py` and `common.py` are

@@ -9,11 +9,11 @@
 [![ci](https://img.shields.io/github/actions/workflow/status/yeoshuyi/SoupBinEngine/ci.yml?branch=main&label=ci&style=flat-square)](https://github.com/yeoshuyi/SoupBinEngine/actions/workflows/ci.yml)
 [![10GBASE-R](https://img.shields.io/badge/ethernet-10GBASE--R-0A7BBB.svg?style=flat-square)](docs/mac.md)
 [![Part XCKU3P](https://img.shields.io/badge/part-XCKU3P--FFVB676-blue.svg?style=flat-square)](https://github.com/yeoshuyi/AS02MC04-BSP)
-[![Vivado 2025.1](https://img.shields.io/badge/Vivado-2025.1-ED1C24.svg?style=flat-square)](#usage)
+[![Vivado 2025.1](https://img.shields.io/badge/Vivado-2025.1-ED1C24.svg?style=flat-square)](docs/dependencies.md)
 [![SystemVerilog](https://img.shields.io/badge/language-SystemVerilog-8A2BE2.svg?style=flat-square)](rtl)
 [![cocotb + Verilator](https://img.shields.io/badge/tests-cocotb%20%2B%20Verilator-2E8B57.svg?style=flat-square)](tb)
 
-[Status](#status) · [Latency](#latency) · [Usage](#usage) · [Layout](#repository-layout) · [Docs](#docs) · [Attribution](ATTRIBUTION.md) · [BSP](https://github.com/yeoshuyi/AS02MC04-BSP)
+[Hardware](#hardware) · [Status](#status) · [Latency](#latency) · [Usage](#usage) · [Layout](#repository-layout) · [Docs](#docs) · [Handbook (PDF)](docs/handbook/main.pdf) · [Attribution](ATTRIBUTION.md) · [BSP](https://github.com/yeoshuyi/AS02MC04-BSP)
 
 </div>
 
@@ -27,14 +27,14 @@ tick-to-trade engine for the SGX Titan derivatives platform:
 - **In:** Titan ITCH market data (MoldUDP64 over UDP multicast) on SFP0, 10GBASE-R.
 - **Out:** Titan OUCH orders (SoupBinTCP over TCP) on the same port, SFP0. SFP1 is spare
   ([port roles](docs/ports.md)).
-- **Hot path:** an order frame starts leaving the moment an armed Order Book ID is seen. Rule checks
+- **Planned feed trigger:** an order frame starts leaving the moment an armed Order Book ID is seen. Rule checks
   run while the frame is on the wire, and a failed check poisons it with a bad FCS, so the exchange
   drops it. Sequence numbers, order tokens and arming credits only advance on frames that commit.
 - **Host:** owns TCP setup, login and table contents, and drains a fixed-format event log. It
   talks to the card over PCIe (XDMA), or over JTAG on the bench.
 
 The design is built bottom-up from small, generic SystemVerilog modules, each with its own cocotb
-test that also asserts its latency in cycles. The Ethernet layer is our own low-latency 10GBASE-R
+test. Hot-path tests also check latency in cycles. The Ethernet layer is our own low-latency 10GBASE-R
 MAC/PCS: it hands received bytes to the decision logic as they come off the line, and starts a
 transmit frame before its contents are final.
 
@@ -55,28 +55,30 @@ flowchart LR
     classDef planned stroke-dasharray: 5 5
 ```
 
-Dashed stages are still to be built. The parser, risk gate and fire path have run in simulation
-only, not yet on the board.
+The dashed box marks the missing connection between feed decode and order generation.
+In simulation a host write starts the order. The board runs the NIC with the host in charge
+of trading decisions.
+
+## Hardware
+
+| | |
+|---|---|
+| **Board** | [Alibaba AS02MC04](https://github.com/yeoshuyi/AS02MC04-BSP), Kintex UltraScale+ XCKU3P |
+| **Network** | Two SFP28 cages at 10 Gb/s each, with both lab roles on SFP0 |
+| **Host access** | PCIe via XDMA or JTAG on the bench |
 
 ## Status
 
-On the board, port 0 runs full duplex against an Intel X520 acting as the exchange
-([log](docs/evidence/port0_duplex_jtag.log)): ARP and ping both ways, a SoupBinTCP login, OUCH
-orders whose sequence numbers, acknowledgements and checksums the card stamps, the session handed
-back to the host, and four poisoned frames that the X520 drops as CRC errors. The host's order book,
-built from the copy of the feed the card forwards, matches the exchange's level for level. Over
-PCIe, the web console trades the same exchange through the card's rings for an hour
-([log](docs/evidence/console_hw_host_rules.log)).
+✅ verified on hardware · 🚧 in progress · 📋 planned
 
-Not built yet:
-
-- The book ID match and trigger in RTL, which turn a feed message into an order. The rules run in
-  the host executor, a model of the block behind the same register map. The card's risk gate, emitter and
-  log are in RTL and match that model in simulation, with orders fired by the host.
-- The trading block on the board: no board top includes it yet.
-- The wire-to-wire measurement on a cable self-loop
-  ([#11](https://github.com/yeoshuyi/SoupBinEngine/issues/11)).
-- A check of the protocol layouts against the SGX specifications.
+| Feature | Status |
+|---|:---:|
+| [Port 0 against an Intel X520](docs/evidence/port0_duplex_jtag.log) over JTAG | ✅ ARP, ping, SoupBinTCP login, OUCH stamping and hand-back, four CRC drops and matching order books |
+| [Web console over PCIe](docs/evidence/console_hw_host_rules.log) | ✅ One hour of trading against the lab exchange with host rules |
+| [On-card trading block](rtl/l5_t2t) | 🚧 Host fire, risk checks, order emission and logging pass in simulation. Integration into a board top is pending. |
+| Feed-triggered orders | 🚧 Rules run in the host executor. The RTL trigger is incomplete. |
+| [Cable self-loop](https://github.com/yeoshuyi/SoupBinEngine/issues/11) | 📋 Direct wire-to-wire measurement |
+| [Protocol layouts](docs/specs/VERSIONS.md) | 📋 Field checks against the exchange specifications |
 
 Open work is tracked in the [issues](https://github.com/yeoshuyi/SoupBinEngine/issues).
 
@@ -95,7 +97,8 @@ loopback. Each variant was measured over 20 transceiver resets and about 143 mil
 
 **In simulation** ([docs/latency_budget.md](docs/latency_budget.md)), the real MAC/PCS RTL on both
 sides with the decision stages modelled register by register (two-flop synchroniser, transceivers
-excluded). The bounds are asserted in CI, so a change that adds a register fails.
+excluded). CI checks the upper bounds below. In a separate stress test with the read clock
+0.5% slow, the low-latency path allows one extra cycle.
 
 | Boundary | Low-latency MAC/PCS | BSP MAC/PCS |
 |---|---|---|
@@ -107,10 +110,9 @@ About 11 cycles of that is the 88 bytes up to the trigger byte arriving on the l
 
 ## Usage
 
-You need Verilator 5.x, [uv](https://docs.astral.sh/uv/) and GNU Make. For bitstreams and the
-board: Vivado 2025.1 (the free Standard edition covers the XCKU3P) and a JTAG cable on the board's
-header. The board itself is described in the [AS02MC04 BSP](https://github.com/yeoshuyi/AS02MC04-BSP),
-included here as a submodule.
+See [dependencies](docs/dependencies.md) for the simulation tools and Python environment.
+Board tests also need Vivado 2025.1 and a JTAG cable on the board's header.
+The [AS02MC04 BSP](https://github.com/yeoshuyi/AS02MC04-BSP) submodule describes the board.
 
 **1. Set up.**
 
@@ -118,7 +120,7 @@ included here as a submodule.
 git clone --recurse-submodules https://github.com/yeoshuyi/SoupBinEngine.git
 cd SoupBinEngine
 make venv                    # Python tools, cocotb and the test dependencies in .venv
-make help                    # every target and variable
+make help                    # list targets and build settings
 ```
 
 **2. Check it without hardware.** This is what CI runs.
@@ -140,8 +142,18 @@ make hw-eth-ll               # load it and run the link test in transceiver loop
 make hw-eth-ll-latency       # measure the loop latency through the transceivers (~2 min)
 make nic-bit                 # the two-port NIC, host over JTAG
 make nic-pcie-bit            # the same with PCIe as the host channel
-make nic-tap                 # load it and bridge its ports to Linux interfaces (docs/host.md)
-make hw-port0-duplex         # port 0 against the partner NIC running the exchange, over JTAG
+make nic-bit FLOWS=16        # build the JTAG image with an order port
+```
+
+To use the NIC as a Linux network interface, [set up the TAP devices](docs/host.md#a-port-as-a-network-interface)
+and run `make nic-tap`. This optional bridge loads the default JTAG image and runs until Ctrl-C.
+
+For the duplex test, load the 16-flow JTAG image on the card. Cable SFP0 to the partner NIC
+and start the exchange daemon with capture enabled as described in
+[the test setup](tests/hw/port0_duplex.py). The test uses the running image.
+
+```bash
+make hw-port0-duplex         # exercise port 0 and save the log and packet capture
 ```
 
 The default build bypasses the transceiver buffers and uses the one-flop synchroniser.
@@ -151,10 +163,13 @@ Logs from the board are kept in [`docs/evidence/`](docs/evidence).
 **4. Watch the loop in a browser.** The console shows the books, the sessions, the rules, the
 capture and the card's telemetry, and serves them over Tailscale
 ([docs/console.md](docs/console.md)). By default it runs the exchange and the card model in one
-process. With `--hw` it drives the card over PCIe against the exchange daemon on the partner NIC.
+process. Hardware mode requires `--hw --executor host --exchange unix:/run/soupbin/exch.sock`
+for the lab socket shown in the console guide. Build the PCIe image with
+`make nic-pcie-bit FLOWS=16`, load it over JTAG and start the exchange daemon on the partner NIC.
 
 ```bash
-.venv/bin/python -m sw.apps.console          # mock mode; prints http://<tailscale ip>:8410/?token=...
+.venv/bin/python -m sw.apps.console --mock --self-test   # check the loop locally and exit
+.venv/bin/python -m sw.apps.console --host 127.0.0.1     # open the printed URL on this machine
 ```
 
 **5. Change a register map or a protocol layout.** Edit `csr/<block>.yaml` or
@@ -172,7 +187,9 @@ rtl/
   l2_pkt/        packet helpers for the hot path: parsers, framer, taps, checksums, stamping, templates
   l2_flow/       TCP flow hand-off: the flow table, stamper and host commands
   l3_infra/      AXI4-Lite front ends, FIFOs, rings, event log, latency probes, timestamps
-  l5_t2t/        the on-card tick-to-trade block: its banked tables
+  l4_proto/      MoldUDP64 receive, sequence checks and Titan ITCH field taps
+  l5_t2t/        banked tables, risk checks, host fire, order emission and event log
+  top/           feed and trading block integration for simulation
   nic/           the two-port NIC: one cage's datapath, and both cages behind the host map
   common/        shared packages
   csr/           register blocks generated from csr/
@@ -203,7 +220,8 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 
 | Document | Contents |
 |----------|----------|
-| [handbook/](docs/handbook) | The technical handbook in LaTeX: every protocol and block from the wire up, with decoded board captures (`docs/handbook/build.sh` builds the PDF) |
+| [dependencies.md](docs/dependencies.md) | Tools for simulation, board builds and the handbook |
+| [Handbook (PDF)](docs/handbook/main.pdf) | Protocols, hardware and software with decoded board captures. The [LaTeX source](docs/handbook) builds with `docs/handbook/build.sh`. |
 | [mac.md](docs/mac.md) | The BSP MAC/PCS baseline stage by stage, and the loop latency measured on the board |
 | [latency_budget.md](docs/latency_budget.md) | Tick-to-trade budget, where the cycles go, the speculation deadline, one-flop synchroniser MTBF |
 | [nic.md](docs/nic.md) | The two-port NIC: datapath, host channels (JTAG, PCIe), address map, frame rings, resets, match table |
@@ -227,8 +245,8 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 ## Test data
 
 Market data captures are licensed and are never committed. Point `TESTDATA_DIR` at them; tests that
-need them are skipped when it is unset, and everything else runs on synthetic data. A nightly job on
-a self-hosted runner replays the captures through the decode
+need them are skipped when it is unset, and everything else runs on synthetic data. When `NIGHTLY_RUNNER` is set to `true`,
+a [nightly job](.github/workflows/nightly.yml) on a self-hosted runner replays the captures through the decode
 ([pcap replay](docs/feed.md#replaying-pcap-files)). Orders go to the SGX test environment only
 after a mock exchange, and never to production without sign-off.
 

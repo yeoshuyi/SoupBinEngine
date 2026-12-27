@@ -218,7 +218,9 @@ namespace the kernel cannot short-circuit the lab's traffic, and nothing else on
 - `rx-all` must be off. A kernel that took bad-FCS frames would execute an order the card
   poisoned. A veth or a TAP has no such feature, and takes no bad-FCS frames anyway.
 
-`up` refuses the interface that carries the default route, so a typo cannot cut off the host.
+Check that the interface is dedicated to the lab before moving it. `up` checks the default
+IPv4 route (`ip route show default`). It can still move an interface used for an IPv6 connection
+or a more specific route.
 If a step fails, `up` deletes the namespace again. `scripts/exch_netns.sh down` deletes the
 namespace, which hands a physical interface back to the root namespace and deletes a veth pair.
 It refuses while anything still runs in the namespace: a namespace with processes in it outlives

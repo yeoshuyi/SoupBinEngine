@@ -58,28 +58,26 @@ beat on the bus, in the same cycle:
 A field tap can therefore latch a field by its offset in the message, at any alignment, with no
 extra cycle.
 
-**Lengths that land close together.** A length may begin in one beat and end in the next. Two may
-complete in one beat: a 5-byte ITCH Seconds message fits between them. A third in one beat needs two
-messages of 3 bytes or less, which no ITCH message is; it sets `error`, as does a record that runs
-past the payload. Framing then stops for that frame.
+**Lengths that land close together.** Even an empty record takes `LEN_W` bytes for its length.
+The framer can therefore announce up to `ceil(8/LEN_W)` records per 8-byte beat (four for
+MoldUDP64), including one whose length began in the previous beat. Only a record that runs past
+the payload sets `error`. Framing stops and `error` stays high for the rest of that frame.
 
-**Timing.** The state is kept relative to the next beat:
-- how far ahead the next length starts;
-- where the payload and the current message end;
-- how many payload bytes are left after the next length.
+**Timing.** The framer tracks the next length and the payload end relative to the next beat,
+along with the next record index and the index and byte offset of any message still in progress.
+It decodes eight fixed windows in parallel, one for each lane where a length could end, using
+bytes from the previous beat as needed. The saved length position selects the first window.
+Each selected length gives the distance to the next window, so only the selection bits pass
+between slots. The last accepted record determines where the next length starts.
 
-Each beat moves the first three back by its byte count; only a record changes the last. Within a
-beat the decode is small-number arithmetic, since a second length can only land after a message
-shorter than 16 bytes, and "runs past the payload" is one compare. The payload's offset is taken
-from the header parser a cycle after the UDP header ends, so the first length must come at least 16
-bytes into the payload.
+The payload offset arrives from the header parser one cycle after the UDP header ends, so the
+first length must start at least 16 bytes into the payload.
 
 **Tests.**
-- 500 frames per run, with every payload alignment, gaps between beats, and frames cut mid-message.
-- Messages are often tiny, down to 0 bytes, so that two lengths often land in one beat and
-  sometimes three.
-- Runs cover MoldUDP64's layout and two others: a 1-byte length after 16 bytes, and a 4-byte length
-  after 24.
+- At each of eight alignments, 64 pairs of short messages precede a run of empty records and a
+  nonempty record. These cases exercise every slot, up to eight records for a 1-byte length.
+- Another 500 random frames per layout cover gaps, cuts mid-message and payload overruns.
+- The layouts use 1-, 2-, 3- and 4-byte lengths after 16, 20, 20 and 24 header bytes respectively.
 - `make ooc MOD=msg_framer` meets timing at 161.13 MHz.
 
 ## Field taps

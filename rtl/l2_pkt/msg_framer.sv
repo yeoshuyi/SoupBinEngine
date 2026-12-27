@@ -3,23 +3,21 @@
 //
 // The payload (pay_off, pay_len: from the header parser, e.g. the UDP payload) holds a header of
 // HDR_SKIP bytes, then records: a LEN_W-byte big-endian length, then that many message bytes
-// (MoldUDP64: 20 and 2). From registered state and the current beat, the framer decodes up to two
-// lengths that complete in the beat (a length may begin in the previous beat) and gives, for each
-// lane:
+// (MoldUDP64: 20 and 2). From registered state and the current beat, the framer decodes up to
+// ceil(8/LEN_W) lengths (four for MoldUDP64), including a length split across beats. For each
+// lane it gives:
 //   lane_msg   the lane holds a message byte (not a length, the payload header or what follows);
 //   lane_off   its offset in that message (0 is the first byte, e.g. an ITCH message type);
 //   lane_idx   the record's index in the payload, from 0.
 // rec_valid[k] announces a record whose length completed in this beat (k = 0 first), with the
 // frame offset of its first message byte, its length and index. A record that runs past the
-// payload, or a third length completing in one beat (two messages of 3 bytes or less between
-// them), sets error for the rest of the frame and stops the framing; the lanes before it stay
-// marked. error is meaningful with each beat of a frame.
+// payload sets error for the rest of the frame and stops framing. Earlier lanes stay marked.
 //
-// The state is kept relative to the next beat: how far ahead the next length starts (negative if
-// it began in the beat before), the payload's end and the current message's end, which each beat
-// moves back by its byte count; and the payload bytes left after the next length, which only a
-// record changes. A second length can only land in a beat after a message shorter than 16 bytes,
-// so the decode in a beat is small-number arithmetic and a compare or two.
+// Each possible last byte of a length selects a fixed window of the input. Decode these windows
+// in parallel. A short length selects the next window by its distance, so only the selection
+// bits propagate from slot to slot. Even a run of empty messages fits: length completions are
+// at least LEN_W lanes apart. The last accepted record sets the next length's position.
+//
 // pay_valid rises a cycle after the beat that completes the header before the payload, as
 // hdr_parse_l2l4's l4_valid does, and may stay high from the previous frame through the next
 // frame's first beat. It is registered here, so the first length must come at least two beats
@@ -27,13 +25,14 @@
 // Parameters : HDR_SKIP (payload header bytes, at least 16), LEN_W (length bytes, 1..4)
 // Latency    : 0: the lane marks and records are for the beat on the bus (from registered state)
 // Back-press.: none; s_axis_tvalid may have gaps
-// Resources  : about 170 flip-flops, two length decoders, eight lane classifiers
+// Resources  : about 100 flip-flops (LEN_W=2), eight length windows, eight lane classifiers
 
 `default_nettype none
 
 module msg_framer #(
     parameter int unsigned HDR_SKIP = 20,
     parameter int unsigned LEN_W    = 2,
+    localparam int unsigned SLOTS   = (8 + LEN_W - 1) / LEN_W,
     localparam int unsigned FW      = 16   // frame byte offsets and lengths
 ) (
     input  wire              clk,
@@ -51,10 +50,10 @@ module msg_framer #(
     output logic [7:0]       lane_msg,
     output logic [7:0][FW-1:0] lane_off,
     output logic [7:0][7:0]  lane_idx,
-    output logic [1:0]       rec_valid,
-    output logic [1:0][FW-1:0] rec_start,
-    output logic [1:0][FW-1:0] rec_len,
-    output logic [1:0][7:0]  rec_idx,
+    output logic [SLOTS-1:0]       rec_valid,
+    output logic [SLOTS-1:0][FW-1:0] rec_start,
+    output logic [SLOTS-1:0][FW-1:0] rec_len,
+    output logic [SLOTS-1:0][7:0]  rec_idx,
     output logic             error
 );
 
@@ -73,10 +72,8 @@ module msg_framer #(
     logic            bad;        // stopped by an error
     dist_t           len_at;     // where the next length starts
     dist_t           pay_end;    // where the payload ends
-    dist_t           room;       // payload bytes after the next length (pay_end - len_at - LEN_W)
     logic [7:0]      idx_q;      // index of the next record
     logic            cur_q;      // a message is streaming
-    dist_t           cur_left;   // where it ends
     logic [FW-1:0]   cur_off;    // its offset at the next beat's first byte
     logic [7:0]      cur_idx;
 
@@ -90,8 +87,6 @@ module msg_framer #(
     assign nd = dist_t'(n);
 
     typedef logic signed [6:0] near_t;   // a distance inside this beat or just past it
-    wire          end_near = pay_end < 16;
-    wire near_t   end_s    = near_t'(pay_end);
 
     // Byte at distance d from this beat's first byte (-8..7: this beat or the one before).
     function automatic logic [7:0] byte_at(input near_t d);
@@ -107,68 +102,74 @@ module msg_framer #(
         return v[31:FW] != '0 ? '1 : v[FW-1:0];  // too long for any frame: runs past the payload
     endfunction
 
-    // A length starting at distance d completes in this beat and inside the payload.
-    function automatic logic lands(input near_t d);
-        return d + near_t'(LEN_W) <= near_t'(n) && (!end_near || d + near_t'(LEN_W) <= end_s);
-    endfunction
-
-    logic          a_ok, b_ok, a_over, b_over, dense, a_big, b_big;
-    logic [FW-1:0] a_len, b_len;
-    near_t         la, a_start, a_end, b_start, b_end;
-    dist_t         room_b;
+    // Candidate j has its last length byte in lane j and starts its data at j+1.
+    logic [7:0][FW-1:0] lengths;
+    dist_t ends [8];
+    logic [7:0] lands, over;
+    logic [SLOTS-1:0][7:0] hit;  // hit[k][j]: slot k finishes its length in lane j
+    logic [7:0] accepted;
+    logic overflow;
 
     always_comb begin
-        la      = near_t'(len_at);
-        a_ok    = act && len_at < 8 && lands(la);
-        a_len   = length_at(la);
-        a_start = la + near_t'(LEN_W);
-        a_big   = a_len[FW-1:4] != '0;  // ends past this beat
-        a_end   = a_start + near_t'(a_len[3:0]);
-        a_over  = a_ok && dist_t'({2'b00, a_len}) > room;
-
-        room_b  = room - dist_t'(LEN_W) - dist_t'(a_len[3:0]);
-        b_ok    = a_ok && !a_over && !a_big && lands(a_end);
-        b_len   = length_at(a_end);
-        b_start = a_end + near_t'(LEN_W);
-        b_big   = b_len[FW-1:4] != '0;
-        b_end   = b_start + near_t'(b_len[3:0]);
-        b_over  = b_ok && dist_t'({2'b00, b_len}) > room_b;
-        dense   = b_ok && !b_over && !b_big && lands(b_end);
-
-        error     = (bad && in_frame) || a_over || b_over || dense;
-        rec_valid = {b_ok && !b_over, a_ok && !a_over};
-        rec_start = {base + FW'(b_start), base + FW'(a_start)};
-        rec_len   = {b_len, a_len};
-        rec_idx   = {idx_q + 8'd1, idx_q};
-
-        for (int unsigned j = 0; j < 8; j++) begin
-            lane_msg[j] = 1'b0;
-            lane_off[j] = '0;
-            lane_idx[j] = '0;
-            if (s_axis_tvalid && s_axis_tkeep[j]) begin
-                if (cur && dist_t'(j) < cur_left) begin
-                    lane_msg[j] = 1'b1;
-                    lane_off[j] = cur_off + FW'(j);
-                    lane_idx[j] = cur_idx;
-                end else if (rec_valid[0] && near_t'(j) >= a_start && (a_big || near_t'(j) < a_end)) begin
-                    lane_msg[j] = 1'b1;
-                    lane_off[j] = FW'(near_t'(j) - a_start);
-                    lane_idx[j] = idx_q;
-                end else if (rec_valid[1] && near_t'(j) >= b_start && (b_big || near_t'(j) < b_end)) begin
-                    lane_msg[j] = 1'b1;
-                    lane_off[j] = FW'(near_t'(j) - b_start);
-                    lane_idx[j] = idx_q + 8'd1;
+        for (int j = 0; j < 8; j++) begin
+            lengths[j] = length_at(near_t'(j + 1 - LEN_W));
+            ends[j] = dist_t'(j + 1) + dist_t'({2'b00, lengths[j]});
+            lands[j] = nd > dist_t'(j) && pay_end > dist_t'(j);
+            over[j] = ends[j] > pay_end;
+            hit[0][j] = act && len_at == dist_t'(j + 1 - LEN_W);
+        end
+        for (int k = 1; k < SLOTS; k++) begin
+            hit[k] = '0;
+            for (int j = 0; j < 8; j++) begin
+                for (int i = 0; i + LEN_W <= j; i++) begin
+                    hit[k][j] |= hit[k - 1][i] && lengths[i] == FW'(j - i - LEN_W);
                 end
             end
         end
+
+        // If a later length lands, all preceding records necessarily fit.
+        overflow = 1'b0;
+        accepted = '0;
+        rec_valid = '0;
+        rec_start = '0;
+        rec_len = '0;
+        lane_msg = '0;
+        lane_off = '0;
+        lane_idx = '0;
+        for (int j = 0; j < 8; j++) begin
+            if (cur && dist_t'(j) < len_at) begin
+                lane_msg[j] = 1'b1;
+                lane_off[j] = cur_off + FW'(j);
+                lane_idx[j] = cur_idx;
+            end
+        end
+        for (int k = 0; k < SLOTS; k++) begin
+            rec_idx[k] = idx_q + 8'(k);
+            overflow |= |(hit[k] & lands & over);
+            for (int j = 0; j < 8; j++) begin
+                if (hit[k][j] && lands[j] && !over[j]) begin
+                    accepted[j] = 1'b1;
+                    rec_valid[k] = 1'b1;
+                    rec_start[k] |= base + FW'(j + 1);
+                    rec_len[k] |= lengths[j];
+                    for (int l = j + 1; l < 8; l++) begin
+                        if (lengths[j] >= FW'(l - j)) begin
+                            lane_msg[l] = 1'b1;
+                            lane_off[l] |= FW'(l - j - 1);
+                            lane_idx[l] |= rec_idx[k];
+                        end
+                    end
+                end
+            end
+        end
+        lane_msg &= s_axis_tkeep & {8{s_axis_tvalid}};
+        error = (bad && in_frame) || overflow;
     end
 
     // ------------------------------------------------------------------ next state
     // Where the next beat starts, and the payload's start when it is first seen.
     wire [FW-1:0] next_base = s_axis_tvalid ? base + FW'(n) : base;
     wire          start     = in_frame && !active && !bad && pay_valid;
-    wire dist_t   a_next    = dist_t'(la) + dist_t'(LEN_W) + dist_t'({2'b00, a_len});  // a's end
-    wire dist_t   b_next    = a_next + dist_t'(LEN_W) + dist_t'({2'b00, b_len});
 
     always_ff @(posedge clk) begin
         if (s_axis_tvalid) begin
@@ -177,36 +178,33 @@ module msg_framer #(
             in_frame <= !s_axis_tlast;
             len_at   <= len_at - nd;
             pay_end  <= pay_end - nd;
-            cur_left <= cur_left - nd;
             cur_off  <= cur_off + FW'(n);
         end
-        if (a_over || b_over || dense) begin
+        if (overflow) begin
             active <= 1'b0;
             bad    <= 1'b1;
             cur_q  <= 1'b0;
-        end else if (rec_valid[1]) begin
-            cur_q    <= 1'b1;
-            cur_left <= b_next - nd;
-            cur_off  <= FW'(nd - dist_t'(b_start));
-            cur_idx  <= idx_q + 8'd1;
-            idx_q    <= idx_q + 8'd2;
-            len_at   <= b_next - nd;
-            room     <= room_b - dist_t'(LEN_W) - dist_t'({2'b00, b_len});
-        end else if (rec_valid[0]) begin
-            cur_q    <= 1'b1;
-            cur_left <= a_next - nd;
-            cur_off  <= FW'(nd - dist_t'(a_start));
-            cur_idx  <= idx_q;
-            idx_q    <= idx_q + 8'd1;
-            len_at   <= a_next - nd;
-            room     <= room - dist_t'(LEN_W) - dist_t'({2'b00, a_len});
+        end else begin
+            for (int j = 0; j < 8; j++) begin
+                // Later lanes override earlier ones, leaving the last record for the next beat.
+                if (accepted[j]) begin
+                    cur_q   <= 1'b1;
+                    cur_off <= FW'(nd - dist_t'(j + 1));
+                    len_at  <= ends[j] - nd;
+                end
+            end
+            for (int k = 0; k < SLOTS; k++) begin
+                if (rec_valid[k]) begin
+                    cur_idx <= rec_idx[k];
+                    idx_q   <= rec_idx[k] + 8'd1;
+                end
+            end
         end
         if (start) begin
             active  <= 1'b1;
             len_at  <= dist_t'({2'b00, pay_off}) + dist_t'(HDR_SKIP) - dist_t'({2'b00, next_base});
             pay_end <= dist_t'({2'b00, pay_off}) + dist_t'({2'b00, pay_len})
                      - dist_t'({2'b00, next_base});
-            room    <= dist_t'({2'b00, pay_len}) - dist_t'(HDR_SKIP + LEN_W);
         end
         if (s_axis_tvalid && !in_frame) begin  // a new frame
             active <= 1'b0;

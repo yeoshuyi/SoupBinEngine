@@ -9,8 +9,7 @@
 // too short for their type's fields give nothing. Nothing here waits for the FCS verdict: the
 // trigger does.
 //
-// Where it differs from the card model (docs/t2t.md): messages of fewer than 4 bytes are not
-// supported (msg_head drops a third one in a beat); the message list and the MoldUDP64 header end
+// Where it differs from the card model (docs/t2t.md): the message list and the MoldUDP64 header end
 // by the UDP length, the model's by the frame's bytes; an O message is compared late (see
 // itch_trig_win), and so are lane-4 frames' later messages.
 //
@@ -33,14 +32,15 @@
 //              mold_valid for a gap or duplicate at the first message is at t0 + 9 (lane 0) or
 //              t0 + 10 (lane 4), before the first ID's match.
 // Back-press.: none; every input may have gaps
-// Resources  : hdr_parse_l2l4, msg_framer, msg_head, itch_trig_win, mold_next_track (2,277 LUTs,
-//              1,475 FFs)
-// Timing     : 161.13 MHz out of context. in_word and in_valid are combinational from the heads
-//              and the early window (hq_byte to in_word is 4.68 ns, with 1 ns of output delay).
-//              Placed and routed with a 64-entry obid_cam behind it and 3 ns of input delay on
-//              the early window's FIFO-read signals (bytes, valid, last, n; blk, prev and shift
-//              are registers), the slack is +0.091 ns (Vivado 2025.1, xcku3p-1, a throwaway
-//              wrapper of the two run through scripts/ooc_timing.tcl).
+// Resources  : hdr_parse_l2l4, msg_framer, msg_head, itch_trig_win, mold_next_track (3,138 LUTs,
+//              1,401 FFs)
+// Timing     : +0.422 ns slack at 161.13 MHz out of context. in_word and in_valid are
+//              combinational from the heads and the early window.
+//              Before the framer supported four records per beat, a routed wrapper with a
+//              64-entry obid_cam behind itch_trig_rx had +0.091 ns slack (Vivado 2025.1,
+//              xcku3p-1, scripts/ooc_timing.tcl). It used 3 ns of input delay on the early
+//              window's FIFO-read signals (bytes, valid, last, n). blk, prev and shift
+//              were registered.
 
 `default_nettype none
 
@@ -129,8 +129,8 @@ module itch_trig_rx (
     wire [15:0] pay_len = l4.udp_len - 16'(UDP_HEADER);
 
     // ------------------------------------------------------------------ messages
-    logic [1:0]       r_valid;
-    logic [1:0][15:0] r_start, r_len;
+    logic [3:0]       r_valid;
+    logic [3:0][15:0] r_start, r_len;
 
     msg_framer #(
         .HDR_SKIP(MOLD_HEADER),
@@ -147,10 +147,17 @@ module itch_trig_rx (
     logic [1:0][15:0] head_pos, head_len;
     logic [1:0][7:0]  head_byte;
 
+    // Tiny messages count toward sequence numbers but cannot hold any trigger fields.
+    // Skip them before selecting two heads so they cannot crowd out a following Add.
+    logic [3:0] head_candidates;
+    for (genvar i = 0; i < 4; i++) begin : g_candidate
+        assign head_candidates[i] = r_valid[i] && r_len[i] >= 16'd4;
+    end
+
     msg_head u_head (
         .clk, .rst, .s_axis_tdata(trig_rx_tdata), .s_axis_tkeep(trig_rx_tkeep),
         .s_axis_tvalid(trig_rx_tvalid), .s_axis_tlast(trig_rx_tlast),
-        .rec_valid(r_valid), .rec_start(r_start), .rec_len(r_len),
+        .rec_valid(head_candidates), .rec_start(r_start), .rec_len(r_len),
         .beat_at, .head_valid, .head_pos, .head_len, .head_byte, .lost()
     );
 
@@ -167,7 +174,7 @@ module itch_trig_rx (
         hq_len   <= head_len;
         hq_byte  <= head_byte;
         if (trig_rx_tvalid) begin
-            msgs <= (beat_at == '0 ? 16'd0 : msgs) + 16'(r_valid[0]) + 16'(r_valid[1]);
+            msgs <= (beat_at == '0 ? 16'd0 : msgs) + 16'($countones(r_valid));
         end
         if (rst) begin
             hq_valid <= '0;

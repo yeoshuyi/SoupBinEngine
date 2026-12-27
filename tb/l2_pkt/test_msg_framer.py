@@ -2,10 +2,10 @@
 
 A model walks the records and gives, for every beat, the lanes' message, offset and index, the
 records announced, and the error. Payloads start at every offset modulo 8; messages are often
-tiny (down to 0 bytes) so that two lengths complete in one beat, sometimes three (an error), and
-the last record sometimes runs past the payload (an error). Beats have gaps, and the payload's
-offset arrives as hdr_parse_l2l4 gives it: the cycle after the beat that completes the UDP
-header, held from the previous frame through the next frame's first beat.
+tiny (down to 0 bytes) so several lengths can complete in one beat. The last record sometimes
+runs past the payload (an error). Beats have gaps. As in hdr_parse_l2l4, the payload offset
+arrives the cycle after the beat that completes the UDP header and stays valid through the
+next frame's first beat.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ def model(frame: bytes, pay_off: int, pay_len: int, skip: int, len_w: int) -> Ex
         beat = (p + len_w - 1) // 8
         length = int.from_bytes(frame[p : p + len_w], "big")
         start, end = p + len_w, p + len_w + length
-        if end > pay_end or len(e.records.get(beat, [])) == 2:
+        if end > pay_end:
             e.error_beat = beat
             break
         e.records.setdefault(beat, []).append((start, length, idx))
@@ -76,14 +76,34 @@ async def records_at_every_alignment(dut: Any) -> None:
     await RisingEdge(dut.clk)
     await FallingEdge(dut.clk)
     dut.rst.value = 0
-    seen = {"two_in_a_beat": 0, "errors": 0, "records": 0, "straddled": 0, "cut_mid_message": 0}
+    seen = {
+        "two_in_a_beat": 0,
+        "three_or_more": 0,
+        "errors": 0,
+        "records": 0,
+        "straddled": 0,
+        "cut_mid_message": 0,
+    }
+    # Every pair of short messages, then enough empty messages to fill a beat
+    # and a nonempty record whose length and first byte must not be lost.
+    cases = []
+    for align in range(8):
+        for a in range(8):
+            for b in range(8):
+                sizes = [a, b] + [0] * ((8 + len_w - 1) // len_w) + [45]
+                body = bytes(skip) + b"".join(
+                    size.to_bytes(len_w, "big") + rng.randbytes(size) for size in sizes
+                )
+                cases.append((40 + align, body, False))
     for _ in range(500):
         pay_off = rng.randrange(14, 90)
         body = payload(rng, skip, len_w)
+        cases.append((pay_off, body, True))
+    for pay_off, body, may_cut in cases:
         frame = (
             rng.randbytes(pay_off) + body + rng.randbytes(rng.choice([0, 0, 6])) + rng.randbytes(4)
         )
-        if rng.random() < 0.25:  # cut short by the receiver, mid-payload
+        if may_cut and rng.random() < 0.25:  # cut short by the receiver, mid-payload
             frame = frame[: rng.randrange(pay_off + skip, pay_off + len(body) + 1)]
         want = model(frame, pay_off, len(body), skip, len_w)
         ready_beat = (pay_off - 1) // 8  # the beat completing the header before the payload
@@ -139,6 +159,7 @@ async def records_at_every_alignment(dut: Any) -> None:
             error = want.error_beat is not None and k >= want.error_beat
             assert bool(int(dut.error.value)) == error, (k, want.error_beat)
             seen["two_in_a_beat"] += len(recs) == 2
+            seen["three_or_more"] += len(recs) >= 3
             seen["records"] += len(recs)
             seen["straddled"] += any((s - len_w) // 8 < k for s, _, _ in recs)
             await RisingEdge(dut.clk)
@@ -157,9 +178,11 @@ async def records_at_every_alignment(dut: Any) -> None:
         dut.s_axis_tvalid.value = 0
     if len_w == 1:
         del seen["straddled"]  # a one-byte length never straddles two beats
+    if len_w == 4:
+        del seen["three_or_more"]  # at most two four-byte lengths fit
     assert min(seen.values()) >= 20, seen
 
 
-@pytest.mark.parametrize(("skip", "len_w"), [(20, 2), (16, 1), (24, 4)])
+@pytest.mark.parametrize(("skip", "len_w"), [(20, 2), (16, 1), (20, 3), (24, 4)])
 def test_msg_framer(skip: int, len_w: int) -> None:
     run("msg_framer", __file__, {"HDR_SKIP": skip, "LEN_W": len_w}, tag=f"s{skip}_w{len_w}")

@@ -25,9 +25,9 @@ module msg_head (
     input  wire               s_axis_tvalid,
     input  wire               s_axis_tlast,
 
-    input  wire  [1:0]        rec_valid,
-    input  wire  [1:0][15:0]  rec_start,
-    input  wire  [1:0][15:0]  rec_len,
+    input  wire  [3:0]        rec_valid,
+    input  wire  [3:0][15:0]  rec_start,
+    input  wire  [3:0][15:0]  rec_len,
 
     output logic [15:0]       beat_at,     // frame index of this beat's lane 0
     output logic [1:0]        head_valid,
@@ -42,15 +42,15 @@ module msg_head (
 
     // The candidates in stream order: the record waiting from the last beat (its first byte is
     // lane 0 of this one), then this beat's records whose first byte is in this beat.
-    logic [2:0]       here;
-    logic [2:0][15:0] c_pos, c_len;
-    logic [1:0]       later;   // this beat's records whose first byte is in the next beat
+    logic [4:0]       here;
+    logic [4:0][15:0] c_pos, c_len;
+    logic [3:0]       later;   // this beat's records whose first byte is in the next beat
 
     always_comb begin
         here[0]  = s_axis_tvalid && pend_q && s_axis_tkeep[0];
         c_pos[0] = beat_at;
         c_len[0] = pend_len;
-        for (int unsigned k = 0; k < 2; k++) begin
+        for (int unsigned k = 0; k < 4; k++) begin
             logic rec;
             logic in_beat;
             rec          = s_axis_tvalid && rec_valid[k] && rec_len[k] != '0;
@@ -71,7 +71,7 @@ module msg_head (
         head_len   = '0;
         head_byte  = '0;
         lost       = 1'b0;
-        for (int unsigned c = 0; c < 3; c++) begin
+        for (int unsigned c = 0; c < 5; c++) begin
             if (here[c]) begin
                 if (n < 2) begin
                     head_valid[n] = 1'b1;
@@ -90,7 +90,9 @@ module msg_head (
         if (s_axis_tvalid) begin
             beat_at  <= s_axis_tlast ? '0 : beat_at + 16'd8;
             pend_q   <= !s_axis_tlast && |later;
-            pend_len <= later[1] ? rec_len[1] : rec_len[0];
+            for (int k = 0; k < 4; k++) begin
+                if (later[k]) pend_len <= rec_len[k];
+            end
         end
         if (rst) begin
             beat_at <= '0;

@@ -8,7 +8,6 @@ hands the TAP to this process over the control channel, as it does for the conso
 from __future__ import annotations
 
 import os
-import subprocess
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -28,8 +27,8 @@ from sw.pktio.cable import Cable
 from sw.pktio.profile import Profile, apply_port_roles
 from sw.pktio.tap import TapEnd
 from sw.proto import moldudp64, soupbintcp
-from tools.mock_titan.control import ControlClient, ControlError
-from tools.mock_titan.netns import NETNS, SCRIPT, SKIP_REASON, python_in_ns, sudo, tear_down
+from tools.mock_titan.control import ControlError
+from tools.mock_titan.netns import NETNS, SKIP_REASON, RunningExchange, running_exchange
 from tools.mock_titan.test_session import login
 
 pytestmark = pytest.mark.skipif(not NETNS, reason=SKIP_REASON)
@@ -39,41 +38,12 @@ TIMEOUT = 5.0
 SYN = 0x02
 
 
-@dataclass
-class Exch:
-    ns: str
-    tap: str
-    path: str
-    proc: subprocess.Popen[str]
-
-    def control(self) -> ControlClient:
-        return ControlClient(self.path)
-
-
 @pytest.fixture
-def exch(tmp_path: Path) -> Iterator[Exch]:
-    tag = f"{os.getpid() % 100000}"
-    ns, tap = f"exch-n{tag}", f"sbtn{tag}"
-    path = str(tmp_path / "exch.sock")
-    sudo(SCRIPT, "up", tap, "--tap", "--ns", ns)
-    proc: subprocess.Popen[str] | None = None
-    try:
-        proc = subprocess.Popen(
-            python_in_ns(ns, "-m", "tools.mock_titan", "serve", "--control", path, "--tap", tap,
-                         "--capture", tap, "--seed", "3", "--bots-off", "TAKER", "NOISE", "SELLER"),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        )  # fmt: skip
-        deadline = time.monotonic() + TIMEOUT
-        while not os.path.exists(path) and proc.poll() is None:
-            assert time.monotonic() < deadline, "no control socket"
-            time.sleep(0.02)
-        assert proc.poll() is None, proc.stdout.read() if proc.stdout else ""
-        yield Exch(ns, tap, path, proc)
-    finally:
-        tear_down(ns)
-        if proc is not None:
-            proc.wait(TIMEOUT)
-    assert ns not in sudo("ip", "netns", "list").stdout
+def exch(tmp_path: Path) -> Iterator[RunningExchange]:
+    with running_exchange(
+        tmp_path, "--seed", "3", "--bots-off", "TAKER", "NOISE", "SELLER"
+    ) as running:
+        yield running
 
 
 @dataclass
@@ -102,7 +72,9 @@ def cabled(fd: int) -> Card:
     return Card(nic, Cable(card, 0, TapEnd(fd), time.time_ns), [])
 
 
-def test_the_card_logs_in_through_the_tap_and_the_daemon_captures_both_ways(exch: Exch) -> None:
+def test_the_card_logs_in_through_the_tap_and_the_daemon_captures_both_ways(
+    exch: RunningExchange,
+) -> None:
     c = exch.control()
     fd = c.take_tap()
     with pytest.raises(ControlError, match="busy"):  # one cable at a time
@@ -160,7 +132,7 @@ def test_the_card_logs_in_through_the_tap_and_the_daemon_captures_both_ways(exch
     assert exch.proc.wait(TIMEOUT) == 0
 
 
-def test_the_console_loop_trades_the_daemon_over_kernel_tcp(exch: Exch) -> None:
+def test_the_console_loop_trades_the_daemon_over_kernel_tcp(exch: RunningExchange) -> None:
     """The console's whole loop with the daemon as the exchange: the card model fires through the
     TAP into the kernel's TCP, and the checks of the in-process loop hold."""
     rt = Runtime(Config(mode=Mode.NETNS, exchange=exch.path, seed=3))

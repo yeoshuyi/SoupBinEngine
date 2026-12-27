@@ -111,8 +111,8 @@ About 11 cycles of that is the 88 bytes up to the trigger byte arriving on the l
 ## Usage
 
 See [dependencies](docs/dependencies.md) for the simulation tools and Python environment.
-Board tests also need Vivado 2025.1 and a JTAG cable on the board's header. The board itself is described in the [AS02MC04 BSP](https://github.com/yeoshuyi/AS02MC04-BSP),
-included here as a submodule.
+Board tests also need Vivado 2025.1 and a JTAG cable on the board's header.
+The [AS02MC04 BSP](https://github.com/yeoshuyi/AS02MC04-BSP) submodule describes the board.
 
 **1. Set up.**
 
@@ -142,9 +142,11 @@ make hw-eth-ll               # load it and run the link test in transceiver loop
 make hw-eth-ll-latency       # measure the loop latency through the transceivers (~2 min)
 make nic-bit                 # the two-port NIC, host over JTAG
 make nic-pcie-bit            # the same with PCIe as the host channel
-make nic-tap                 # load it and bridge its ports to Linux interfaces (docs/host.md)
 make nic-bit FLOWS=16        # build the JTAG image with an order port
 ```
+
+To use the NIC as a Linux network interface, [set up the TAP devices](docs/host.md#a-port-as-a-network-interface)
+and run `make nic-tap`. This optional bridge loads the default JTAG image and runs until Ctrl-C.
 
 For the duplex test, load the 16-flow JTAG image on the card. Cable SFP0 to the partner NIC
 and start the exchange daemon with capture enabled as described in

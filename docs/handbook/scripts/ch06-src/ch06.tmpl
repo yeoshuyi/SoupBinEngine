@@ -273,7 +273,8 @@ Register & Offset & Value & Meaning \\
 \subsection{The demultiplexer}
 
 \module{line_demux} puts the pieces together.
-It owns one \module{line_hdr_fields}, one \module{line_match_entry} per table entry, and two FIFOs.
+Its classifier, \module{line_classify}, owns one \module{line_hdr_fields} and one \module{line_match_entry} per table entry; a second \module{line_classify} on the MAC's stream gives the trigger the same answer earlier.
+\module{line_demux} adds the FIFOs.
 The decision for a frame is made after beat 4, but the frame's first beat has already passed.
 So the first stage holds the beats back until the decision is known.
 
@@ -283,7 +284,7 @@ The route is the entry's sink set, plus the host sink if the mirror bit is set.
 If no entry hits, the default is the host sink alone.
 An entry that matches with no sinks and no mirror drops the frame, which is how software blocks a kind of traffic.
 
-@@LST|rtl/l1_line/line_demux.sv|79-90|SystemVerilog|lst:nic-demuxroute|The priority choice in \module{line_demux}@@
+@@LST|rtl/l1_line/line_classify.sv|68-78|SystemVerilog|lst:nic-demuxroute|The priority choice in \module{line_classify}@@
 
 Three FIFOs keep order.
 \begin{itemize}[nosep]
@@ -297,7 +298,7 @@ The \sig{m_axis_tvalid} output is a vector with one bit per sink, so a frame sen
 There is no back-pressure: both sinks must always accept.
 The ring writer does, because it drops a frame it cannot store.
 
-@@LST|rtl/l1_line/line_demux.sv|132-153|SystemVerilog|lst:nic-demuxpop|Releasing a frame once its decision exists@@
+@@LST|rtl/l1_line/line_demux.sv|114-135|SystemVerilog|lst:nic-demuxpop|Releasing a frame once its decision exists@@
 
 \paragraph{Latency.}
 The first beat leaves 2 cycles after the beat that holds byte 37, or 6 cycles after the first beat in if the input has no gaps.

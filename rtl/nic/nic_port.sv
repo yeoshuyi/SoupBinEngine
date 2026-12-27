@@ -4,6 +4,8 @@
 //   receive : MAC -> eth_rx_strip_fcs -> line_demux -> sink 0: host_pkt_rx (the host ring)
 //                                                   -> sink 1: hot_rx_* (market data, for the
 //                                                      hot path and the feed copy)
+//             MAC -> trig_*: its early window, aligned stream (FCS included), FCS verdict and
+//             start, and line_classify's hot/host flag, for a trigger that can't wait for hot_rx
 //   transmit: hot_tx_* (input 0, early start) and host_pkt_tx (input 1) -> line_mux
 //             [-> flow_stamper, with FLOWS > 0] -> MAC
 // With FLOWS > 0 the port is an order port: a flow table of FLOWS TCP flows, which the host sets up
@@ -41,10 +43,13 @@
 //              hot_tx_end and hot_tx_poisoned 1 cycle after the last-beat handshake at the MAC's
 //              transmit input; hot_tx_seq_valid and hot_tx_seq 1 cycle after the first-beat
 //              handshake there; flow_end_valid 3 cycles after the frame's last beat leaves the FCS
-//              strip (see flow_watch); flow_owned 0 from the flow table
+//              strip (see flow_watch); flow_owned 0 from the flow table. The trig_* taps: early_*
+//              and sof as eth_rx_ll's, rx_* 1 cycle after the early block (lane 0), the verdict
+//              from eth_rx_fcs, class_valid 1 cycle after the rx beat holding byte 37
 // Back-press.: hot_tx_tready; none on receive
-// Resources  : the MAC/PCS, line_demux, line_mux, two host rings, port_stats and its crossing;
-//              with FLOWS, flow_table, flow_host, flow_stamper, flow_watch and retx_ring
+// Resources  : the MAC/PCS, line_classify, line_demux, line_mux, two host rings, port_stats and
+//              its crossing; with FLOWS, flow_table, flow_host, flow_stamper, flow_watch and
+//              retx_ring
 
 `default_nettype none
 
@@ -74,6 +79,24 @@ module nic_port
 
     input  match_entry_t [ENTRIES-1:0] entries,
     input  wire                        preempt_en,
+
+    // receive taps for a trigger (clk), none of them delayed to the rings
+    output logic                       trig_early_valid,
+    output logic [63:0]                trig_early_bytes,
+    output logic [63:0]                trig_early_prev,
+    output logic [11:0]                trig_early_blk,
+    output logic                       trig_early_shift,
+    output logic                       trig_early_last,
+    output logic [2:0]                 trig_early_n,
+    output logic [63:0]                trig_rx_tdata,
+    output logic [7:0]                 trig_rx_tkeep,
+    output logic                       trig_rx_tvalid,
+    output logic                       trig_rx_tlast,
+    output logic                       trig_fcs_valid,
+    output logic                       trig_fcs_bad,
+    output logic                       trig_sof,
+    output logic                       trig_class_valid,
+    output logic                       trig_class_hot,
 
     output logic [63:0]                hot_rx_tdata,
     output logic [7:0]                 hot_rx_tkeep,
@@ -163,8 +186,9 @@ module nic_port
         .clk(clk), .rst(rst), .rx_clk(rx_clk), .rx_rst(rx_rst),
         .serdes_rx_data(serdes_rx_data), .serdes_tx_data(serdes_tx_data),
         .block_lock(block_lock), .cdc_overflow(cdc_overflow), .sof(sof), .bad_block(),
-        .early_valid(), .early_bytes(), .early_prev(), .early_blk(), .early_shift(),
-        .early_last(), .early_n(),
+        .early_valid(trig_early_valid), .early_bytes(trig_early_bytes),
+        .early_prev(trig_early_prev), .early_blk(trig_early_blk),
+        .early_shift(trig_early_shift), .early_last(trig_early_last), .early_n(trig_early_n),
         .m_axis_rx_tdata(mac_rx_tdata), .m_axis_rx_tkeep(mac_rx_tkeep),
         .m_axis_rx_tvalid(mac_rx_tvalid), .m_axis_rx_tlast(mac_rx_tlast),
         .m_axis_rx_tuser(mac_rx_tuser), .fcs_valid(fcs_valid), .fcs_bad(fcs_bad),
@@ -182,6 +206,23 @@ module nic_port
     line_ts #(.TS_W(64), .USE_MARK(1'b1)) ts_i (
         .clk(clk), .rst(rst), .now(now), .mark(sof), .tvalid(mac_rx_tvalid), .tready(1'b1),
         .tlast(mac_rx_tlast), .first(mac_first), .ts_sof(mac_ts)
+    );
+
+    // ------------------------------------------------------------------ trigger taps
+    assign trig_rx_tdata  = mac_rx_tdata;
+    assign trig_rx_tkeep  = mac_rx_tkeep;
+    assign trig_rx_tvalid = mac_rx_tvalid;
+    assign trig_rx_tlast  = mac_rx_tlast;
+    assign trig_fcs_valid = fcs_valid;
+    assign trig_fcs_bad   = fcs_bad;
+    assign trig_sof       = sof;
+
+    // The hot/host flag straight from the aligned stream: line_demux below decides the same from
+    // the same table, but only after the FCS strip.
+    line_classify #(.ENTRIES(ENTRIES), .SINKS(2), .HOST_SINK(0), .HOT_SINK(1)) trig_class_i (
+        .clk(clk), .rst(rst), .entries(entries),
+        .tdata(mac_rx_tdata), .tkeep(mac_rx_tkeep), .tvalid(mac_rx_tvalid), .tlast(mac_rx_tlast),
+        .class_valid(trig_class_valid), .class_hot(trig_class_hot), .class_route(), .class_entry()
     );
 
     logic [63:0] rx_tdata;

@@ -35,6 +35,7 @@ from sw.hal.t2t import (
     CREDIT_MAX,
     HEADER_BYTES,
     KILL_KEY,
+    MAX_FRAME,
     ROW_WORDS,
     SEVERAL_ENTRIES,
     TAPS,
@@ -86,6 +87,12 @@ GATES = (
 def beat(byte: int) -> int:
     """The cycle, counted from the frame's first beat, in which a byte of it passes."""
     return byte // BYTES_PER_CYCLE
+
+
+def order_end(fire: int, length: int) -> int:
+    """The cycle of an order's last beat, on the same count as fire. A header row's length above
+    MAX_FRAME counts as MAX_FRAME, the frame a whole template slot fills."""
+    return fire + TX_START + beat(PREAMBLE + min(length, MAX_FRAME) + FCS - 1)
 
 
 @dataclass(frozen=True)
@@ -522,7 +529,7 @@ class MockT2t:
         bank = self.banks[self.active]
         header = bank[Table.HEADERS][cam.flow] if cam.flow < self.flows else [0] * 13
         length = header[12]
-        order_end = fire + TX_START + beat(PREAMBLE + length + FCS - 1)
+        end = order_end(fire, length)
         sof = order.sof
         now = sof + fire
         # The card works the risk gates out the cycle before fire, so they see that cycle's state;
@@ -534,7 +541,7 @@ class MockT2t:
             self._log(
                 LogRecord(
                     reason, entry, cam.flow, order.confirmed, order.msg_type, order.obid,
-                    order.sequence, sof, fire, order_end, order.verdict, order.price,
+                    order.sequence, sof, fire, end, order.verdict, order.price,
                     order.quantity, tcp_seq, self.credits[entry],
                 ),
                 sent,
@@ -566,7 +573,7 @@ class MockT2t:
             Reason.RULE_MISS: lambda: order.confirmed and not order.passes,
             Reason.BUSY: lambda: now <= self.busy_until,
             Reason.DEADLINE: lambda: (
-                order.verdict + self._field("ctrl", "deadline_margin") > order_end
+                order.verdict + self._field("ctrl", "deadline_margin") > end
                 if order.feed
                 else False
             ),
@@ -584,7 +591,7 @@ class MockT2t:
         self._count(Reason.FIRED)
         sent = self.sends
         self.sends += 1
-        self.busy_until = sof + order_end
+        self.busy_until = sof + end
         bucket.take(bucket_period)
 
         def commit() -> None:
@@ -594,9 +601,7 @@ class MockT2t:
             outcome(Reason.COMMITTED, tcp_seq, sent)
 
         def poison() -> None:
-            self.poisons.refill(
-                sof + order_end, poison_period, self._field("limits", "poison_burst")
-            )
+            self.poisons.refill(sof + end, poison_period, self._field("limits", "poison_burst"))
             self.poisons.take(poison_period)
             if poison_period and self.poisons.level == 0:
                 self.poison_limited = True
@@ -607,5 +612,5 @@ class MockT2t:
             else:
                 outcome(Reason.BAD_TEMPLATE, tcp_seq, sent)
 
-        self.pending.append((sof + order_end, poison if poisoned else commit))
+        self.pending.append((sof + end, poison if poisoned else commit))
         self.pending.sort(key=lambda p: p[0])

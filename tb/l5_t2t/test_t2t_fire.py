@@ -191,8 +191,7 @@ class Bench:
                 int(dut.stop_flow.value),
                 int(dut.stop_order_end.value),
             )
-            # the model counts an over-long row's length whole; the card sends and counts 240
-            assert got_stop == (record.reason, record.entry, record.flow, order_end(length))
+            assert got_stop == (record.reason, record.entry, record.flow, record.order_end)
             assert (record.sof, record.fire) == (now, 0)
         assert int(dut.swap_hold.value) == (fired or go or now <= self.emit_end), f"cycle {now}"
         await FallingEdge(dut.clk)

@@ -83,7 +83,7 @@ async def the_boundary_is_the_models(dut: Any) -> None:
     for msg_type in "AECDP":
         for confirmed in (False, True):
             for at in range(MESSAGE_AT, MESSAGE_AT + 8):
-                for length in (HEADER_BYTES + 1, 56, 57, 60, 171, MAX_FRAME):
+                for length in (HEADER_BYTES + 1, 56, 57, 60, 61, 171, MAX_FRAME):
                     for margin in (0, 2, 255):
                         fire = fire_of(msg_type, at, confirmed)
                         slack = poison_at(fire, length) - margin - VERDICT_DELAY

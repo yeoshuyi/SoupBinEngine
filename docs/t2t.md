@@ -330,8 +330,9 @@ flow header row's length and `deadline_margin`. One cycle later it gives `late`,
 record. As in the model and `t2t_fire`, a header length above 240 bytes counts as 240.
 
 The fire times follow the trigger path in [latency_budget.md](latency_budget.md); the trigger
-RTL's tests are to confirm them. The verdict and the emitter's last beat are measured on the MAC
-and the block (`tb/top/test_top_t2t.py`). `sw/hal/test_mock_t2t.py` asserts the largest ingress
+RTL's tests are to confirm them. The verdict is measured on the receive MAC
+(`tb/l0_eth/test_eth_rx_ll.py`) and the emitter's last beat on the block
+(`tb/top/test_top_t2t.py`). `sw/hal/test_mock_t2t.py` asserts the largest ingress
 frame that commits for a given order length and margin.
 
 ## A host fire

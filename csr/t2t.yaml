@@ -40,8 +40,8 @@ registers:
         access: rw
         reset: 2
         description: >
-          Cycles the ingress FCS verdict must come before the order's last beat; a trigger that
-          would miss it is suppressed.
+          Cycles the ingress FCS verdict must come before the last cycle the order can be
+          poisoned in; a trigger that would miss it is suppressed.
   - name: flow_mode
     offset: 0x40
     count: 16

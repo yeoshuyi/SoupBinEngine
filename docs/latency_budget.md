@@ -58,13 +58,24 @@ Compared with the BSP path, the changes are:
 ## Speculation deadline
 
 A committed order must not leave before the ingress frame's FCS has been checked:
-- the verdict arrives 2 cycles after the frame's last beat;
-- the poison decision is made on the order's last beat;
-- with a 171-byte order, ingress frames of up to **229 bytes including FCS** get their verdict in
-  time.
+- the registered verdict is out at most 6 cycles after the beat with the frame's last FCS byte,
+  counted as the card model counts (`tb/l0_eth/test_eth_rx_ll.py`), and the registered poison can
+  use it a cycle later, 7 cycles after that beat;
+- the poison decision is made on the emitter's last beat, ceil(length / 8) - 1 cycles after fire;
+- with a 171-byte order in speculative mode, for an Add Order first in its packet, ingress frames
+  of up to **224 bytes including FCS** pass the `DEADLINE` gate with `deadline_margin` 0, and up
+  to **208 bytes** with the default margin of 2. Confirmed mode fires 3 cycles later for the same
+  message, so its limits are 24 bytes higher.
 
-Every cycle saved on the trigger path moves the order's end earlier, so it shrinks this limit by
-8 bytes. The test asserts the limit.
+A later message in the packet fires later, so its frame may be that much longer. Every cycle
+saved on the trigger path moves the emitter's last beat earlier, so it shrinks these limits by
+8 bytes.
+
+The harness measures the boundary on its modelled pipeline, gearbox pauses included, and asserts
+that frames of up to 229 bytes get the verdict before the order's last beat is handed to the MAC.
+A registered poison needs it a cycle earlier, which takes 8 bytes off that: 221. The gate counts
+no receive pause, so the last bytes under its margin 0 limit are not guaranteed; the default
+margin keeps clear of them (see `docs/t2t.md`).
 
 ## Levers not yet taken
 

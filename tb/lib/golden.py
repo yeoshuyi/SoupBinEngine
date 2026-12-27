@@ -25,9 +25,9 @@ from sw.apps.t2tsession.session import TOKEN
 from sw.flow.packet import ACK, FIN, PSH, RST, Segment, build_segment
 from sw.hal.flows import Flow, FlowTag
 from sw.hal.mock_nic import MockNic, SentFrame
-from sw.hal.mock_t2t import feed_packet
+from sw.hal.mock_t2t import feed_packet, poison_at
 from sw.hal.nic import Nic
-from sw.hal.t2t import LogRecord, Reason, T2t
+from sw.hal.t2t import LogRecord, Reason, T2t, Table
 from sw.pktio import pcap
 from sw.pktio.profile import ORDER_PORT, Profile, apply_port_roles
 from sw.proto import soupbintcp
@@ -294,7 +294,8 @@ class _Run:
         self.hot: list[SentFrame] = []
         self.host: list[HostFrame] = []
         # each record, the hot frame it is the outcome of, and the hot frames sent before it
-        self.log: list[tuple[LogRecord, int | None, int]] = []
+        # (record, hot frame sent, sends before it, the flow's row length when it was logged)
+        self.log: list[tuple[LogRecord, int | None, int, int]] = []
         self.ends: list[int] = []  # each hot frame's last beat, by send number
         self.first_seq: dict[int, int] = {}  # by a feed frame's start cycle: its packet's sequence
         assert self.card.t2t is not None
@@ -304,7 +305,9 @@ class _Run:
     def _observe(self, record: LogRecord, sent: int | None) -> None:
         # a stop is logged as it happens; a sent order's record comes on its last beat
         before = self.block.sends if sent is None else sent
-        self.log.append((record, sent, before))
+        # the length as it is now: a later bank swap or header write must not change its slack
+        length = self.block.banks[self.block.active][Table.HEADERS][record.flow][12]
+        self.log.append((record, sent, before, length))
 
     def step(self, event: Event) -> None:
         match event:
@@ -364,7 +367,7 @@ class _Run:
         self.host.append(HostFrame(sent.data, sent.poison, len(self.hot)))
 
     def _slacks(
-        self, record: LogRecord, sent: int | None, before: int
+        self, record: LogRecord, sent: int | None, before: int, length: int
     ) -> tuple[int | None, int | None]:
         if sent is None and record.reason not in (Reason.BUSY, Reason.DEADLINE):
             return None, None
@@ -373,9 +376,9 @@ class _Run:
         if not record.msg_type:  # a host fire has no deadline
             return busy, None
         margin = self.image.rules.globals.deadline_margin
-        return busy, record.order_end - record.verdict - margin
+        return busy, poison_at(record.fire, length) - record.verdict - margin
 
-    def _decision(self, record: LogRecord, sent: int | None, before: int) -> Decision:
+    def _decision(self, record: LogRecord, sent: int | None, before: int, length: int) -> Decision:
         msg = None
         if record.msg_type:  # a host fire has none
             msg = (record.sequence, record.sequence - self.first_seq[record.sof])
@@ -383,21 +386,23 @@ class _Run:
         if sent is not None:
             outcome = Outcome.POISON if self.hot[sent].poison else Outcome.COMMIT
             order = self.hot[sent].data
-        slacks = self._slacks(record, sent, before)
+        slacks = self._slacks(record, sent, before, length)
         return Decision(msg, record.entry, outcome, record.reason, order, *slacks)
 
     def finish(self) -> Result:
         self.card.cycles += SETTLE
         counters = self.t2t.counters()  # the read brings the last orders to their last beats
         assert len(self.hot) == self.block.sends, "a hot frame was missed on the wire"
-        sends = sorted((sent, r.sof + r.order_end) for r, sent, _ in self.log if sent is not None)
+        sends = sorted(
+            (sent, r.sof + r.order_end) for r, sent, _, _ in self.log if sent is not None
+        )
         self.ends = [end for _, end in sends]
         credits = [self.t2t.credit(i) for i in range(len(self.image.rules.rules))]
         # only a trigger or a host fire has an order's last beat; a disarm event has none
         return Result(
             decisions=[self._decision(*entry) for entry in self.log if entry[0].order_end],
-            records=[r for r, _, _ in self.log],
-            events=[r for r, _, _ in self.log if not r.order_end],
+            records=[r for r, _, _, _ in self.log],
+            events=[r for r, _, _, _ in self.log if not r.order_end],
             counters=counters,
             credits=credits,
             host_frames=self.host,

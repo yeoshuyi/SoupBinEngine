@@ -257,7 +257,7 @@ Offset & Register / field & Bits & Acc & Reset & Description \\
 \rowcolor{gray!12} \texttt{0x00C} & \texttt{feed\_\allowbreak{}port} & 0 & const & \texttt{0} & The port the trigger listens to (a build parameter). Build parameter. \\
 \rowcolor{gray!12} \texttt{0x010} & \texttt{ctrl} & & & & Global settings. A trigger also needs the card not killed (kill). \\
  & \quad \texttt{arm\_\allowbreak{}all} & 1 & rw & \texttt{0} & Triggers may fire at all. \\
- & \quad \texttt{deadline\_\allowbreak{}margin} & 15:8 & rw & \texttt{2} & Cycles the ingress FCS verdict must come before the order's last beat; a trigger that would miss it is suppressed. \\
+ & \quad \texttt{deadline\_\allowbreak{}margin} & 15:8 & rw & \texttt{2} & Cycles the ingress FCS verdict must come before the last cycle the order can be poisoned in; a trigger that would miss it is suppressed. \\
 \rowcolor{gray!12} \texttt{0x040}\newline $+\,$\texttt{0x4}$\,i$, $i<16$ & \texttt{flow\_\allowbreak{}mode} & & & & Send mode per flow. \\
  & \quad \texttt{confirmed} & 0 & rw & \texttt{0} & 0 fires at the last Order Book ID byte and poisons the order if a rule fails; 1 waits for the message's rule fields, so only a bad ingress FCS can poison it. \\
 \rowcolor{gray!12} \texttt{0x014} & \texttt{bank} & & & & The table banks. \\

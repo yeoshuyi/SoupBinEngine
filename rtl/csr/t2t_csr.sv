@@ -22,7 +22,8 @@
 //   0x010 ctrl: Global settings. A trigger also needs the card not killed (kill).
 //        rw    [1]     arm_all = 0x0  Triggers may fire at all.
 //        rw    [15:8]  deadline_margin = 0x2  Cycles the ingress FCS verdict must come before the
-//                      order's last beat; a trigger that would miss it is suppressed.
+//                      last cycle the order can be poisoned in; a trigger that would miss it is
+//                      suppressed.
 //   0x040 flow_mode x16 (stride 0x4): Send mode per flow.
 //        rw    [0]     confirmed = 0x0  0 fires at the last Order Book ID byte and poisons the
 //                      order if a rule fails; 1 waits for the message's rule fields, so only a bad

@@ -66,7 +66,7 @@ BLOCK = Block(
                     width=8,
                     access=Access.RW,
                     reset=0x2,
-                    description="Cycles the ingress FCS verdict must come before the order's last beat; a trigger that would miss it is suppressed.\n",
+                    description="Cycles the ingress FCS verdict must come before the last cycle the order can be poisoned in; a trigger that would miss it is suppressed.\n",
                 ),
             ),
             description="Global settings. A trigger also needs the card not killed (kill).",

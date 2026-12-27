@@ -12,6 +12,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, ReadOnly, RisingEdge
 
 from sw.hal.mock_t2t import (
+    CONFIRMED_DELAY,
     FCS,
     FIRE_DELAY,
     MOLD_HEADER,
@@ -19,6 +20,7 @@ from sw.hal.mock_t2t import (
     VERDICT_DELAY,
     beat,
     order_end,
+    poison_at,
 )
 from sw.hal.t2t import HEADER_BYTES, MAX_FRAME, TAPS, Reason
 from sw.hal.test_mock_t2t import Card, add, executed_with_price, order_frame
@@ -38,7 +40,9 @@ def fire_of(msg_type: str, at: int, confirmed: bool) -> int:
     for offset, size in ((tap.quantity, 8), (tap.price, 4)):
         if offset is not None:
             last = max(last, at + offset + size - 1)
-    return beat(last if confirmed else at + tap.order_book_id + 4 - 1) + FIRE_DELAY
+    if confirmed:
+        return beat(last) + CONFIRMED_DELAY
+    return beat(at + tap.order_book_id + 4 - 1) + FIRE_DELAY
 
 
 class Bench:
@@ -64,7 +68,7 @@ class Bench:
         await RisingEdge(d.clk)
         await ReadOnly()
         verdict, end = verdict_of(total), order_end(fire, length)
-        late = verdict + margin > end
+        late = verdict + margin > poison_at(fire, length)
         self.before = (late, verdict, end)
         assert self.outputs() == self.before, (total, fire, length, margin)
         self.seen[late] += 1
@@ -79,10 +83,10 @@ async def the_boundary_is_the_models(dut: Any) -> None:
     for msg_type in "AECDP":
         for confirmed in (False, True):
             for at in range(MESSAGE_AT, MESSAGE_AT + 8):
-                for length in (HEADER_BYTES + 1, 60, 61, 171, MAX_FRAME):
+                for length in (HEADER_BYTES + 1, 56, 57, 60, 61, 171, MAX_FRAME):
                     for margin in (0, 2, 255):
                         fire = fire_of(msg_type, at, confirmed)
-                        slack = order_end(fire, length) - margin - VERDICT_DELAY
+                        slack = poison_at(fire, length) - margin - VERDICT_DELAY
                         total = (slack + 1) * 8 - FCS - 14
                         if not 0 <= total < 0xFFFF:
                             continue
@@ -105,7 +109,7 @@ async def random_frames_and_orders_match_the_model(dut: Any) -> None:
         fire = fire_of(rng.choice("AECDP"), at, confirmed)
         length = rng.choice([rng.randint(HEADER_BYTES + 1, MAX_FRAME), rng.choice(lengths)])
         margin = rng.choice([0, 1, 2, 255, rng.randrange(256)])
-        near = 8 * (order_end(fire, length) - margin) - 24 + rng.randint(-24, 24)
+        near = 8 * (poison_at(fire, length) - margin - VERDICT_DELAY) - 16 + rng.randint(-24, 24)
         total = rng.choice([min(max(near, 0), 0xFFFF), rng.randrange(1 << 16), 0, 0xFFFF])
         await bench.check(total, fire, length, margin)
     top = (1 << int(dut.FIRE_W.value)) - 1
@@ -128,7 +132,8 @@ async def fed_frames_get_the_models_decision_and_record(dut: Any) -> None:
             probe = Card(confirmed=confirmed)
             probe.feed(message)
             (first,) = probe.t2t.read_log()
-            limit = (first.order_end - margin - VERDICT_DELAY + 1) * 8 - FCS
+            last_beat = poison_at(first.fire, length)
+            limit = (last_beat - margin - VERDICT_DELAY + 1) * 8 - FCS
             if limit < base:  # no frame holding the message is late by so little
                 continue
             reached.add((message[0], confirmed, margin))

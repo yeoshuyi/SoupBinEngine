@@ -928,7 +928,7 @@ In \emph{confirmed} mode it waits for the rule fields, so only a bad ingress FCS
 \subsection{Cycle-level timing}
 
 \cref{tab:t2t-times} lists the model's trigger-path constants, counted in card cycles from the ingress frame's first beat.
-They follow the latency harness (\file{docs/latency\_budget.md}), and the trigger RTL's tests are to confirm them.
+The fire times follow the latency harness (\file{docs/latency\_budget.md}), and the trigger RTL's tests are to confirm them; the verdict and the emitter's last beat are measured on the MAC and the block.
 
 \begin{table}[tb]
 \centering
@@ -939,15 +939,19 @@ They follow the latency harness (\file{docs/latency\_budget.md}), and the trigge
 Point & When \\
 \midrule
 fire, speculative & 3 cycles after the beat that holds the Order Book ID's last byte \\
-fire, confirmed & 3 cycles after the beat that holds the last rule field's last byte \\
+fire, confirmed & 4 cycles after the beat that holds the last rule field's last byte \\
 order's preamble & 1 cycle after fire \\
+last chance to poison (\texttt{poison\_at}) & fire + $\lceil \mathrm{length} / 8 \rceil$ $-$ 1, the emitter's last beat \\
 order's last beat & fire + 1 + the beat of the order's last FCS byte, counted from its preamble \\
-ingress FCS verdict & 2 cycles after the ingress frame's last beat \\
+ingress FCS verdict & 7 cycles after the ingress frame's last beat \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 The three cycles to fire are the FIFO write, the synchroniser and the match register.
+Confirmed mode takes one more, to compare the rule fields.
+The MAC's registered verdict is out after 5 or 6 cycles for a frame starting in lane 0 and 6 for one starting in lane 4.
+The poison is registered, so that no combinational path runs from the receive check into the transmit path, which makes the figure 7.
 The ingress frame's end is known before it ends, because it comes from the IPv4 total length.
 
 The harness splits the trigger-path cycles by step.
@@ -1023,12 +1027,13 @@ The transceiver buffer bypass (\sig{GT\_BYPASS}) saves 7.1 cycles (\qty{44}{ns})
 \subsection{The speculation deadline}
 
 A committed order must not leave before the ingress frame's FCS has been checked.
-The verdict arrives 2 cycles after the ingress frame's last beat.
-The poison decision is made on the order's last beat.
-The gate \texttt{DEADLINE} suppresses a trigger if the verdict would come later than the order's last beat minus \reg{deadline\_margin} cycles (reset value 2).
-For a 171-byte order, ingress frames up to 229 bytes including FCS get their verdict in time.
-Each cycle saved on the trigger path moves the order's end earlier and shrinks that limit by 8 bytes.
-The harness asserts the limit, so a change that adds a register fails CI (\file{docs/latency\_budget.md}).
+The registered poison can first use the verdict 7 cycles after the beat with the ingress frame's last FCS byte.
+The poison decision is made on the emitter's last beat, 2 or 3 cycles before the order's last beat on the line.
+The gate \texttt{DEADLINE} suppresses a trigger if the verdict would come later than that beat minus \reg{deadline\_margin} cycles (reset value 2).
+For a 171-byte order in speculative mode and a message first in its packet, ingress frames up to 224 bytes including FCS pass with no margin, and up to 208 bytes with the default margin.
+The gate counts no receive gearbox pause, which can delay the verdict by a cycle, so a margin of at least 1 is wanted near the limit.
+Each cycle saved on the trigger path moves the order's end earlier and shrinks the limit by 8 bytes.
+The harness asserts that frames of up to 229 bytes get their verdict before the last beat is handed to the MAC on its modelled pipeline, 221 bytes once the poison's register is counted, so a change that adds a register fails CI (\file{docs/latency\_budget.md}).
 
 \subsection{Pre-emption}
 
@@ -1304,9 +1309,9 @@ Table update after a write, flip or frame end & 1 cycle & \file{flow\_table.sv} 
 Host flow command & about 10 host-clock cycles busy & \file{flow\_host.sv} \\
 \texttt{cdc\_cmd} crossing & 3 to 4 cycles each way & \file{cdc\_cmd.sv} \\
 Trigger path, low-latency MAC & 6.0--7.0 cycles (\qty{37}{ns}--\qty{43}{ns}) & harness model \\
-Fire after trigger byte & 3 cycles & \file{t2t.md} \\
-Ingress FCS verdict & 2 cycles after the last beat & \file{t2t.md} \\
-Largest ingress frame that still commits a 171-byte order & 229 bytes with FCS & \file{latency\_budget.md} \\
+Fire after trigger byte & 3 cycles (4 confirmed) & \file{t2t.md} \\
+Ingress FCS verdict & 7 cycles after the last beat & \file{t2t.md} \\
+Largest ingress frame that still commits a 171-byte order, speculative & 208 bytes with FCS (224 with no margin) & \file{latency\_budget.md} \\
 Host fire: write handshakes to beat 0 on the hot port & 3 cycles & \file{t2t\_top.sv} \\
 CAM match after the Order Book ID's last byte & 1 cycle & \file{obid\_cam.sv} \\
 Retransmit ring & 128 slots of 256 bytes, 127 readable & \file{retx\_ring.sv} \\

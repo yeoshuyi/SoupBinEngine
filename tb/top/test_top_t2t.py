@@ -9,6 +9,12 @@ The host fire's latency is measured at the block's window and at port 0's MAC: t
 leaves 3 cycles after the fire write (the later of its AW and W handshakes), and the commit comes
 0 or 1 cycles after the model's order_end, which is counted from the fire decision, 2 cycles after
 the write. Each cycle the transmit gearbox pauses adds one.
+
+The emitter's last beat, the last chance to poison the frame, is checked against the card model's
+poison_at. The emitter has no register between go and beat 0, and line_mux takes a beat each cycle
+unless the MAC holds it back, so the last beat is taken ceil(len/8) - 1 cycles after go, plus those
+stalls. With no gearbox pause hot_tx_end comes 2 cycles after it at every length: the frame is past
+poisoning before the port reports it.
 """
 
 from __future__ import annotations
@@ -23,7 +29,7 @@ from cocotb.triggers import ClockCycles, ReadOnly, RisingEdge, with_timeout
 from scapy.layers.inet import IP, TCP
 from scapy.layers.l2 import Ether
 
-from sw.hal.mock_t2t import FCS, PREAMBLE, TX_START, beat
+from sw.hal.mock_t2t import FCS, PREAMBLE, TX_START, beat, poison_at
 from sw.hal.nic import Nic
 from sw.hal.regmaps.t2t import BLOCK
 from sw.hal.t2t import (
@@ -176,6 +182,9 @@ class Watch:
         self.writes: list[int] = []
         self.starts: list[int] = []
         self.ends: list[int] = []
+        self.goes: list[int] = []  # the emitter's go cycles
+        self.lasts: list[int] = []  # the cycles its last beats are taken
+        self.stalls: set[int] = set()  # cycles the hot input holds a beat back
         self.pauses: set[int] = set()
         cocotb.start_soon(self._run(dut))
 
@@ -199,6 +208,13 @@ class Watch:
                 aw = w_at = None
             if not int(mac.en.value):
                 self.pauses.add(self.cycle)
+            if int(block.u_emit.go.value):
+                self.goes.append(self.cycle)
+            if int(block.hot_tx_tvalid.value):
+                if not int(block.hot_tx_tready.value):
+                    self.stalls.add(self.cycle)
+                elif int(block.hot_tx_tlast.value):
+                    self.lasts.append(self.cycle)
             if int(port.hot_tx_started.value):
                 self.starts.append(self.cycle)
             if int(port.hot_tx_end.value):
@@ -275,18 +291,23 @@ async def a_host_fire_takes_the_stated_cycles(dut: Any) -> None:
 
     fired = await host()
     assert len(watch.writes) == len(watch.starts) == len(watch.ends) == len(fired)
+    assert len(watch.goes) == len(watch.lasts) == len(fired)
     unpaused = set()
     for i, (length, logged) in enumerate(fired):
         write, start, end = watch.writes[i], watch.starts[i], watch.ends[i]
         order_end = TX_START + beat(PREAMBLE + length + FCS - 1)
         assert logged == order_end
         paused = watch.paused(i)
+        go, last = watch.goes[i], watch.lasts[i]
+        stalls = sum(go <= c < last for c in watch.stalls)
+        assert last - go == poison_at(0, length) + stalls, f"{length} bytes, {stalls} stalls"
         late_start = start - (write + START_BLOCK_AFTER)
         assert late_start == sum(c < start for c in paused), f"start block {start - write} after"
         after = end - (write + FIRE_DECIDED) - order_end - len(paused)
         assert after == (1 if 1 <= length % 8 <= 4 else 0), f"{length} bytes: end {after} after"
         if not paused:
             unpaused.add(length % 8)
+            assert end - last == 2, f"{length} bytes: end {end - last} after the last beat"
     assert unpaused == set(range(8)), "every length class seen without a gearbox pause"
 
 

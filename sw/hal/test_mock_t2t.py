@@ -9,7 +9,16 @@ from sw.flow.tcp import Counter
 from sw.hal.csr import BusError
 from sw.hal.flows import CtrFormat, Flow
 from sw.hal.mock_nic import MockNic
-from sw.hal.mock_t2t import BYTES_PER_CYCLE, FCS, FIRE_DELAY, PREAMBLE, TX_START, VERDICT_DELAY
+from sw.hal.mock_t2t import (
+    BYTES_PER_CYCLE,
+    CONFIRMED_DELAY,
+    FCS,
+    FIRE_DELAY,
+    PREAMBLE,
+    TX_START,
+    VERDICT_DELAY,
+    poison_at,
+)
 from sw.hal.nic import Nic
 from sw.hal.t2t import (
     HEADER_BYTES,
@@ -254,7 +263,7 @@ def test_speculative_poisons_a_rule_failure_and_confirmed_sends_nothing() -> Non
     assert not poisoned
     (_, record) = confirmed.t2t.read_log()
     price_end = 14 + 20 + 8 + 20 + 2 + 30 + 4
-    assert record.confirmed and record.fire == (price_end - 1) // BYTES_PER_CYCLE + FIRE_DELAY
+    assert record.confirmed and record.fire == (price_end - 1) // BYTES_PER_CYCLE + CONFIRMED_DELAY
 
 
 def test_a_bad_ingress_fcs_poisons_the_order() -> None:
@@ -328,11 +337,10 @@ def test_one_hot_frame_in_flight_per_flow() -> None:
 def test_the_fcs_deadline() -> None:
     length = len(order_frame())
     fire = (14 + 20 + 8 + 20 + 2 + 13 + 4 - 1) // BYTES_PER_CYCLE + FIRE_DELAY
-    order_end = fire + TX_START + (PREAMBLE + length + FCS - 1) // BYTES_PER_CYCLE
     margin = 2
     base = 14 + 20 + 8 + 20 + 2 + len(add())  # the ingress frame without padding
     # The largest ingress frame (with FCS) whose verdict comes in time:
-    limit = (order_end - margin - VERDICT_DELAY + 1) * BYTES_PER_CYCLE
+    limit = (poison_at(fire, length) - margin - VERDICT_DELAY + 1) * BYTES_PER_CYCLE
     ok, late = Card(credits=2), Card(credits=2)
     ok.feed(add(), pad=limit - FCS - base)
     late.feed(add(), pad=limit - FCS - base + 1)

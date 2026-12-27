@@ -30,7 +30,7 @@ All three exclude the GTY transceiver's own latency, which is measured on hardwa
 - **About 11 cycles of every wire figure are the 88 bytes up to the trigger byte arriving on the
   line.** No design can remove those.
 - **Beyond spec, with a read clock 0.5 % slow:** the clock crossing occasionally holds a block one
-  extra cycle, giving at most 17, 8 and 21 cycles.
+  extra cycle. The low-latency limits are 21 cycles on the wire, 8 from the trigger and 17 in the fabric.
 
 ## Where the trigger-path cycles go (low-latency path)
 

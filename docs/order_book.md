@@ -1,8 +1,8 @@
 # Host order book
 
-The FPGA's hot path holds no book. It matches armed Order Book IDs and checks each message's own
-fields against limits the host sets. The host keeps the full book, so strategy logic can decide
-what to arm and with which limits.
+The host keeps the full book so strategy logic can choose which Order Book IDs to arm and
+which limits to set. The diagram shows the intended FPGA path. The hardware console still
+matches IDs and checks message fields in the host executor.
 
 ```text
 exchange feed ──► card ──► hot path: Order Book ID match + limits ──► order out (SFP0)
@@ -11,16 +11,17 @@ exchange feed ──► card ──► hot path: Order Book ID match + limits �
                                                                 └── rules back to the card
 ```
 
-The book is built from the copy of the feed that the card forwards. It therefore sees exactly the
-frames the FPGA triggers on. At full feed rate that copy travels over PCIe; until then the book
-runs on pcap files and in simulation.
+The card mirrors feed traffic to the host receive ring. The [hardware console](console.md)
+reads it over PCIe. The same book also runs on pcap files and in simulation. If the ring fills,
+the host can miss a frame that reached the hot path.
 
 ## Why the host
 
-SGX Titan ITCH is market by order. An add carries the order's side, price and quantity, but an
-execution or a delete carries only the order ID and side. Even the best bid and offer therefore need
-a table of every live order. That table, gap recovery from snapshots, and the verification that goes
-with them all sit naturally in software. The board has no external memory.
+SGX Titan ITCH is market by order. An add carries the order's side, price and quantity.
+Executions report the quantity traded and can include a trade price. To update the resting
+level on an execution or delete, the host looks up the order by side and order ID within its
+book. Even the best bid and offer therefore need a table of every live order. The host maintains the
+table and recovers from gaps using snapshots. The board has no external memory.
 
 ## Structure
 
@@ -48,7 +49,7 @@ order count. That is the usual cue for strategy logic to recompute its rules. Or
 
 ## Fed from the card
 
-The book reads the same frames the FPGA triggers on. One match table entry on the feed port
+One match table entry on the feed port
 (`sw.pktio.feed.feed_entry`) sends the market-data group to the hot path and, with its mirror bit,
 into the host receive ring as well:
 

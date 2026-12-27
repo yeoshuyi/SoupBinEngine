@@ -33,7 +33,8 @@ The globals are the block's settings (`arm_all`, `deadline_margin`, the watchdog
 poison limiter, `max_outstanding`, `disarm_ports`), plus two host-side limits: `max_quantity`
 and `max_notional` (quantity times price, in price units) per order.
 
-Rules are tried in order. The first one whose types take a message is the one that triggers.
+The first rule matching both the Order Book ID and the ITCH message type wins. If its other
+checks fail, the block does not try a later rule.
 
 ## Validation
 
@@ -65,8 +66,8 @@ sit beside the banks, though, so:
 
 `apply(image, keep_spent=True)` is for a strategy that moves its limits as the market moves. A
 changed rule with the name of one in the live image starts with its credits less what that rule
-has spent. The card's credit is read just before the entry is disarmed, so orders still in flight
-count. Credits are then a budget per rule name, not per version of the rule.
+has spent. The controller reads the remaining credits immediately before disarming the entry.
+An order fired between those two accesses can escape the count.
 
 `apply` refuses an image larger than the block and builds every register word before its first
 write, so a value that does not fit changes nothing. It writes only the global registers whose

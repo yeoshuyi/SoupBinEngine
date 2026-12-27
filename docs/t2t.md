@@ -14,6 +14,14 @@ register window and its eight ring windows. Its 512-byte register block repeats 
 window. `sw.hal.t2t.T2t` drives it over any bus. `MockNic(flows=N, t2t=True)` puts the model
 there.
 
+`rtl/top/top_t2t.sv` puts the block in the NIC: `nic_core` with port 0 as the order port, the feed
+decode on `FEED_PORT` as in `top_feed`, and `t2t_top` behind this window, crossed into the line
+clock. Its tests run the host-fired order scenario of `tb/lib/t2t_orders.py` on the RTL and compare
+everything it observes with the model's run of the same scenario (`tb/top/test_top_t2t_orders.py`),
+and check one host fire on the wire with scapy (`tb/top/test_top_t2t.py`). The host must not access
+the window while it resets the line side: a line reset just after the block takes an access drops
+the answer.
+
 ## Registers
 
 | Register | What it holds |

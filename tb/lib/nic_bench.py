@@ -74,11 +74,10 @@ async def start_nic_core(dut: Any) -> SimBus:
     Clock(dut.clk, 6206, unit="ps").start()
     cocotb.start_soon(both_rx_clocks(dut))
     Clock(dut.host_clk, 10, unit="ns").start()
+    if hasattr(dut, "hot_tx_tvalid"):  # a top that drives the hot inputs itself has none
+        for name in ("hot_tx_tvalid", "hot_tx_tstart", "hot_tx_tlast", "hot_tx_tuser"):
+            getattr(dut, name).value = 0
     for name in (
-        "hot_tx_tvalid",
-        "hot_tx_tstart",
-        "hot_tx_tlast",
-        "hot_tx_tuser",
         "serdes_rx_data",
         "qpll0_lock",
         "tx_done",

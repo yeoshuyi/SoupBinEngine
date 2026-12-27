@@ -270,6 +270,13 @@ A bound for a field the message type lacks passes:
 
 A message shorter than its type's fields is not a trigger.
 
+In RTL the check is `t2t_rules` (`rtl/l5_t2t`), not yet wired into `t2t_top`. It takes the rule
+row as the rules table stores it, the message's type and side bytes, and its price and quantity,
+each with a flag that says the type has the field. One cycle later it gives `pass`, which is
+`Rule.passes` and the type mask together, and a flag for each check, so that a type the rule does
+not take (not a trigger) is told apart from a rule that fails. Its two bounds checks are
+`range_cmp`, `lo <= x <= hi`, signed for the price and unsigned for the quantity, also one cycle.
+
 ### Several rules on one book
 
 A book can have more than one CAM entry, as long as no message type is in two of their type
@@ -300,6 +307,12 @@ Time is in card cycles (8 bytes a cycle), counted from the ingress frame's first
 
 - The 3 cycles to fire are the FIFO write, the synchroniser and the match register.
 - The ingress frame's end comes from its IPv4 Total Length, so it is known before the frame ends.
+
+In RTL the `DEADLINE` gate is `deadline_check` (`rtl/l5_t2t`), not yet wired into `t2t_top`. It
+takes the ingress frame's IPv4 Total Length, the fire cycle (which carries the send mode), the
+flow header row's length and `deadline_margin`. One cycle later it gives `late`, the model's
+`verdict + deadline_margin > order_end`, with that `verdict` and `order_end` for the log record.
+As in `t2t_fire`, a header length above 240 bytes counts as 240; the model uses the row's length.
 
 These follow the trigger path in [latency_budget.md](latency_budget.md); the trigger RTL's tests
 are to confirm them. `sw/hal/test_mock_t2t.py` asserts the largest ingress frame that commits for

@@ -124,6 +124,7 @@ class OrderSession:
     host_token: int = 0  # the next token of a host order while the card owns the connection
     _matches: set[tuple[str, int]] = field(default_factory=set)  # executions already filed
     _cancel_sent: set[str] = field(default_factory=set)  # tokens a Cancel was sent for
+    _cancel_owed: list[str] = field(default_factory=list)  # to send again behind a resent order
 
     def __post_init__(self) -> None:
         if not self.next_token:
@@ -206,7 +207,8 @@ class OrderSession:
         A take-back that fails because the connection is lost still ends the hand-off's tokens.
         After a card reset the count is gone and the trigger may have used any of them, so
         `next_token` goes past all the card's: orders then take host tokens, and there is no
-        further hand-off with this partition's range."""
+        further hand-off with this partition's range. The session is then closed until `login`
+        with a new client."""
         was_on_card = self.on_card
         try:
             self.next_token = self.client.take_back()
@@ -215,6 +217,7 @@ class OrderSession:
                 end = self.client.card_end
                 self.next_token = self.token_base + HOST_TOKENS if end is None else end
                 self._card_tokens[-1][1] = self.next_token
+                self.state = SessionState.CLOSED  # no order or heartbeat on a lost connection
             raise
         self._card_tokens[-1][1] = self.next_token
         self._follow_cuts()
@@ -292,10 +295,11 @@ class OrderSession:
             order = self.orders.get(_entered_token(payload))
             if order is not None and order.status is OrderStatus.SENT:
                 order.status = OrderStatus.UNSENT
-        for payload in self.client.take_cut_resends():
-            token = _entered_token(payload)
-            if token in self._cancel_sent and self.state is SessionState.OPEN:
-                self._send_cancel(token)
+        resent = map(_entered_token, self.client.take_cut_resends())
+        self._cancel_owed += [t for t in resent if t in self._cancel_sent]
+        while self._cancel_owed and self.state is SessionState.OPEN:
+            self._send_cancel(self._cancel_owed[0])  # still owed if this raises
+            del self._cancel_owed[0]
 
     def _file_card_token(self, m: Decoded) -> Order | None:
         """The trigger's order behind the first reply for a token the card's counter gave.

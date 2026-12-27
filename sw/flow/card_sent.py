@@ -27,6 +27,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from itertools import accumulate
+from typing import NoReturn
 
 from sw.flow.packet import SEQ_MOD, Segment, TcpError, parse_segment, seq_lt
 from sw.hal.flows import RetxFrame
@@ -35,6 +36,7 @@ from sw.pktio.udp import FrameError
 DUP_ACKS = 3
 CUT_TRIES = 3  # resends of one cut host frame before it is given up: it may never get through
 SETTLE_S = 0.01  # far longer than a frame spends between the transmit ring and the ring copy
+UNTOLD = "frames were overwritten in the retransmit ring: which host frames went out is unknown"
 
 
 @dataclass
@@ -93,7 +95,7 @@ class CardSent:
         """Take the ring's frames since `since`, of which `head` have been written. `sent_to` is
         the flow's SEQ, read before the last of them, for when some were overwritten unread: the
         newest of this flow's may be among those, with none after it to show the gap. TcpError if
-        which host frames went out can no longer be told."""
+        which host frames went out can no longer be told, or a frame is damaged: then for good."""
         if self._broken:
             raise TcpError(self._broken)
         self.since = head
@@ -119,7 +121,9 @@ class CardSent:
         """A frame was queued for the card to stamp, the port's transmit count then `mark`."""
         self._pending.append(HostFrame(payload, with_token, mark, tries))
 
-    def settle(self, read_at: float, now: float, taken: Callable[[int], bool]) -> list[HostFrame]:
+    def settle(
+        self, read_at: float, now: Callable[[], float], taken: Callable[[int], bool]
+    ) -> list[HostFrame]:
         """The host frames to send again, once the ring has been read, starting at `read_at`.
         `taken(mark)` says whether the card has taken the frames up to `mark`. Those already
         resent CUT_TRIES times go to `abandoned`."""
@@ -133,10 +137,14 @@ class CardSent:
             if p.taken_at is None:
                 if not taken(p.mark):
                     break
-                p.taken_at = now
+                p.taken_at = now()  # after the look: never before the card had it
         cut, self._cut = self._cut, []
         self.abandoned += [p.payload for p in cut if p.tries >= CUT_TRIES]
         return [p for p in cut if p.tries < CUT_TRIES]
+
+    def put_back(self, frames: Sequence[HostFrame]) -> None:
+        """Frames `settle` gave out that could not be sent: it gives them out again."""
+        self._cut[:0] = frames
 
     def take_unshown(self) -> list[HostFrame]:
         """Every host frame the ring has not shown, oldest first. Once the flow is the host's
@@ -227,7 +235,7 @@ class CardSent:
         sizes = list(accumulate((len(p.payload) for p in self._pending), initial=0))
         enough = [i for i in matches if sizes[i] >= self._missing]
         if len(enough) != 1 or sizes[enough[0]] != self._missing or self._card_frames_unseen(later):
-            self._give_up()
+            self._give_up(UNTOLD)
         return enough[0]
 
     def _fill_to_the_end(self) -> None:
@@ -235,14 +243,12 @@ class CardSent:
         if self._missing and self._pending:
             filled = sum(len(p.payload) for p in self._pending) == self._missing
             if not filled or self._card_frames_unseen([]):
-                self._give_up()
+                self._give_up(UNTOLD)
             self._pending.clear()
         self._missing, self._card_in_hole = 0, False
 
-    def _give_up(self) -> None:
-        self._broken = (
-            "frames were overwritten in the retransmit ring: which host frames went out is unknown"
-        )
+    def _give_up(self, why: str) -> NoReturn:
+        self._broken = why
         self._pending.clear()  # none of them may be sent again
         self._cut.clear()
         raise TcpError(self._broken)
@@ -251,7 +257,8 @@ class CardSent:
         try:
             return parse_segment(frame)
         except FrameError as e:
-            raise TcpError(f"a frame in the retransmit ring is damaged: {e}") from e
+            # The batch is left half read, so a frame of it that did go out would seem cut.
+            self._give_up(f"a frame in the retransmit ring is damaged: {e}")
 
     def _add(self, s: Segment, frame: bytes, now: float) -> None:
         self.reach(s.seq, now)

@@ -18,7 +18,7 @@ from sw.apps.t2tsession.session import (
 )
 from sw.flow.card_sent import CUT_TRIES, SETTLE_S
 from sw.flow.packet import parse_segment, seq_lt
-from sw.flow.tcp import TcpClient, TcpError
+from sw.flow.tcp import State, TcpClient, TcpError
 from sw.hal.flows import RETX_SLOTS, Field
 from sw.hal.mock_flows import MockFlowTable
 from sw.pktio.cable import Direction
@@ -347,6 +347,19 @@ def test_after_a_card_reset_every_token_the_card_could_have_used_is_passed() -> 
     with pytest.raises(TcpError, match="reset"):
         session.take_back()
     assert not session.on_card and session.next_token == session.token_base + HOST_TOKENS
+    assert session.state is SessionState.CLOSED and session.client.state is State.LOST
+    with pytest.raises(SessionError, match="closed"):
+        s.enter(0)
+    with pytest.raises(SessionError, match="new client"):
+        session.login()
+    before, beats = len(s.lab.captured), session.heartbeats_sent
+    for _ in range(1500):  # past a heartbeat's time, with the exchange still talking
+        s.lab.step()
+        session.poll()
+    port = s.lab.profile.local_ports[0]
+    sent = [c for c in s.lab.captured[before:] if c.direction is Direction.FROM_CARD]
+    assert not [c for c in sent if c.frame[34:36] == port.to_bytes(2, "big")]
+    assert session.heartbeats_sent == beats
     del s.sessions[1]  # its flow went with the reset too
     s.ring_at = 0  # and the ring's count, which this test's own record follows
     log_in_again(session)

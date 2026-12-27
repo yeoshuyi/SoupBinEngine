@@ -256,7 +256,7 @@ def test_a_host_order_cut_short_on_the_card_is_sent_again() -> None:
     assert [r.text("order_token") for r in s.replies] == [later.token, cut.token]
 
 
-def test_a_cut_order_left_last_is_sent_again_before_the_take_back() -> None:
+def test_a_cut_order_left_last_is_sent_from_the_host_at_the_take_back() -> None:
     lab, _ = lab_with_market_maker()
     s = session(lab, 0)
     s.login()
@@ -282,5 +282,29 @@ def test_a_cancel_behind_an_order_found_cut_at_the_take_back_is_sent_again() -> 
     cut = s.enter(7, "B", 1, 900)
     s.cancel(cut.token)  # it commits; the order it is for did not
     s.take_back()
+    settle(lab, [s])
+    assert (cut.status, cut.cancel_reason) == (OrderStatus.DONE, CancelReason.USER)
+
+
+def test_a_cancel_owed_to_a_resent_order_survives_a_full_transmit_ring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, _ = lab_with_market_maker()
+    s = session(lab, 0)
+    s.login()
+    s.hand_off(lab.nic.flows(), 0)
+    cut_once(lab, host_token(0))
+    cut = s.enter(7, "B", 1, 900)
+    s.cancel(cut.token)
+    send = lab.nic.send
+
+    def refuse(port: int, frames: list[bytes], **kwargs: object) -> int:
+        cancel = b"UX" + cut.token.encode() in frames[0]
+        return 0 if cancel else send(port, frames, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(lab.nic, "send", refuse)
+    with pytest.raises(TcpError, match="stayed full"):
+        settle(lab, [s], 2.0)
+    monkeypatch.undo()
     settle(lab, [s])
     assert (cut.status, cut.cancel_reason) == (OrderStatus.DONE, CancelReason.USER)

@@ -251,7 +251,8 @@ frames only. The pending host frames older than the next one the ring shows are 
 their lengths fill the hole exactly, no other pending frame could be the one shown, and the card
 sent nothing of its own there (its frames each take a token, so the next one shown, or else the
 flow's counter, tells). With none older, there is nothing to decide. In every other case the client
-raises `TcpError` and resends nothing more. `take_back()` raises it too, but still takes the flow
+raises `TcpError` and resends nothing more, as it does for good after a damaged frame in the ring.
+`take_back()` raises it too, but still takes the flow
 back, leaving the card's next token in `card_end` (`None` after a reset).
 
 **Resending what the card sent.** `give_to_fpga` needs a card with a retransmit ring, and notes its
@@ -284,6 +285,11 @@ card's SEQ and IP ID:
 5. Holes in the stream are still checked by `poll()`.
 6. Cut frames are sent from the host as new data. One that needs the card to write its token is
    given up.
+
+If step 2 or 3 finds the connection lost (a reset card, or host frames that cannot be told apart),
+`take_back()` raises and the client is `State.LOST`: it sends nothing more on the connection, not
+even an ACK. A frame a full transmit ring refuses is not lost: a cut frame is offered again at the
+next `poll()`, and at a take-back the host's retransmission sends it.
 
 **Counters.** `Counter` gives the counter's layout and encodes its starting value: BCD digits for
 decimal, the value itself for hex and binary.

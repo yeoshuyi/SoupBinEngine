@@ -66,7 +66,8 @@ The session does no resending of its own: its `TcpClient` does (see
   and the connection is finished. So it is when frames were overwritten while host frames were
   unaccounted for and it cannot be told which of them went out: resending one that did would send
   the order twice. Call `take_back()` (which then raises `TcpError` too), then `login()` with a
-  new `TcpClient`; the replay tells which orders reached the exchange. One that never did gets no
+  new `TcpClient`. A `take_back()` that fails like this closes the session: until that login it
+  refuses orders and sends no heartbeat, since nothing says where the stream stands; the replay tells which orders reached the exchange. One that never did gets no
   reply and stays `SENT`: after such an error, treat an order still `SENT` once the replay is in
   as unconfirmed.
 - **A card reset** also takes the card's token count. The trigger may have used any of the
@@ -113,3 +114,14 @@ tick-to-trade block and the exchange: orders from the trigger and the host, hear
 and acknowledgements, a take-back with a loss outstanding, a ring overrun, and 10 % random loss on
 the order connections. `tb/lib/t2t_retx.py` is a shorter run of the same kind that any card can
 be put through.
+
+`sw/apps/t2tsession/test_retransmit_netns.py` runs the recovery against the exchange daemon's
+kernel TCP instead, with the card model cabled to it through a TAP: a lost fired order, host order
+and reply, a cut order, and a take-back with a loss outstanding. It is skipped without
+`SOUPBIN_NETNS=1`, which needs `sudo -n`. Each test starts a daemon in a network namespace named
+after the test process, so an exchange already running on the machine is not touched:
+
+```
+SOUPBIN_NETNS=1 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider \
+    sw/apps/t2tsession/test_retransmit_netns.py
+```

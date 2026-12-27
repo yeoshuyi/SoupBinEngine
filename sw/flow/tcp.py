@@ -19,6 +19,7 @@ tests can drive it.
 
 from __future__ import annotations
 
+import contextlib
 import random
 import time
 from collections.abc import Callable, Sequence
@@ -26,7 +27,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Protocol
 
-from sw.flow.card_sent import SETTLE_S, CardSent
+from sw.flow.card_sent import SETTLE_S, CardSent, HostFrame
 from sw.flow.packet import (
     ACK,
     ARP_REPLY,
@@ -90,6 +91,7 @@ class State(Enum):
     ESTABLISHED = "established"
     FIN_WAIT = "fin-wait"  # our FIN is out
     DONE = "done"  # both FINs are acknowledged
+    LOST = "lost"  # where the card left the stream is unknown: nothing more is sent
 
 
 @dataclass(frozen=True)
@@ -322,7 +324,8 @@ class TcpClient:
                 raise TcpError("the card was reset, the connection is lost")
             self._read_ring(card, back.seq)  # nothing more is committed: what it lacks was cut
         except TcpError:
-            self._card = None
+            self._card, self.state = None, State.LOST
+            self._unacked.clear()
             raise
         finally:
             self._flows, self._flow, self._counter = None, -1, None
@@ -332,13 +335,21 @@ class TcpClient:
             self._unacked.append(_Unacked(s.seq, s, sent_at))
         self._abandoned += card.abandoned
         card.abandoned.clear()
-        for f in card.take_unshown():
+        self._send_cut_from_host(card.take_unshown())
+        return counter.decode(back.ctr)
+
+    def _send_cut_from_host(self, frames: Sequence[HostFrame]) -> None:
+        """The frames found cut at a take-back, as new data of the host's."""
+        out = []
+        for f in frames:
             if f.with_token:  # only the card can write its token
                 self._abandoned.append(f.payload)
             else:
-                self._transmit(PSH | ACK, f.payload)
+                out.append(build_segment(self._queue(PSH | ACK, f.payload)))
                 self._count_resend(f.payload)
-        return counter.decode(back.ctr)
+        # All are queued before any is sent: what a full ring refuses now, go-back-N sends.
+        with contextlib.suppress(TcpError):
+            self._send_frames(out)
 
     def card_token(self) -> int:
         """The next Order Token the card will stamp on this connection, from its counter."""
@@ -412,11 +423,17 @@ class TcpClient:
     def _resend_cut(self, card: CardSent, read_at: float) -> None:
         """Through the stamp again: the cut frame took no SEQ, so this is new data."""
         done = lambda mark: self.nic.tx_done(self.port, mark)  # noqa: E731
-        for f in card.settle(read_at, self.now(), done):
-            self._send_host(card, f.payload, f.with_token, f.tries + 1)
-            self._count_resend(f.payload)
+        cut = card.settle(read_at, self.now, done)
         self._abandoned += card.abandoned
         card.abandoned.clear()
+        sent = 0
+        try:
+            for f in cut:
+                self._send_host(card, f.payload, f.with_token, f.tries + 1)
+                self._count_resend(f.payload)
+                sent += 1
+        finally:
+            card.put_back(cut[sent:])  # a full transmit ring: the next poll tries again
 
     def _count_resend(self, payload: bytes) -> None:
         self.cut_resends += 1
@@ -462,6 +479,8 @@ class TcpClient:
             self.remote_ip, self.remote_port, self.local.ip, self.local.port
         ):  # fmt: skip
             self.other.append(frame)
+            return
+        if self.state is State.LOST:
             return
         same_window, self._peer_window = s.window == self._peer_window, s.window
         if s.flags & RST:
@@ -515,10 +534,14 @@ class TcpClient:
             self._send_frames([build_segment(self._segment(ACK, b"", self.snd_nxt))])
 
     def _transmit(self, flags: int, payload: bytes) -> None:
+        self._send_frames([build_segment(self._queue(flags, payload))])
+
+    def _queue(self, flags: int, payload: bytes) -> Segment:
+        """The next segment of the stream, kept to be resent until it is acknowledged."""
         s = self._segment(flags, payload, self.snd_nxt)
         self._unacked.append(_Unacked(self.snd_nxt, s, self.now()))
         self.snd_nxt = (self.snd_nxt + s.length) % SEQ_MOD
-        self._send_frames([build_segment(s)])
+        return s
 
     def _segment(self, flags: int, payload: bytes, seq: int, stamped: bool = False) -> Segment:
         if self.remote_mac is None:

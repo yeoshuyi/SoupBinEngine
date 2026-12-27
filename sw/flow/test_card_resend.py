@@ -9,7 +9,7 @@ import pytest
 
 from sw.flow.card_sent import CUT_TRIES, SETTLE_S
 from sw.flow.packet import ACK, PSH, SYN, Segment, build_segment, parse_segment
-from sw.flow.tcp import TcpClient, TcpError
+from sw.flow.tcp import State, TcpClient, TcpError
 from sw.flow.test_tcp import TOKEN, Bench, bench, order
 from sw.hal.flows import RETX_MAX, RETX_SLOTS, Field, Flow, FlowError, Flows, Op
 from sw.hal.mock_flows import MockFlowTable
@@ -415,7 +415,15 @@ def test_a_take_back_from_a_reset_card_fails_and_lets_the_connection_go() -> Non
     b.mock.flow_table = MockFlowTable(2)
     with pytest.raises(TcpError, match="reset"):
         client.take_back()
-    assert not client.owned
+    assert not client.owned and client.state is State.LOST
+    with pytest.raises(TcpError, match="not lost"):
+        client.send(b"x")
+    b.peer.poll()
+    heard = len(b.peer.segments)
+    b.peer.send(PSH | ACK, b"reply")
+    client.poll()
+    b.peer.poll()
+    assert client.take() == b"" and len(b.peer.segments) == heard, "not even an ACK"
 
 
 def test_a_card_that_does_not_take_the_queued_frames_keeps_the_flow() -> None:
@@ -459,3 +467,72 @@ def test_a_cut_frame_beside_an_overwritten_fired_order_ends_the_connection() -> 
     other_flow_fills_the_ring(b)
     with pytest.raises(TcpError, match="unknown"):
         client.poll()
+
+
+def full_ring(b: Bench, monkeypatch: pytest.MonkeyPatch, marker: bytes) -> None:
+    """The transmit ring takes no frame that has `marker` in it, until monkeypatch.undo()."""
+    send = b.nic.send
+
+    def refuse(port: int, frames: list[bytes], **kwargs: object) -> int:
+        return 0 if marker in frames[0] else send(port, frames, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(b.nic, "send", refuse)
+
+
+def both_cut(monkeypatch: pytest.MonkeyPatch) -> tuple[Bench, TcpClient]:
+    b, client = cut_bench()
+    b.nic.set_preempt(True)
+    left = [2]
+
+    def hit(frame: bytes) -> bool:
+        left[0] -= 1
+        return left[0] >= 0
+
+    b.mock.cut_host = hit
+    client.send_order(packet("1"), with_token=False)
+    client.send_order(packet("2"), with_token=False)
+    full_ring(b, monkeypatch, packet("1")[-24:])
+    return b, client
+
+
+def test_cut_frames_a_full_transmit_ring_refused_are_sent_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    b, client = both_cut(monkeypatch)
+    with pytest.raises(TcpError, match="stayed full"):
+        run_for(b, client, 1.0)
+    monkeypatch.undo()
+    run_for(b, client, 5 * SETTLE_S)
+    settle(client, b)
+    assert payloads(b).endswith(packet("1") + packet("2")) and client.cut_resends == 2
+
+
+def test_cut_frames_a_full_transmit_ring_refused_at_the_take_back_are_sent_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    b, client = both_cut(monkeypatch)
+    client.rto = 0.05
+    client.take_back()
+    assert client.cut_resends == 2
+    monkeypatch.undo()
+    client.flush()
+    assert payloads(b).endswith(packet("1") + packet("2"))
+
+
+def test_the_settle_time_starts_once_the_card_is_seen_to_have_taken_the_frame(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    b, client = cut_bench()
+    cut(b, "1")
+    seen: list[float] = []
+    done = b.nic.tx_done
+
+    def slow(port: int, mark: int) -> bool:
+        b.t += 10 * SETTLE_S  # a slow bus
+        seen.append(b.t)
+        return done(port, mark)
+
+    monkeypatch.setattr(b.nic, "tx_done", slow)
+    client.send_order(packet("1"), with_token=False)
+    client._wait(lambda: client.cut_resends == 1, 1.0, "not found")
+    assert b.t - seen[0] >= SETTLE_S

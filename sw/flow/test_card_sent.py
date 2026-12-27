@@ -155,14 +155,14 @@ def shown(card: CardSent, *ks: int) -> None:
 def test_frames_queued_before_one_the_ring_shows_were_cut() -> None:
     card = waiting(0, 1, 2, 3)
     shown(card, 2)
-    assert payloads(card.settle(0.0, 0.0, never)) == [body(0), body(1)]
+    assert payloads(card.settle(0.0, lambda: 0.0, never)) == [body(0), body(1)]
     assert payloads(card.take_unshown()) == [body(3)]
 
 
 def test_frames_that_read_the_same_are_matched_oldest_first() -> None:
     card = waiting(5, 1, 5)  # say a heartbeat, an order and a heartbeat
     shown(card, 5, 5)  # the order between them was cut
-    assert payloads(card.settle(0.0, 0.0, never)) == [body(1)]
+    assert payloads(card.settle(0.0, lambda: 0.0, never)) == [body(1)]
     assert card.take_unshown() == []
 
 
@@ -181,13 +181,15 @@ def test_the_token_the_card_wrote_is_left_out_of_the_match() -> None:
 
 def test_a_taken_frame_still_missing_after_the_settle_time_was_cut() -> None:
     card = waiting(0, 1)
-    assert card.settle(0.0, 0.0, lambda mark: mark <= 1) == [], "the second is still queued"
-    assert card.settle(SETTLE_S / 2, SETTLE_S / 2, never) == []
-    assert payloads(card.settle(SETTLE_S, SETTLE_S, never)) == [body(0)]
-    assert card.settle(9.0, 9.0, never) == [], "queued for ever is not cut"
-    card.settle(9.0, 9.0, always)
-    assert card.settle(9.0, 9.0 + SETTLE_S, always) == [], "that read began too soon"
-    assert payloads(card.settle(9.0 + 2 * SETTLE_S, 9.0 + 2 * SETTLE_S, always)) == [body(1)]
+    assert card.settle(0.0, lambda: 0.0, lambda mark: mark <= 1) == [], "the second is still queued"
+    assert card.settle(SETTLE_S / 2, lambda: SETTLE_S / 2, never) == []
+    assert payloads(card.settle(SETTLE_S, lambda: SETTLE_S, never)) == [body(0)]
+    assert card.settle(9.0, lambda: 9.0, never) == [], "queued for ever is not cut"
+    card.settle(9.0, lambda: 9.0, always)
+    assert card.settle(9.0, lambda: 9.0 + 2 * SETTLE_S, always) == [], "that read began too soon"
+    assert payloads(card.settle(9.0 + 2 * SETTLE_S, lambda: 9.0 + 2 * SETTLE_S, always)) == [
+        body(1)
+    ]
 
 
 def test_a_frame_cut_after_the_last_resend_is_abandoned() -> None:
@@ -196,7 +198,7 @@ def test_a_frame_cut_after_the_last_resend_is_abandoned() -> None:
     card.sent_host(body(1), False, 2, CUT_TRIES)
     card.sent_host(body(2), False, 3)
     shown(card, 2)
-    assert payloads(card.settle(0.0, 0.0, never)) == [body(0)]
+    assert payloads(card.settle(0.0, lambda: 0.0, never)) == [body(0)]
     assert card.abandoned == [body(1)]
 
 
@@ -228,7 +230,7 @@ CARDS = bytes([5]) * SIZE  # a frame of the card's own, as long as A
 def test_frames_that_fill_a_hole_exactly_went_out() -> None:
     card = holed(A, B, C)
     card.on_ring(3, [at(len(A) + len(B), C)], 0.0)
-    assert card.settle(9.0, 9.0, always) == [] and card.take_unshown() == []
+    assert card.settle(9.0, lambda: 9.0, always) == [] and card.take_unshown() == []
 
 
 def test_frames_that_fill_a_hole_at_the_end_went_out() -> None:
@@ -295,3 +297,14 @@ def test_the_outstanding_frames_are_handed_over_once() -> None:
     card = sent(2, now=3.0)
     assert card.take_unacked() == [(frame(0), 3.0), (frame(1), 3.0)]
     assert card.take_unacked() == [] and card.due(99.0, 1.0) == []
+
+
+def test_a_damaged_ring_ends_the_resending_of_host_frames() -> None:
+    card = waiting(0)
+    card.settle(0.0, lambda: 0.0, always)
+    good = [RetxFrame(1, False, frame(0)), RetxFrame(1, False, frame(1)[:-1])]
+    with pytest.raises(TcpError, match="damaged"):
+        card.on_ring(2, good, 0.0)  # the host frame is in this batch: it did go out
+    assert card.settle(9.0, lambda: 9.0, always) == []
+    with pytest.raises(TcpError, match="damaged"):
+        card.on_ring(2, [], 9.0)

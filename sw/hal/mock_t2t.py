@@ -54,6 +54,7 @@ FIRE_DELAY = 3
 # from the beat with the last rule byte to a confirmed fire: one more, for the rules' compare
 CONFIRMED_DELAY = 4
 TX_START = 1  # from fire to the preamble block in the transmitted word
+PORT_REPORT = 2  # from the emitter's last beat to the order port's report that the MAC took it
 PREAMBLE = 8
 # from the ingress frame's last beat to the first cycle a registered poison can use its FCS
 # verdict: the clock crossing, the deframer's register, the check's two and the poison's own, over
@@ -106,6 +107,21 @@ def poison_at(fire: int, length: int) -> int:
     """The cycle of the emitter's last beat for an order fired at `fire`: it starts in fire's cycle,
     and its last beat is the latest that can still poison the frame."""
     return fire + beat(min(length, MAX_FRAME) + BYTES_PER_CYCLE - 1) - 1
+
+
+def hot_tx_end(fire: int, length: int, host: bool) -> int:
+    """The cycle in which the card learns how an order fired at `fire` ended: the order port
+    reports the emitter's last beat taken two cycles after it, on a quiet line with no gearbox
+    pause. The emitter starts in the fire's cycle for a trigger and a cycle later for a host
+    fire, whose go is registered."""
+    return poison_at(fire, length) + int(host) + PORT_REPORT
+
+
+def busy_end(fire: int, length: int, host: bool) -> int:
+    """The last cycle that is BUSY after an order fired at `fire`. The commit or poison lands at
+    hot_tx_end (E), and the risk gate, which answers from registers, shows it from E + 2: a fire
+    in E + 1 would still see the credit and the outstanding count from before it."""
+    return hot_tx_end(fire, length, host) + 1
 
 
 @dataclass(frozen=True)
@@ -249,7 +265,7 @@ class MockT2t:
         # hot frame it is the outcome of (0 the first sent; None if nothing was sent).
         self.observer: Callable[[LogRecord, int | None], None] | None = None
         self.mold_next = 0  # 0: take the first sequence number seen
-        self.busy_until = -1  # card cycle of the last beat of the order port's last hot frame
+        self.busy_until = -1  # the last card cycle that is BUSY for the last hot frame
         self.cursor = 0  # the table port's cursor, laid out as tbl_addr
         self.range_error = False
         self.killed = False
@@ -260,8 +276,8 @@ class MockT2t:
         self.poisons = Bucket()
         self.poison_limited = False
         self.outstanding = [0] * MAX_FLOWS
-        # Effects due on a hot frame's last beat (a commit, a poison), by cycle: the card knows
-        # how an order ended only then.
+        # Effects due when the order port reports a hot frame's last beat taken (a commit, a
+        # poison), by cycle: the card knows how an order ended only then.
         self.pending: list[tuple[int, Callable[[], None]]] = []
 
     def _empty(self) -> dict[Table, list[list[int]]]:
@@ -415,12 +431,12 @@ class MockT2t:
         self._catch_up(now, before=True)
 
     def _catch_up(self, now: int, before: bool = False) -> None:
-        """Events of the timers, the links and hot frames' last beats up to cycle `now`, under
-        the settings that held until now: a register write comes after this.
+        """Events of the timers, the links and hot frames' ends (hot_tx_end) up to cycle `now`,
+        under the settings that held until now: a register write comes after this.
 
-        A disarm in a last beat's cycle comes before that beat's commit, which then finds the
-        credit at 0. With `before`, the caller has a disarm of its own at `now`, so last beats
-        of cycle `now` are left for the next catch-up, after it."""
+        A disarm in an end's cycle comes before that end's commit, which then finds the credit
+        at 0. With `before`, the caller has a disarm of its own at `now`, so ends of cycle `now`
+        are left for the next catch-up, after it."""
         self._last_beats(now - 1)
         self._timers(now)
         mask = self._field("limits", "disarm_ports")
@@ -547,9 +563,10 @@ class MockT2t:
         end = order_end(fire, length)
         sof = order.sof
         now = sof + fire
-        # The card works the risk gates out the cycle before fire, so they see that cycle's state;
-        # the line's gates (rules, busy, deadline) are checked at fire.
-        self._catch_up(now - 1)
+        # The card works the risk gates out the cycle before fire, from registers, so they see
+        # that cycle's state, without a commit or poison landing in it; the line's gates (rules,
+        # busy, deadline) are checked at fire.
+        self._catch_up(now - 1, before=True)
 
         def outcome(reason: Reason, tcp_seq: int = 0, sent: int | None = None) -> None:
             self._count(reason)
@@ -599,6 +616,8 @@ class MockT2t:
             if stops[gate]():
                 if gate is Reason.POISON_RATE:
                     self.poison_limited = True
+                # an end before the fire's cycle is logged already, ahead of this stop
+                self._last_beats(now - 1)
                 return outcome(gate)
         template = unpack_bytes(bank[Table.TEMPLATES][cam.slot])
         frame = unpack_bytes(header[:12]) + template[: length - HEADER_BYTES]
@@ -606,7 +625,8 @@ class MockT2t:
         self._count(Reason.FIRED)
         sent = self.sends
         self.sends += 1
-        self.busy_until = sof + end
+        ended = sof + hot_tx_end(fire, length, host=not order.feed)
+        self.busy_until = sof + busy_end(fire, length, host=not order.feed)
         bucket.take(bucket_period)
 
         def commit() -> None:
@@ -616,7 +636,7 @@ class MockT2t:
             outcome(Reason.COMMITTED, tcp_seq, sent)
 
         def poison() -> None:
-            self.poisons.refill(sof + end, poison_period, self._field("limits", "poison_burst"))
+            self.poisons.refill(ended, poison_period, self._field("limits", "poison_burst"))
             self.poisons.take(poison_period)
             if poison_period and self.poisons.level == 0:
                 self.poison_limited = True
@@ -627,5 +647,5 @@ class MockT2t:
             else:
                 outcome(Reason.BAD_TEMPLATE, tcp_seq, sent)
 
-        self.pending.append((sof + end, poison if poisoned else commit))
+        self.pending.append((ended, poison if poisoned else commit))
         self.pending.sort(key=lambda p: p[0])

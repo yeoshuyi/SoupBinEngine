@@ -19,10 +19,13 @@
 // has priority in t2t_tables (a host read of the live bank waits for a cycle without tpl_rd_en),
 // so no read is refused or delayed, and tvalid stays high for the whole frame, as line_mux
 // requires. tpl_rd_en does not depend on hot_tx_tready.
-// The frame asks to be stamped (stamp and ctr high) and is never poisoned here (tuser low).
+// The frame asks to be stamped (stamp and ctr high). poison, a registered level (t2t_inflight), is
+// tuser on the last beat, as it stands in the cycle that beat is taken; tuser is low on every other
+// beat. The level may fall while the last beat waits for tready: the port samples it only with the
+// handshake.
 // Parameters : F (flows, up to 16), SLOTS (template slots, up to 64, a power of two)
 // Latency    : beat 0 and tstart 0 cycles after go (combinational); then one beat a cycle while
-//              hot_tx_tready is high
+//              hot_tx_tready is high; poison to tuser 0 cycles (combinational)
 // Back-press.: hot_tx_tready; go has none (see busy)
 // Resources  : about 160 flip-flops and 290 LUTs (a 64-bit 8 to 1 beat mux)
 
@@ -45,6 +48,7 @@ module t2t_emit #(
     input  wire  [7:0]          go_len,
     output logic                busy,
     output logic                idle,
+    input  wire                 poison,       // tuser for the last beat
 
     // the header row (t2t_hdr_regs)
     output logic [FW-1:0]       sel,
@@ -134,7 +138,7 @@ module t2t_emit #(
     assign hot_tx_tlast  = running && beat == last_beat;  // len is not latched in go's cycle
     assign hot_tx_tkeep  = hot_tx_tlast ? 8'hFF >> (3'd7 - last_byte[2:0]) : 8'hFF;
     assign hot_tx_tvalid = running || start;
-    assign hot_tx_tuser  = 1'b0;
+    assign hot_tx_tuser  = poison && hot_tx_tlast;
     assign hot_tx_tstart = start || waiting;
     assign hot_tx_flow   = 4'(sel);
     assign hot_tx_ctr    = 1'b1;

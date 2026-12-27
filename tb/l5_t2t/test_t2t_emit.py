@@ -6,6 +6,7 @@ beat 0 as it likes, and the next beats only after the MAC has started the frame.
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +58,9 @@ class Bench:
             getattr(dut, name).value = 0
         for name in ("tbl_addr_wr", "tbl_wdata", "tbl_wdata_wr", "bank_wr"):
             getattr(dut, name).value = 0
-        for name in ("go", "go_flow", "go_slot", "go_len", "hot_tx_tready", "hot_tx_started"):
+        for name in (
+            "go", "go_flow", "go_slot", "go_len", "poison", "hot_tx_tready", "hot_tx_started",
+        ):  # fmt: skip
             getattr(dut, name).value = 0
         dut.rst.value = 1
         await ClockCycles(dut.clk, 3)
@@ -138,10 +141,12 @@ class Bench:
         ready: float = 1.0,
         during: dict[int, Any] | None = None,
         start_after: int = 0,
+        poison: Callable[[int], bool] = lambda cycle: False,
     ) -> bytes:
         """Fire and take the frame, tready high with probability `ready`; `during` maps a beat to
         a coroutine function to run once that beat has been taken. hot_tx_started pulses
-        `start_after` cycles after go's cycle. Checks every cycle's signals, from go's on."""
+        `start_after` cycles after go's cycle. `poison` is the level in each cycle from go's on.
+        Checks every cycle's signals, from go's on."""
         dut, rng = self.dut, self.rng
         length = self.length(flow)
         beats = (length + 7) // 8
@@ -158,6 +163,8 @@ class Bench:
             stall = stall or (taken > 0 and cycles < start_after) or taken == beats
             dut.hot_tx_tready.value = int(not stall)
             dut.hot_tx_started.value = int(cycles == start_after)
+            level = poison(cycles)
+            dut.poison.value = int(level)
             await ReadOnly()
             assert cycles < 2000, "the frame did not end"
             # tstart from go's cycle until the MAC has started
@@ -174,8 +181,9 @@ class Bench:
             assert int(dut.busy.value) and not int(dut.idle.value)
             assert int(dut.hot_tx_flow.value) == flow
             assert int(dut.hot_tx_ctr.value) == 1 and int(dut.hot_tx_stamp.value) == 1
-            assert int(dut.hot_tx_tuser.value) == 0
             last = taken == beats - 1
+            # the level in this cycle, on the last beat only
+            assert int(dut.hot_tx_tuser.value) == (level and last), f"cycle {cycles - 1}"
             assert int(dut.hot_tx_tlast.value) == last, f"tlast on beat {taken} of {beats}"
             keep = length - 8 * taken if last else 8
             assert int(dut.hot_tx_tkeep.value) == (1 << keep) - 1
@@ -340,6 +348,25 @@ async def a_go_while_busy_is_ignored(dut: Any) -> None:
             assert await bench.frame(1, 0, during={at - 1: go_on_last}) == want
         assert not int(dut.hot_tx_tvalid.value)
         await bench.check(0, 1)
+
+
+@cocotb.test()
+async def poison_is_tuser_on_the_last_beat_only(dut: Any) -> None:
+    bench = Bench(dut, 6)
+    await bench.start()
+    await bench.load([0], [MAX_FRAME] * bench.flows)
+    await bench.swap()
+    levels: list[Callable[[int], bool]] = [
+        lambda cycle: True,  # held from go: beats before the last carry none
+        lambda cycle: cycle >= 9,  # rises in mid-frame and holds
+        lambda cycle: cycle < 9,  # gone before the last beat
+        lambda cycle: bench.rng.random() < 0.5,
+    ]
+    for level in levels:
+        for ready in (1.0, 0.4):
+            want = bench.model_frame(0, 0)
+            assert await bench.frame(0, 0, ready, poison=level) == want
+            assert not int(dut.hot_tx_tuser.value), "nothing once the frame is gone"
 
 
 @pytest.mark.parametrize(("flows", "slots"), [(2, 4), (16, 64)])

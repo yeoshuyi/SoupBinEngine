@@ -36,7 +36,7 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 from cocotbext.axi import AxiStreamBus, AxiStreamFrame, AxiStreamSource
 
 from sw.hal.mock_t2t import VERDICT_DELAY
-from tb.lib.baser import Scrambler, bits_of, idle_block, words_of
+from tb.lib.baser import ERROR, Block, Scrambler, bits_of, encode, idle_block, words_of
 from tb.lib.eth import LaneStream, fcs, with_fcs
 from tb.runner import build_dir_for, run
 
@@ -198,6 +198,93 @@ async def receive_reset_mid_frame_cuts_the_frame(dut: Any) -> None:
         assert not cut and data in sent, f"a {len(data)}-byte frame that was never sent"
 
 
+def _own_blocks(data: bytes, lane: int) -> list[Block]:
+    """One frame's blocks, idles on both sides."""
+    stream = LaneStream()
+    stream.add(data, lane, gap=16)
+    return stream.blocks()
+
+
+def _terminate_at(data: bytes, lane: int) -> int:
+    """The index of the terminate block in `_own_blocks`: the character after the start character,
+    the preamble and the frame."""
+    stream = LaneStream()
+    stream.add(data, lane, gap=16)
+    return (stream.frames[0].start_char + 8 + len(data)) // 8
+
+
+@cocotb.test()
+async def one_verdict_per_start(dut: Any) -> None:
+    """Every sof is answered by exactly one fcs_valid, in order, however the frame ends: whole,
+    a runt down to no byte at all, cut by an error block, a bad sync header or idles where its
+    terminate should be, cut by the next start, or cut when block lock is lost. A start the
+    deframer drops has neither. t2t_inflight takes the first verdict after an order as its
+    frame's."""
+    rng = random.Random(189)
+
+    def payload(n: int) -> bytes:
+        return bytes(rng.getrandbits(8) for _ in range(n))
+
+    blocks: list[Block] = []
+    want: list[bool] = []  # fcs_bad of each frame that starts
+
+    def whole(length: int, lane: int) -> None:
+        blocks.extend(_own_blocks(with_fcs(payload(length)), lane))
+        want.append(False)
+
+    error = encode(int.from_bytes(bytes([ERROR] * 8), "little"), 0xFF)
+    for lane in (0, 4):
+        whole(100, lane)
+        for n in range(9):  # runts, with no FCS that could be right
+            blocks.extend(_own_blocks(bytes([0xA5] * n), lane))
+            want.append(True)
+        data = with_fcs(payload(120))
+        end = _terminate_at(data, lane)
+        for broken in (error, (0b00, 0), idle_block()):
+            own = _own_blocks(data, lane)
+            own[end if broken == idle_block() else end - 5] = broken
+            blocks.extend(own)
+            want.append(True)
+            whole(60, lane)
+        # no terminate: the next frame's start block cuts it, then ends as usual
+        for next_lane in (0, 4):
+            own = _own_blocks(data, lane)
+            following = _own_blocks(with_fcs(payload(64)), next_lane)
+            first = next(i for i, b in enumerate(following) if b != idle_block())
+            blocks.extend(own[:end] + following[first:])
+            want.extend((True, False))
+    # a lane-4 frame ending in lanes 5..7 with a lane-0 start right behind: no sof, no verdict
+    stream = LaneStream()
+    stream.add(with_fcs(payload(61)), 4, gap=16)
+    stream.add(with_fcs(payload(60)), 0, gap=0)
+    blocks.extend(stream.blocks())
+    want.append(False)
+    # block lock lost 60 blocks into a long frame, by a receive reset; then a frame after relock
+    lead = 1200
+    reset_at = (lead + len(blocks) + 60) * 66 // 64
+    blocks.extend(_own_blocks(with_fcs(payload(2000)), 0))
+    want.append(True)
+    blocks.extend([idle_block()] * 600)
+    whole(200, 0)
+
+    scramble = Scrambler()
+    line = [idle_block()] * lead + blocks + [idle_block()] * 100
+    words = words_of(bits_of((h, scramble(p)) for h, p in line), 0)
+
+    starts, verdicts = 0, []
+
+    def probe() -> None:
+        nonlocal starts
+        starts += int(dut.sof.value)
+        if int(dut.fcs_valid.value):
+            verdicts.append(bool(int(dut.fcs_bad.value)))
+            assert len(verdicts) <= starts, "a verdict with no frame"
+
+    await _receive(dut, words, range(reset_at, reset_at + 4), probe)
+    assert starts == len(want)
+    assert verdicts == want
+
+
 @cocotb.test()
 async def capture_bsp_tx(dut: Any) -> None:
     """Run on the BSP MAC/PCS: send frames and record the raw transmitted words."""
@@ -262,5 +349,5 @@ def test_eth_rx_ll(sync_stages: int, monkeypatch: pytest.MonkeyPatch) -> None:
         __file__,
         {"SYNC_STAGES": sync_stages},
         test_filter="reference_line_at_bit_offsets|receive_reset_mid_frame_cuts_the_frame"
-        "|verdict_against_the_last_byte|bsp_tx_frames_arrive",
+        "|verdict_against_the_last_byte|one_verdict_per_start|bsp_tx_frames_arrive",
     )

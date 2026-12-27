@@ -7,7 +7,8 @@
 // values. poison_clear is a pulse for a write of 1 to risk_status.poison_limited; poison_limited
 // is the limiter's flag.
 //
-// The fire logic puts the matched entry on sel and reads allow and reason. It reports back:
+// The fire logic puts the matched entry on sel and reads allow and reason, or reads every entry's
+// reason from reasons. It reports back:
 //   fire, fire_flow     an order went: its flow's bucket takes a token
 //   stop, stop_reason   a trigger or fire was stopped (a POISON_RATE stop raises poison_limited)
 //   commit, commit_*    a committed order's last beat: its entry's credit, its flow's count
@@ -22,9 +23,9 @@
 // header_ok) are in the state of their own cycle, so they show in allow at k + 1.
 // Parameters : N (CAM entries, a power of two up to 64), F (flows, 1..16)
 // Latency    : allow and reason for `sel` combinational from registers (the state of the cycle
-//              before); read-backs 1 cycle after an event, allow 2 cycles after it (1 after a
-//              watchdog expiry); disarmed credits 0 1 cycle after the event; the first disarm
-//              record 2 cycles after it
+//              before); reasons straight from registers; read-backs 1 cycle after an event, allow
+//              2 cycles after it (1 after a watchdog expiry); disarmed credits 0 1 cycle after the
+//              event; the first disarm record 2 cycles after it
 // Back-press.: none
 // Resources  : 2.2k FFs and 6.4k LUTs at N 64, F 16
 
@@ -85,6 +86,7 @@ module t2t_risk #(
     input  wire  [5:0]        sel,
     output logic              allow,
     output logic [4:0]        reason,
+    output logic [N-1:0][4:0] reasons,
     input  wire               fire,
     input  wire  [3:0]        fire_flow,
     input  wire               stop,
@@ -169,7 +171,8 @@ module t2t_risk #(
         .clk, .rst, .killed(kill_killed), .expired(hb_expired), .arm_all(ctrl_arm_all),
         .credits, .cam_flow, .owned(flow_owned), .header_ok, .outstanding(counts),
         .max_outstanding(limits_max_outstanding), .bucket_on(bucket_period != 32'd0), .tokens,
-        .poison_on(poison_period != 32'd0), .poison_tokens, .sel, .allow, .reason
+        .poison_on(poison_period != 32'd0), .poison_tokens, .sel, .allow, .reason,
+        .reasons
     );
 
     always_comb begin

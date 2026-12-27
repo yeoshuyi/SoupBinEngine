@@ -3,9 +3,10 @@
 // passes, out of hot_tx as the flow's header row and the entry's template, for the order port's
 // stamper. There is no feed trigger yet: the CAM's compare inputs are tied off, the rules' row
 // and masks are left open, and mold_next reads 0. ctrl.deadline_margin, flow_mode and FEED_PORT
-// are only held and read back. The card model is sw/hal/mock_t2t.py. Wiring only, apart from two
-// decodes of the AXI-Lite handshakes that the register block has no strobe for (a tbl_rdata read
-// and a write of risk_status).
+// are only held and read back. The card model is sw/hal/mock_t2t.py. The order in flight is
+// t2t_inflight's, whose trigger side is tied off too. Wiring only, apart from two decodes of the
+// AXI-Lite handshakes that the register block has no strobe for (a tbl_rdata read and a write of
+// risk_status) and the decode of the emitter's last beat.
 //
 // Everything is in clk, block_lock and the NIC's feedback included. The AXI-Lite slave takes one
 // access at a time (axil_cdc), and busy holds the next one back while the table port works: wire
@@ -23,7 +24,8 @@
 //              and W handshakes (2 to the fire decision), then one beat a cycle while
 //              hot_tx_tready is high; a commit or poison lands in the hot_tx_end cycle
 // Back-press.: hot_tx_tready; busy for the host
-// Resources  : the parts' (t2t_tables, t2t_risk, t2t_log, t2t_fire, t2t_emit, t2t_csr)
+// Resources  : the parts' (t2t_tables, t2t_risk, t2t_log, t2t_fire, t2t_inflight,
+//              t2t_emit, t2t_csr)
 
 `default_nettype none
 
@@ -228,7 +230,7 @@ module t2t_top #(
     logic                        bucket_take, stop, commit, poison;
     logic [3:0]                  bucket_flow, stop_flow, end_flow;
     logic [4:0]                  stop_reason, end_reason;
-    logic [5:0]                  stop_entry, stop_order_end, end_entry, end_order_end;
+    logic [5:0]                  stop_entry, end_entry, end_order_end;
     logic [63:0]                 end_sof;
     logic [CAM_ENTRIES-1:0][7:0] credits;
     logic                        rec_valid;
@@ -250,7 +252,7 @@ module t2t_top #(
         .flow_end_ts,
         .sel(fire_entry), .allow, .reason, .fire(bucket_take), .fire_flow(bucket_flow), .stop,
         .stop_reason, .commit, .commit_entry(end_entry), .commit_flow(end_flow), .poison,
-        .credits,
+        .credits, .reasons(),
         .rec_valid, .rec_reason, .rec_entry, .rec_flow, .rec_type, .rec_obid, .rec_seq, .rec_ts,
         .rec_lost(), .count_up
     );
@@ -272,24 +274,37 @@ module t2t_top #(
     wire [3:0] cam_flow = live_flow[fire_entry];
 
     logic          go, emit_idle, swap_hold;
+    logic          host_fire, inflight_busy, tx_poison;
+    logic [5:0]    order_end;
     logic [FW-1:0] go_flow;
     logic [SW-1:0] go_slot;
     logic [7:0]    go_len;
 
     t2t_fire #(.F(FLOWS), .SLOTS(TPL_SLOTS)) u_fire (
-        .clk, .rst, .now, .fire_wr, .fire_entry, .allow, .reason,
+        .clk, .rst, .fire_wr(host_fire), .fire_entry, .allow, .reason,
         .cam_valid(live_valid[fire_entry]), .cam_flow, .cam_slot(live_slot[fire_entry]),
-        .len(flow_len[cam_flow]), .header_ok(flow_header_ok[cam_flow]),
-        .emit_idle, .go, .go_flow, .go_slot, .go_len, .hot_tx_end, .hot_tx_poisoned,
-        .bucket_take, .bucket_flow, .stop, .stop_reason, .stop_entry, .stop_flow,
-        .stop_order_end, .commit, .poison, .end_reason, .end_entry, .end_flow, .end_sof,
-        .end_order_end, .swap_hold
+        .len(flow_len[cam_flow]), .header_ok(flow_header_ok[cam_flow]), .busy(inflight_busy),
+        .emit_idle, .go, .go_flow, .go_slot, .go_len, .bucket_take, .bucket_flow, .stop,
+        .stop_reason, .stop_entry, .stop_flow, .order_end, .swap_hold
+    );
+
+    // The trigger's side is tied off until there is one: no requests, rules or verdict.
+    t2t_inflight u_inflight (
+        .clk, .rst,
+        .fire_wr, .host_fire, .host_take(bucket_take), .host_entry(fire_entry),
+        .host_flow(cam_flow), .host_sof(now), .host_line(order_end),
+        .trig_decide(1'b0), .trig_take(1'b0), .trig_entry('0), .trig_flow('0), .trig_sof('0),
+        .trig_line('0), .busy(inflight_busy), .rules_fail(1'b0), .fcs_valid(1'b0),
+        .fcs_bad(1'b0), .emit_last(hot_tx_tvalid && hot_tx_tready && hot_tx_tlast), .tx_poison,
+        .hot_tx_end, .hot_tx_poisoned, .commit, .poison, .end_reason, .end_entry, .end_flow,
+        .end_sof, .end_order_end
     );
 
     assign swap_ok = emit_idle && !swap_hold;
 
     t2t_emit #(.F(FLOWS), .SLOTS(TPL_SLOTS)) u_emit (
         .clk, .rst, .go, .go_flow, .go_slot, .go_len, .busy(), .idle(emit_idle),
+        .poison(tx_poison),
         .sel(hdr_sel), .head(hdr_head), .tpl_rd_en, .tpl_rd_addr, .tpl_rd_data,
         .hot_tx_tdata, .hot_tx_tkeep, .hot_tx_tvalid, .hot_tx_tready, .hot_tx_tlast,
         .hot_tx_tuser, .hot_tx_tstart, .hot_tx_started, .hot_tx_flow, .hot_tx_ctr, .hot_tx_stamp
@@ -299,7 +314,8 @@ module t2t_top #(
     t2t_log #(.N(CAM_ENTRIES), .SLOTS(LOG_RECORDS)) u_log (
         .clk, .rst, .now,
         .rec_valid, .rec_reason, .rec_entry, .rec_flow, .rec_type, .rec_obid, .rec_seq, .rec_ts,
-        .count_up, .bucket_take, .stop, .stop_reason, .stop_entry, .stop_flow, .stop_order_end,
+        .count_up, .bucket_take, .stop, .stop_reason, .stop_entry, .stop_flow,
+        .stop_order_end(order_end),
         .commit, .poison, .end_reason, .end_entry, .end_flow, .end_sof, .end_order_end,
         .credits, .tx_seq_valid, .tx_seq, .log_tail, .log_head, .count,
         .log_rd_en, .log_rd_row, .log_rd_word, .log_rd_data

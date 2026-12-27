@@ -101,6 +101,9 @@ class RetxScript(Script):
         returns its token."""
         session = self.sessions[FLOWS[entry]]
         token = token_text(session.client.card_token())
+        # The order before may have only just committed, and BUSY lasts a cycle past that: a model's
+        # clock moves with the lab's steps, not with register reads.
+        self.step()
         self.read_log()
         mark = len(self.records)
         self.t2t.fire(entry)

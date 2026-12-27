@@ -145,7 +145,7 @@ For each message of a feed frame on the feed port, the block does the following:
    | `BUCKET` | the flow's token bucket is empty |
    | `POISON_RATE` | the poison limiter is empty (this also raises `poison_limited`) |
    | `RULE_MISS` | confirmed mode only: a rule fails |
-   | `BUSY` | the order port is still sending a hot frame, of any flow (one MAC sends one frame at a time) |
+   | `BUSY` | an order of any flow is still in flight (one MAC sends one frame at a time), until the card has seen how it ended (see "BUSY" below) |
    | `DEADLINE` | the ingress FCS verdict would come later than `deadline_margin` cycles before the last cycle the order can be poisoned in |
 
    Hard stops come first, then the entry's arming, the flow, the rate limits, the rules, and the
@@ -155,8 +155,9 @@ For each message of a feed frame on the feed port, the block does the following:
    see that cycle's state. A watchdog that expires at fire, or a token that comes at fire, is
    too late for this trigger. The rules, `BUSY` and `DEADLINE` are checked at fire.
 
-4. **Send.** The order goes out (`FIRED`). On its last beat, it commits if the rules passed and
-   the ingress frame's FCS is good (`COMMITTED`). A committed order advances the flow (SEQ, IP
+4. **Send.** The order goes out (`FIRED`). When the order port reports that the MAC has taken its
+   last beat (`hot_tx_end`), it commits if the rules passed and the ingress frame's FCS is good
+   (`COMMITTED`). A committed order advances the flow (SEQ, IP
    ID, Order Token) and takes one credit. Otherwise the order is poisoned with a bad FCS:
    - `POISON_RULE`: speculative mode, and a rule failed;
    - `POISON_FCS`: the ingress FCS was bad;
@@ -167,8 +168,9 @@ For each message of a feed frame on the feed port, the block does the following:
    token, no credit) except that it takes a bucket token and a poison token. The bucket token
    goes at fire. Everything else waits for the order's last beat, when the card knows how the
    order ended: the credit, the outstanding count, the poison token, the counter and the log
-   record. A trigger that fires before then still sees the credit, and stops on `BUSY`. A disarm
-   in the cycle of the last beat, or before, wins: the commit leaves the credit at 0.
+   record. A trigger that fires before then, or in the cycle after, still sees the credit, and
+   stops on `BUSY`. A disarm in the cycle of `hot_tx_end`, or before, wins: the commit leaves the
+   credit at 0.
 
 ### What counts as a feed packet, and where the card differs
 
@@ -219,7 +221,8 @@ takes, and check each cycle against the card model, which is looked at every cyc
 
 In RTL the gate is `rtl/l3_infra/risk_gate.sv`. Each cycle it registers every entry's first
 stopping gate, so at fire the answer is one lookup by the matched entry, and the bucket's take
-never waits on that cycle's tokens. `poison_limiter.sv` is a `token_bucket` with the sticky
+never waits on that cycle's tokens. It also gives all of them at once (`reasons`), for the feed
+trigger, which picks its entry itself. `poison_limiter.sv` is a `token_bucket` with the sticky
 `poison_limited` flag. The flag rises on a `POISON_RATE` stop, or when a poison leaves the
 limiter empty, and a rise wins over the host's clear in the same cycle. `outstanding.sv` keeps
 each flow's count. In a cycle the host's report comes first, then the commit, as in the model.
@@ -330,6 +333,8 @@ Time is in card cycles (8 bytes a cycle), counted from the ingress frame's first
 | order's last chance to be poisoned (`poison_at`) | fire + ceil(length / 8) - 1: the emitter's last beat |
 | order's last beat | fire + 1 + the beat of the order's last FCS byte, counted from its preamble |
 | ingress FCS verdict | 7 cycles after the ingress frame's last beat |
+| `hot_tx_end`: the commit or poison | the emitter's last beat + 2; a host fire's emitter starts a cycle after fire |
+| last `BUSY` cycle | `hot_tx_end` + 1 |
 
 - **Fire.** The 3 cycles are the FIFO write, the synchroniser and the match register. Confirmed
   mode takes one more: the rules are read at the match and compared a cycle later, and a Trade
@@ -343,7 +348,21 @@ Time is in card cycles (8 bytes a cycle), counted from the ingress frame's first
   frame's end comes from its IPv4 Total Length, so the figure is known before the frame ends.
 - **Poisoning.** The poison is `tuser` on the emitter's last beat, which it hands over
   ceil(length / 8) - 1 cycles after it starts. That is 2 or 3 cycles before the order's last
-  beat on the line (`order_end`), which is what `BUSY` and the log record use.
+  beat on the line (`order_end`), which is what the log record gives.
+- **BUSY.** The commit or poison lands at `hot_tx_end`, and the risk gate, which answers from
+  registers, shows it two cycles later. So `BUSY` lasts through the cycle between: a fire there
+  would still see the credit and the outstanding count from before the order. Against
+  `order_end`, the last `BUSY` cycle is:
+
+  | Order's length mod 8 | trigger | host fire |
+  |---|---|---|
+  | 0, 5, 6, 7 | `order_end` | `order_end` + 1 |
+  | 1 to 4 | `order_end` + 1 | `order_end` + 2 |
+
+  These are the figures of a quiet line. The card is later by one cycle for each transmit gearbox
+  pause, and later behind a host frame. The host fire's are measured on the real MAC
+  (`tb/top/test_top_t2t.py`); the trigger's follow from the emitter's timing and are still to be
+  measured with the trigger.
 - **Margin.** A receive gearbox pause between the fire and the frame's end delays the verdict by
   a cycle, and the model counts none. A transmit pause delays the emitter's last beat, which only
   helps. A margin of 1 or more covers the receive pause in a frame short enough to pass the gate.
@@ -359,6 +378,20 @@ RTL's tests are to confirm them. The verdict is measured on the receive MAC
 (`tb/l0_eth/test_eth_rx_ll.py`) and the emitter's last beat on the block
 (`tb/top/test_top_t2t.py`). `sw/hal/test_mock_t2t.py` asserts the largest ingress
 frame that commits for a given order length and margin.
+
+## One order in flight
+
+`t2t_inflight` (`rtl/l5_t2t`) holds the order between its fire and its last beat, whoever fired
+it. A requester reads `busy`, which comes from registers, and gives its order in the cycle it
+decides. A host fire written in the cycle in which the feed trigger decides waits one cycle, and
+then sees the trigger's order as `BUSY`.
+
+It also gives `t2t_emit` the poison level, which is `tuser` on the order's last beat. A trigger's
+order is poisoned until the card has seen a good FCS verdict, so a frame whose verdict is late
+cannot commit, and for good once the verdict is bad or the rules fail. The level is registered:
+it follows the verdict by one cycle, the one the timing table counts. The trigger is not built yet,
+so in `t2t_top` its side is tied off and the level stays 0. The end of a poisoned order is
+`POISON_RULE`, else `POISON_FCS`, else `BAD_TEMPLATE` (the stamper's), as in the model.
 
 ## A host fire
 
@@ -379,18 +412,17 @@ The card can then trade on its own flows, risk-gated, before the trigger is buil
   (`docs/flow.md`).
 - It counts and logs as a trigger does, with the write's cycle as `sof`, 0 as `fire`, and no
   message type, Order Book ID, sequence number, price or quantity.
-- The model applies a commit when its clock reaches the order's last beat, so a host that
-  reports an order done must let the card's clock pass that beat first. A real card's clock
-  always runs; a model's moves only with the frames and steps it is given.
-- On the card (`t2t_fire`), the commit or poison lands when the NIC reports the order's last beat
-  taken (`hot_tx_end`), because the stamper can still poison the frame until then. On a quiet
-  line that is 0 or 1 cycles after the model's `order_end` (1 when the length mod 8 is 1 to 4),
-  one more for each cycle the transmit gearbox pauses, and later behind a host frame.
-  `tb/top/test_top_t2t.py` checks both this and the start block's time on the real MAC. `BUSY`
-  lasts until the cycle after it, so only one order is ever in flight and no credit is spent
-  twice. A host firing back to back can therefore see `BUSY` on the card where the model already
-  commits.
-  The model keeps its estimate; comparisons of the card with it go by outcome, not by cycle.
+- The commit or poison lands at `hot_tx_end`, when the NIC reports the order's last beat taken,
+  because the stamper can still poison the frame until then. On the card `t2t_inflight` holds the
+  one order in flight until then, for the host fire and, later, the feed trigger. On a quiet line
+  `hot_tx_end` is 0 or 1 cycles after `order_end` for a host fire (1 when the length mod 8 is 1
+  to 4), and the model's is the same: see "BUSY" above. A host that reports an order done must
+  let the card's clock pass `hot_tx_end` first. A real card's clock always runs; a model's moves
+  only with the frames and steps it is given.
+- On the card, each cycle the transmit gearbox pauses moves the start block, `hot_tx_end` and the
+  end of `BUSY` by one, and a host frame ahead moves them further. The model has neither, so
+  compare a card with it by outcome where the line is not quiet.
+  `tb/top/test_top_t2t.py` checks these times and the start block's on the real MAC.
 - A record's `tcp_seq` is the SEQ the flow stamper wrote into the order, which the NIC reports
   on `hot_tx_seq_valid` and `hot_tx_seq` as the frame's first beat leaves.
 - A header row's length above 240 is sent as 240 bytes, the whole template slot. `BUSY` and the
@@ -483,7 +515,7 @@ them: a stop at once, an order's commit or poison on its last beat.
 | `outcome` | `COMMIT`, `POISON` (sent with a bad FCS) or `SUPPRESS` (nothing sent) |
 | `reason` | the `Reason` of the log record |
 | `order` | the frame on the wire, stamped, without FCS; `None` when suppressed |
-| `busy_slack` | cycles from the previous order's last beat to this fire: `BUSY` at 0 or below |
+| `busy_slack` | cycles from the previous order's last `BUSY` cycle to this fire: `BUSY` at 0 or below |
 | `deadline_slack` | `poison_at`, less `deadline_margin`, less the verdict: `DEADLINE` below 0 |
 
 The slacks are set for a trigger that got as far as the `BUSY` gate (`None` otherwise). A host
@@ -493,9 +525,10 @@ fire has no `deadline_slack`, and there is no `busy_slack` before the first orde
 `events` among them, the `counters` as with a host that never reads the ring, the `credits` left,
 and the `host_frames` as sent.
 
-Times are the model's. Order bytes compare directly, but whether a trigger near a boundary is
-`BUSY` or `DEADLINE` depends on the card's own timing, which may differ by a few cycles (see "A
-host fire" above). Treat a decision whose `busy_slack` or `deadline_slack` is within a few cycles
+Times are the model's, which are the card's on a quiet line. Order bytes compare directly, but
+whether a trigger near a boundary is `BUSY` or `DEADLINE` depends on the line too: gearbox
+pauses, host frames and the start lane can move the card by a few cycles (see "A host fire"
+above). Treat a decision whose `busy_slack` or `deadline_slack` is within a few cycles
 of its boundary as timing-sensitive, and accept either side of that gate. A different outcome
 there changes what follows (the flow's SEQ and token, credits, later `BUSY`), so keep a stream
 that must match exactly clear of the boundaries.

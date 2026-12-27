@@ -17,7 +17,9 @@ from sw.hal.mock_t2t import (
     PREAMBLE,
     TX_START,
     VERDICT_DELAY,
+    busy_end,
     feed_packet,
+    hot_tx_end,
     poison_at,
 )
 from sw.hal.nic import Nic
@@ -360,7 +362,7 @@ def test_a_row_length_above_the_slot_counts_as_the_whole_slot() -> None:
     card.t2t.swap()
     end = TX_START + (PREAMBLE + MAX_FRAME + FCS - 1) // BYTES_PER_CYCLE
     card.t2t.fire(0)
-    card.model.cycles += end + 1  # past the last beat of the 240 bytes sent
+    card.model.cycles += end + 2  # past BUSY for the 240 bytes sent
     card.t2t.fire(0)
     card.model.cycles += SETTLE
     assert [len(s.data) for s in card.model.wire[0]] == [MAX_FRAME, MAX_FRAME]
@@ -496,17 +498,65 @@ def test_one_hot_frame_at_a_time_on_the_order_port() -> None:
     assert second.src_port == P.local_ports[1] and second.seq == 77
 
 
-def test_busy_ends_after_the_last_beat() -> None:
+def load_length(card: Card, length: int) -> None:
+    """Entry 0's order made `length` bytes long, its IP length with it, so the stamper takes it."""
+    base = order_frame()
+    ethernet_ip_tcp = 14 + 20 + 20
+    payload = (base[ethernet_ip_tcp:] + bytes(MAX_FRAME))[: length - ethernet_ip_tcp]
+    frame = build_segment(
+        Segment(P.card_mac, EXCHANGE_MAC, P.card_ip, P.exchange_ip, P.local_ports[0],
+                P.session_ports[0], 0, 0, PSH | 0x10, payload)
+    )  # fmt: skip
+    assert len(frame) == length
+    card.load(OBID, Rule(), swap=False)
+    card.t2t.write_row(Table.HEADERS, 0, header_words(frame[:HEADER_BYTES], length))
+    card.t2t.write_row(Table.TEMPLATES, 3, pack_bytes(frame[HEADER_BYTES:], 48))
+    card.t2t.swap()
+
+
+# every length modulo 8, and the longest frame
+@pytest.mark.parametrize("length", [*range(168, 176), MAX_FRAME])
+@pytest.mark.parametrize("host", [True, False])
+@pytest.mark.parametrize("late", [0, 1])
+def test_busy_ends_where_the_card_ends_it(length: int, host: bool, late: int) -> None:
+    """A fire in the last BUSY cycle is stopped, and one a cycle later goes. The card's port
+    reports a host fire's order 0 or 1 cycles after order_end (tb/top/test_top_t2t.py measures
+    it) and BUSY lasts a cycle more. A trigger's order starts a cycle sooner: that case is
+    derived from the emitter's timing and not yet measured on the card."""
+    after = (1 if 1 <= length % 8 <= 4 else 0) + int(host)
     card = Card(credits=5)
-    card.feed(add())
-    (record,) = (card.sent(), card.t2t.read_log())[1]
-    busy_until = record.sof + record.order_end
-    card.model.cycles = busy_until - record.fire  # fire lands on the last beat: still busy
-    card.feed(add(), idle=0)
-    assert card.sent() == [] and card.t2t.counters()[Reason.BUSY] == 1
-    card.model.cycles = busy_until - record.fire + 1
-    card.feed(add(), idle=0)
-    assert len(card.sent()) == 1
+    load_length(card, length)
+    end = TX_START + (PREAMBLE + length + FCS - 1) // BYTES_PER_CYCLE  # from the fire
+    obid_end = 14 + 20 + 8 + 20 + 2 + TAPS[ord("A")].order_book_id + 4
+    fire = 0 if host else (obid_end - 1) // BYTES_PER_CYCLE + FIRE_DELAY
+    sof = card.model.cycles + 1000
+    for at in (sof, sof + end + after + late):
+        card.model.cycles = at
+        if host:
+            card.t2t.fire(0)
+        else:
+            card.feed(add(), idle=0, settle=0)
+    card.model.cycles += SETTLE
+    assert card.t2t.counters()[Reason.BUSY] == 1 - late
+    assert [(len(s.data), s.poison) for s in card.model.wire[0]] == [(length, False)] * (1 + late)
+    assert card.t2t.read_log()[-1].fire == fire
+
+
+@pytest.mark.parametrize("credits", [1, 2])
+def test_the_gates_see_a_commit_two_cycles_after_the_ports_report(credits: int) -> None:
+    """A fire in hot_tx_end's cycle or the next still sees the credit from before the commit: it is
+    BUSY, not NO_CREDIT, and its record follows the commit's. The cycle after sees the commit."""
+    length = len(order_frame())
+    end = hot_tx_end(0, length, host=True)
+    after = Reason.NO_CREDIT if credits == 1 else Reason.COMMITTED
+    for offset, want in ((end, Reason.BUSY), (end + 1, Reason.BUSY), (end + 2, after)):
+        card = Card(credits=credits)
+        card.t2t.fire(0)
+        card.model.cycles += offset
+        card.t2t.fire(0)
+        card.model.cycles += SETTLE
+        assert [r.reason for r in card.t2t.read_log()] == [Reason.COMMITTED, want], offset
+    assert end + 1 == busy_end(0, length, host=True)
 
 
 def test_a_heartbeat_first_sets_the_sequence_without_a_gap() -> None:

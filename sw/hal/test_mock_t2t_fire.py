@@ -1,5 +1,5 @@
-"""Tests of the tick-to-trade block's model: host fires, and commits that land on the order's
-last beat."""
+"""Tests of the tick-to-trade block's model: host fires, and commits that land when the order port
+reports the last beat taken."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pytest
 
 from sw.flow.packet import RST, build_segment, parse_segment
 from sw.hal.flows import RETX_MAX, RETX_SLOTS, FlowTag
-from sw.hal.mock_t2t import FCS, PREAMBLE, TX_START, beat
+from sw.hal.mock_t2t import FCS, PREAMBLE, TX_START, beat, hot_tx_end
 from sw.hal.nic import NicError
 from sw.hal.t2t import CamEntry, Reason, Table, word
 from sw.hal.test_mock_t2t import OBID, SETTLE, Card, add, order_frame
@@ -63,21 +63,22 @@ def test_a_host_fire_of_an_empty_cam_row_is_a_bad_template() -> None:
     assert outcomes(card) == [Reason.BAD_TEMPLATE] and card.sent() == []
 
 
-def test_a_commit_lands_on_the_orders_last_beat() -> None:
+def test_a_commit_lands_when_the_port_reports_the_last_beat() -> None:
     card = Card(credits=1)
+    end = port_report(card)
     card.t2t.fire(0)
-    end = card.model.cycles + TX_START + beat(PREAMBLE + len(order_frame()) + FCS - 1)
     card.model.cycles = end - 1
     assert card.t2t.credit(0) == 1 and card.t2t.read_log() == []
     card.model.cycles = end
     assert card.t2t.credit(0) == 0 and outcomes(card) == [Reason.COMMITTED]
 
 
-def last_beat(card: Card) -> int:
-    return card.model.cycles + TX_START + beat(PREAMBLE + len(order_frame()) + FCS - 1)
+def port_report(card: Card) -> int:
+    """The hot_tx_end cycle of a host fire made now."""
+    return card.model.cycles + hot_tx_end(0, len(order_frame()), host=True)
 
 
-def test_a_disarm_in_the_last_beats_cycle_comes_before_the_commit() -> None:
+def test_a_disarm_in_the_reports_cycle_comes_before_the_commit() -> None:
     def watchdog(card: Card, end: int) -> None:
         card.t2t.regs.write("hb_timeout", end - card.model.cycles)
         card.t2t.kick()
@@ -101,7 +102,7 @@ def test_a_disarm_in_the_last_beats_cycle_comes_before_the_commit() -> None:
     ):
         card = Card(credits=2)
         card.feed(add(obid=OBID + 1))  # sets the expected Mold sequence, fires nothing
-        end = last_beat(card)
+        end = port_report(card)
         card.t2t.fire(0)
         if disarm is mold_gap:
             card.model.cycles = end

@@ -29,7 +29,15 @@ from cocotb.triggers import ClockCycles, ReadOnly, RisingEdge, with_timeout
 from scapy.layers.inet import IP, TCP
 from scapy.layers.l2 import Ether
 
-from sw.hal.mock_t2t import FCS, PREAMBLE, TX_START, beat, poison_at
+from sw.hal.mock_t2t import (
+    FCS,
+    PREAMBLE,
+    TX_START,
+    beat,
+    busy_end,
+    hot_tx_end,
+    poison_at,
+)
 from sw.hal.nic import Nic
 from sw.hal.regmaps.t2t import BLOCK
 from sw.hal.t2t import (
@@ -184,6 +192,8 @@ class Watch:
         self.ends: list[int] = []
         self.goes: list[int] = []  # the emitter's go cycles
         self.lasts: list[int] = []  # the cycles its last beats are taken
+        self.busy_ends: list[int] = []  # the last cycle of each BUSY
+        self.busy = False
         self.stalls: set[int] = set()  # cycles the hot input holds a beat back
         self.pauses: set[int] = set()
         cocotb.start_soon(self._run(dut))
@@ -215,6 +225,10 @@ class Watch:
                     self.stalls.add(self.cycle)
                 elif int(block.hot_tx_tlast.value):
                     self.lasts.append(self.cycle)
+            busy = bool(int(block.u_inflight.busy.value))
+            if self.busy and not busy:
+                self.busy_ends.append(self.cycle - 1)
+            self.busy = busy
             if int(port.hot_tx_started.value):
                 self.starts.append(self.cycle)
             if int(port.hot_tx_end.value):
@@ -303,8 +317,13 @@ async def a_host_fire_takes_the_stated_cycles(dut: Any) -> None:
         assert last - go == poison_at(0, length) + stalls, f"{length} bytes, {stalls} stalls"
         late_start = start - (write + START_BLOCK_AFTER)
         assert late_start == sum(c < start for c in paused), f"start block {start - write} after"
-        after = end - (write + FIRE_DECIDED) - order_end - len(paused)
+        decided = write + FIRE_DECIDED
+        after = end - decided - order_end - len(paused)
         assert after == (1 if 1 <= length % 8 <= 4 else 0), f"{length} bytes: end {after} after"
+        # the card model's hot_tx_end and BUSY, to the cycle, but for the gearbox's pauses
+        assert end - decided - len(paused) == hot_tx_end(0, length, host=True), length
+        free = watch.busy_ends[i] - decided - len(paused)
+        assert free == busy_end(0, length, host=True), f"{length} bytes: BUSY to {free}"
         if not paused:
             unpaused.add(length % 8)
             assert end - last == 2, f"{length} bytes: end {end - last} after the last beat"

@@ -1,13 +1,15 @@
 """cocotb tests for t2t_fire against the card model's host fire (MockT2t.fire), cycle by cycle.
+t2t_fire runs on the t2t_inflight that holds its orders (t2t_fire_inflight.sv).
 
 The bench stands in for the risk gate, the CAM and header rows, t2t_emit and the order port. The
-model keeps the card's state and decides what each fire does. Its commit and BUSY times are moved
-from order_end to the port's real last beat, since the card learns how a frame ended only then.
+model keeps the card's state and decides what each fire does. On a quiet port its commit and BUSY
+times are the card's; where the emitter stalls or the port reports late, the bench moves them.
 """
 
 from __future__ import annotations
 
 import random
+from pathlib import Path
 from typing import Any
 
 import cocotb
@@ -32,9 +34,9 @@ def order_end(length: int) -> int:
 
 
 def port_end(fire: int, length: int) -> int:
-    """The hot_tx_end cycle on a quiet order port: go at fire + 1, beat 0 a cycle later, one cycle
-    of MAC preamble before beat 0 is taken, the mux's register, and nic_port's."""
-    return fire + 4 + (min(length, MAX_FRAME) + 7) // 8
+    """The hot_tx_end cycle on a quiet order port: go and beat 0 at fire + 1, a beat a cycle, and
+    the port's report two cycles after the last (test_top_t2t measures it on the real MAC)."""
+    return fire + 2 + (min(length, MAX_FRAME) + 7) // 8
 
 
 class Bench:
@@ -156,7 +158,7 @@ class Bench:
         dut.hot_tx_end.value = int(ending or stray)
         dut.hot_tx_poisoned.value = int(ending and self.end_poisoned)
 
-        self.model._catch_up(now - 1)  # the gate answers from the cycle before
+        self.model._catch_up(now - 1, before=True)  # the gate answers from the cycle before
         entry = self.rng.randrange(ENTRIES) if fire is None else fire
         cam = self.cam(entry)
         length = self.header_length(cam.flow)
@@ -199,8 +201,8 @@ class Bench:
         return result
 
     def _check_end(self, ending: bool) -> LogRecord | None:
-        """The commit or poison of this cycle. The model applies it a cycle later, when the card's
-        risk gate has it."""
+        """The commit or poison of this cycle. The model's gates see it two cycles on, when the
+        card's risk gate has it."""
         dut = self.dut
         assert int(dut.commit.value) == (ending and not self.end_poisoned), f"cycle {self.now}"
         assert int(dut.poison.value) == (ending and self.end_poisoned), f"cycle {self.now}"
@@ -244,25 +246,26 @@ class Bench:
             self.end_at = self.go_at + 1
         else:
             # t2t_emit's last beat: go, then the beats, one held a cycle for the preamble
-            self.emit_end = self.go_at + 1 + (cut + 7) // 8 + stall
+            self.emit_end = self.go_at - 1 + (cut + 7) // 8 + stall
             self.end_at = port_end(self.now, length) + stall + drain
-            assert self.end_at - (self.now + order_end(length)) >= 2
+            assert self.end_at >= self.now + order_end(length)
         self.end_poisoned = poison
         self.in_flight = LogRecord(
             Reason.FIRED, entry, cam.flow, False, 0, 0, 0, self.now, 0, order_end(length),
             0, 0, 0, 0, 0,
         )  # fmt: skip
-        busy_until = max(self.end_at + 1, self.now + order_end(length))
         model = self.model
-        ((_, effect),) = model.pending
-        model.pending = [(self.end_at + 1, effect)]
-        model.busy_until = busy_until
+        ((modelled, effect),) = model.pending
+        if stall == drain == 0 and not early:
+            assert (modelled, model.busy_until) == (self.end_at, self.end_at + 1), "the model's"
+        model.pending = [(self.end_at, effect)]
+        model.busy_until = max(self.end_at + 1, self.now + order_end(length))
 
     async def idle(self, limit: int = 100) -> None:
         """Until nothing is in flight and the next fire would not be BUSY."""
         for _ in range(limit):
             if self.in_flight is None and self.now > self.model.busy_until:
-                self.model._catch_up(self.now - 1)
+                self.model._catch_up(self.now - 1, before=True)
                 return
             await self.cycle()
         raise AssertionError("the order never ended")
@@ -285,7 +288,7 @@ async def go_follows_the_strobe_and_the_order_ends_at_the_ports_last_beat(dut: A
         assert bench.go_at == strobe + 1, "beat 0 is valid 2 cycles after the strobe"
         cut = min(length, MAX_FRAME)
         assert bench.end_at is not None
-        assert bench.end_at - (strobe + order_end(length)) == (3 if 1 <= cut % 8 <= 4 else 2)
+        assert bench.end_at - (strobe + order_end(length)) == (1 if 1 <= cut % 8 <= 4 else 0)
         await bench.idle()
         assert bench.model.credits[entry] == 0
 
@@ -410,4 +413,5 @@ async def random_fires_match_the_model(dut: Any) -> None:
 
 @pytest.mark.parametrize("flows", [16, 3])
 def test_t2t_fire(flows: int) -> None:
-    run("t2t_fire", __file__, {"F": flows})
+    harness = Path(__file__).with_name("t2t_fire_inflight.sv")
+    run("t2t_fire_inflight", __file__, {"F": flows}, extra_sources=[harness])

@@ -1,8 +1,8 @@
 """cocotb tests for risk_gate against the card model's gate order (GATES in sw/hal/mock_t2t.py):
 random card, entry and flow state that changes every cycle, with every gate often the first to
 apply, flows past those built, and the cap and the limits turned off. The allow and reason for
-the selected entry, in each cycle, are the model's first stopping gate over the state of the
-cycle before."""
+the selected entry, and every entry's in reasons, in each cycle, are the model's first stopping
+gate over the state of the cycle before."""
 
 from __future__ import annotations
 
@@ -96,6 +96,8 @@ async def the_first_stopping_gate_is_the_card_models(dut: Any) -> None:
         want = before.stop(sel)
         got = int(dut.reason.value)
         assert got == (want or 0) and bool(int(dut.allow.value)) == (want is None), (sel, want)
+        every = int(dut.reasons.value)
+        assert [every >> 5 * e & 31 for e in range(N)] == [before.stop(e) or 0 for e in range(N)]
         if want is None:
             allowed += 1
         else:

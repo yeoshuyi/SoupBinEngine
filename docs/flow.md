@@ -241,15 +241,18 @@ count before the card gets the flow. From then on every `poll()` reads the ring'
 flow and keeps them until they are acknowledged (`sw.flow.card_sent.CardSent`). They are resent as
 described under Resending, with the current ACK, and counted in `card_retransmits`:
 - after `rto` without an acknowledgement, everything outstanding (go-back-N);
-- after three duplicate ACKs, the oldest at once, then the next one on each partial ACK (NewReno).
+- after three duplicate ACKs (the window unchanged, RFC 5681), the oldest at once, then the next one
+  on each partial ACK (NewReno).
 
 Two losses cannot be repaired, and raise `TcpError`. The connection is then finished; a new one has
 to be made.
 - A frame overwritten in the ring before the host read it leaves a hole in the stream that nobody
   has the bytes of. This is fatal if the exchange has not acknowledged it within `rto`. The host
   sees the hole as a jump in SEQ, or, when frames were overwritten with none of the flow's after
-  them, from the flow's SEQ.
-- A card reset takes the ring and the flow table with it.
+  them, from the flow's SEQ. So once the host has fallen more than 127 frames behind, a hole behind
+  a lost frame, or a hole whose ACK was lost with nothing more to send, also ends the connection.
+- A card reset takes the ring and the flow table with it. Every `poll()` checks that the card still
+  owns the flow, since a reset card may already have written past the ring count the host knows.
 
 **Taking back.** `take_back()` takes the flow back and returns the next Order Token. The client
 then carries on from the card's SEQ and IP ID. What the card sent and the exchange has not

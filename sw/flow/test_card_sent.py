@@ -101,3 +101,18 @@ def test_a_damaged_ring_frame_is_an_error() -> None:
     card = CardSent(flow=1, since=0, end=START)
     with pytest.raises(TcpError, match="damaged"):
         card.on_ring(1, [RetxFrame(1, False, frame(0)[:-1])], 0.0)
+
+
+def test_a_second_loss_after_a_recovery_is_resent_on_its_own_third_duplicate() -> None:
+    card = sent(3)
+    assert [card.on_ack(seq(0), True, 0.1) for _ in range(3)][-1] == [frame(0)]
+    assert card.on_ack(seq(3), True, 0.2) == [], "recovered"
+    assert not card.on_ring(6, ring(3, 4, 5), 0.3)
+    assert [card.on_ack(seq(3), True, 0.4) for _ in range(3)] == [[], [], [frame(3)]]
+
+
+def test_acks_repeated_with_nothing_outstanding_are_not_duplicates() -> None:
+    card = sent(0)
+    assert [card.on_ack(seq(0), True, 0.1) for _ in range(3)] == [[]] * 3
+    assert not card.on_ring(3, ring(0, 1, 2), 0.2)
+    assert [card.on_ack(seq(0), True, 0.3) for _ in range(3)] == [[], [], [frame(0)]]

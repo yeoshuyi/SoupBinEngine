@@ -308,7 +308,7 @@ class Nic:
         self._retx_cache.update((n, f) for n, f in read.items() if n >= kept)
         for n in [n for n in self._retx_cache if n < head - RETX_SLOTS]:
             del self._retx_cache[n]
-        return head, [self._retx_cache[n] for n in range(max(first, kept), head)]
+        return head, [self._retx_cache[n] for n in range(first, head) if n in self._retx_cache]
 
     def _retx_slot(self, slot: int) -> bytes:
         """A slot's header word, then only the words its frame fills."""

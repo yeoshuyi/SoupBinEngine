@@ -68,8 +68,8 @@ class CardSent:
             self.end = seq
 
     def on_ack(self, ack: int, pure: bool, now: float) -> list[bytes]:
-        """The peer acknowledged up to `ack`, in a segment with nothing else if `pure`; returns
-        the frames to send again."""
+        """The peer acknowledged up to `ack`, in a segment with nothing else and the window as it
+        was if `pure`; returns the frames to send again."""
         if seq_lt(self.acked, ack):
             self.acked, self._dups = ack, 0
             self._unacked = [u for u in self._unacked if seq_lt(ack, u.end)]

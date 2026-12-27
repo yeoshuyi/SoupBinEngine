@@ -424,3 +424,39 @@ def test_tx_done_follows_what_the_card_has_taken() -> None:
     card.release_tx(0)
     assert nic.tx_done(0, mark)
     assert Nic(card).tx_mark(0) == 0, "a new driver counts from its start"
+
+
+class OverwritingBus(CountingBus):
+    """Writes `burst` more frames as the header of slot `at` is read, once."""
+
+    def __init__(self) -> None:
+        self.at, self.burst = -1, 0  # before the base class reads the bus
+        super().__init__()
+
+    def read32(self, address: int) -> int:
+        if self.burst and address == RETX_BASE + self.at * RETX_SLOT_BYTES:
+            burst, self.burst = self.burst, 0
+            self.keep(burst)
+        return super().read32(address)
+
+
+def test_a_frame_overwritten_while_it_is_read_is_neither_returned_nor_kept() -> None:
+    card = OverwritingBus()
+    nic = Nic(card)
+    card.keep(RETX_SLOTS - 1)
+    card.at, card.burst = 0, 2  # slot 0 gets frame 128 just before frame 0 is read from it
+    head, frames = nic.retx_frames(0)
+    assert head == RETX_SLOTS - 1 and len(frames) == RETX_SLOTS - 3, "frames 0 and 1 are gone"
+    assert sorted(nic._retx_cache) == list(range(2, head)), "nothing torn was kept"
+
+
+def test_cached_frames_are_returned_even_if_their_slots_are_rewritten_during_a_read() -> None:
+    card = OverwritingBus()
+    nic = Nic(card)
+    card.keep(RETX_SLOTS - 1)
+    _, cached = nic.retx_frames(0)
+    card.keep(1)
+    card.at, card.burst = RETX_SLOTS - 1, 3  # as the one new frame is read
+    head, frames = nic.retx_frames(0)
+    assert head == RETX_SLOTS and frames[:-1] == cached[1:], "frames 1 to 3 are still known"
+    assert len(frames) == RETX_SLOTS - 1

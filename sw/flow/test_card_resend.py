@@ -10,7 +10,7 @@ import pytest
 from sw.flow.packet import ACK, PSH, SYN, Segment, build_segment, parse_segment
 from sw.flow.tcp import TcpClient, TcpError
 from sw.flow.test_tcp import TOKEN, Bench, bench, order
-from sw.hal.flows import RETX_MAX, RETX_SLOTS, Field, Flow, Op
+from sw.hal.flows import RETX_MAX, RETX_SLOTS, Field, Flow, FlowError, Flows, Op
 from sw.hal.mock_flows import MockFlowTable
 from sw.hal.nic import RETX_MINOR
 from sw.pktio.cable import Direction
@@ -146,6 +146,50 @@ def test_a_card_reset_ends_the_connection() -> None:
     b.mock.flow_table = MockFlowTable(2)  # the ring's count and the flows are gone together
     with pytest.raises(TcpError, match="reset"):
         client.poll()
+
+
+def test_a_reset_card_that_has_written_past_the_old_count_ends_the_connection() -> None:
+    b, client = handed_off()
+    client.send_order(packet("1"), with_token=False)
+    settle(client, b)
+    seen = b.nic.retx_head()
+    b.mock.flow_table = MockFlowTable(2)
+    other_flow_fills_the_ring(b)
+    assert b.nic.retx_head() > seen, "the count alone cannot tell"
+    with pytest.raises(TcpError, match="reset"):
+        client.poll()
+
+
+def test_a_flow_table_that_does_not_answer_ends_the_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    b, client = handed_off()
+    read = Flows.read
+
+    def stuck(self: Flows, flow: int, field: Field) -> int:
+        if field is Field.SEQ:
+            raise FlowError("the flow command did not finish")
+        return read(self, flow, field)
+
+    other_flow_fills_the_ring(b)  # an overrun: the client asks for the flow's SEQ
+    monkeypatch.setattr(Flows, "read", stuck)
+    with pytest.raises(TcpError, match="did not finish"):
+        client.poll()
+
+
+def test_a_window_update_is_not_a_duplicate_ack() -> None:
+    b, client = handed_off(rto=1000.0)
+    lose(b, tcp_payload_has(b"00000000000001"))
+    client.send_order(packet("1"), with_token=False)
+    b.peer.poll()
+    for window in (100, 200, 300, 400):
+        b.peer.send(ACK, window=window)
+    client.poll()
+    assert client.card_retransmits == 0, "each changed the window"
+    for _ in range(3):
+        b.peer.send(ACK, window=400)
+    client.poll()
+    assert client.card_retransmits == 1
 
 
 def test_a_card_without_a_ring_is_not_given_the_connection() -> None:

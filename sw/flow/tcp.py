@@ -45,7 +45,17 @@ from sw.flow.packet import (
     parse_segment,
     seq_lt,
 )
-from sw.hal.flows import RETX_MAX, CtrFormat, Field, Flow, Flows, FlowTag, RetxFrame, ctr_cfg
+from sw.hal.flows import (
+    RETX_MAX,
+    CtrFormat,
+    Field,
+    Flow,
+    FlowError,
+    Flows,
+    FlowTag,
+    RetxFrame,
+    ctr_cfg,
+)
 from sw.hal.nic import NicError, RxFrame
 from sw.pktio.udp import FrameError
 
@@ -148,6 +158,7 @@ class TcpClient:
     card_retransmits: int = 0  # frames resent from the card's ring
     _unacked: list[_Unacked] = field(default_factory=list)
     _peer_fin: bool = False
+    _peer_window: int = 0  # as the peer's last segment advertised it
     _flows: Flows | None = None
     _flow: int = -1
     _counter: Counter | None = None
@@ -280,6 +291,7 @@ class TcpClient:
         received = self.nic.receive(self.port)
         if self._card is not None:
             self._read_ring(self._card)  # after receiving: it holds all these ACKs can cover
+            self._check_owned()
         for rx in received:
             if not rx.bad:
                 self._receive(rx.data)
@@ -303,6 +315,19 @@ class TcpClient:
                 card.reach(seq, self.now())
         except NicError as e:
             raise TcpError(f"the card was reset, the connection is lost: {e}") from e
+        except FlowError as e:
+            raise TcpError(f"the card's flow table failed: {e}") from e
+
+    def _check_owned(self) -> None:
+        """A reset card can have written past every ring count the host has seen: then only the
+        flow, which it no longer owns, tells."""
+        assert self._flows is not None
+        try:
+            owned = self._flows.state(self._flow).fpga
+        except FlowError as e:
+            raise TcpError(f"the card's flow table failed: {e}") from e
+        if not owned:
+            raise TcpError("the card was reset, the connection is lost: it no longer owns the flow")
 
     def _resend_card(self, frames: Sequence[bytes]) -> None:
         """Send the card's frames again, as they went out but with the current ACK (a peer drops
@@ -342,6 +367,7 @@ class TcpClient:
         ):  # fmt: skip
             self.other.append(frame)
             return
+        same_window, self._peer_window = s.window == self._peer_window, s.window
         if s.flags & RST:
             self.state = State.CLOSED
             raise TcpError("connection reset by the peer")
@@ -355,7 +381,7 @@ class TcpClient:
         if s.flags & ACK:
             self._acked(s.ack)
             if self._card is not None:
-                pure = s.flags == ACK and not s.payload
+                pure = s.flags == ACK and not s.payload and same_window  # RFC 5681
                 self._resend_card(self._card.on_ack(s.ack, pure, self.now()))
         if s.length == 0:
             return

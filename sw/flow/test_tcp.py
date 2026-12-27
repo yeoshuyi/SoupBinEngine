@@ -60,10 +60,11 @@ class Peer:
     lose: Drops | None = None
     frames: list[bytes] = field(default_factory=list)  # as they arrived, one per segment
 
-    def send(self, flags: int, payload: bytes = b"") -> None:
+    def send(self, flags: int, payload: bytes = b"", window: int = 0xFFFF) -> None:
         s = Segment(
             PEER.mac, CLIENT.mac, PEER.ip, CLIENT.ip, PEER.port, CLIENT.port, self.snd_nxt,
             self.rcv_nxt, flags, payload, self.ip_id,
+            window=window,
         )  # fmt: skip
         self.ip_id += 1
         self.snd_nxt = (self.snd_nxt + s.length) % (1 << 32)

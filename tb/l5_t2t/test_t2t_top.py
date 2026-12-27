@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 import random
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import cocotb
@@ -180,6 +181,9 @@ class Bench:
         self.model._last_beats(cycle)
         if self.model.log_head == (head + 2) % (2 * LOG_SIZE):  # both logged, none dropped
             log, a, b = self.model.log, head % LOG_SIZE, (head + 1) % LOG_SIZE
+            # the card reads the stop's credit in its own cycle, after the commit
+            stop = LogRecord.from_words(log[a])
+            log[a] = replace(stop, credit=self.model.credits[stop.entry]).words()
             log[a], log[b] = log[b], log[a]
 
     def _end_in_model(self) -> None:
@@ -845,6 +849,36 @@ async def a_fire_in_the_cycles_of_an_orders_end_is_busy(dut: Any) -> None:
         h.check_state()
 
     await host(dut, 7, body)
+
+
+@cocotb.test()
+async def a_gate_stop_in_the_cycles_of_an_orders_end_logs_in_time_order(dut: Any) -> None:
+    """A fire another gate stops, in hot_tx_end's cycle, logs ahead of the commit; in the next
+    cycle the commit is logged already, so the stop's record follows it."""
+
+    def body(h: Host) -> None:
+        bench = h.bench
+        h.image()
+        h.arm()
+        for after, order in (
+            (0, (Reason.NO_CREDIT, Reason.COMMITTED)),
+            (1, (Reason.COMMITTED, Reason.NO_CREDIT)),
+        ):
+            h.t2t.set_credit(0, 1)
+            h.t2t.set_credit(1, 0)
+            h.quiet()
+            h.drain_log()
+            bench.gap = 1000
+            h.t2t.fire(0)
+            h.wait(100)
+            bench.end_at = ends_at = bench.cycle + 4 - after
+            h.t2t.fire(1)
+            assert ends_at + after == bench.write_cycle + 2, "the fire strobes at the end"
+            h.quiet()
+            assert tuple(r.reason for r in h.drain_log()) == order
+        h.check_state()
+
+    await host(dut, 8, body)
 
 
 @pytest.mark.parametrize("flows, feed_port", [(2, 0), (16, 1)])

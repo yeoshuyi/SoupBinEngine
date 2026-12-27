@@ -19,7 +19,7 @@
 //
 // Parameters : FEED_PORT (the port the trigger listens to, 0 or 1), FLOWS (flows built, 1..16)
 // Latency    : hot_tx beat 0 is valid 4 cycles after the later of a fire write's AW and W
-//              handshakes (3 to the fire decision), then one beat a cycle while hot_tx_tready is
+//              handshakes (2 to the fire decision), then one beat a cycle while hot_tx_tready is
 //              high; a commit or poison lands in the hot_tx_end cycle
 // Back-press.: hot_tx_tready; busy for the host
 // Resources  : the parts' (t2t_tables, t2t_risk, t2t_log, t2t_fire, t2t_emit, t2t_csr)

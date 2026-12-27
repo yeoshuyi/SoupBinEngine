@@ -1,6 +1,7 @@
 """cocotb tests for t2t_emit on t2t_tables and t2t_hdr_regs: every frame equals the one the card
 model (MockT2t) sends when it fires the same flow and template slot, under random back-pressure,
-from both banks, with swaps and table port traffic around and during the frames."""
+from both banks, with swaps and table port traffic around and during the frames. The port takes
+beat 0 as it likes, and the next beats only after the MAC has started the frame."""
 
 from __future__ import annotations
 
@@ -56,7 +57,7 @@ class Bench:
             getattr(dut, name).value = 0
         for name in ("tbl_addr_wr", "tbl_wdata", "tbl_wdata_wr", "bank_wr"):
             getattr(dut, name).value = 0
-        for name in ("go", "go_flow", "go_slot", "go_len", "hot_tx_tready"):
+        for name in ("go", "go_flow", "go_slot", "go_len", "hot_tx_tready", "hot_tx_started"):
             getattr(dut, name).value = 0
         dut.rst.value = 1
         await ClockCycles(dut.clk, 3)
@@ -136,39 +137,44 @@ class Bench:
         slot: int,
         ready: float = 1.0,
         during: dict[int, Any] | None = None,
+        start_after: int = 0,
     ) -> bytes:
         """Fire and take the frame, tready high with probability `ready`; `during` maps a beat to
-        a coroutine function to run once that beat has been taken. Checks every cycle's signals."""
+        a coroutine function to run once that beat has been taken. hot_tx_started pulses
+        `start_after` cycles after go's cycle. Checks every cycle's signals, from go's on."""
         dut, rng = self.dut, self.rng
         length = self.length(flow)
         beats = (length + 7) // 8
         dut.go.value, dut.go_flow.value, dut.go_slot.value = 1, flow, slot
         dut.go_len.value = length
-        dut.hot_tx_tready.value = int(rng.random() < ready)
-        await ReadOnly()
-        assert int(dut.busy.value) and not int(dut.idle.value), "busy from go's cycle"
-        assert not int(dut.hot_tx_tvalid.value)
         reads: list[int] = []  # the template words read, as {slot, beat} addresses
-        if int(dut.tpl_rd_en.value):
-            reads.append(int(dut.tpl_rd_addr.value))
-        await FallingEdge(dut.clk)
-        dut.go.value = 0
         data = b""
         taken = cycles = 0
         tasks = []
         stalled: tuple[int, int] | None = None  # the beat shown while tready was low
-        while taken < beats:
+        while taken < beats or cycles <= start_after:
             stall = rng.random() >= ready or (taken == 0 and ready < 1 and rng.random() < 0.3)
+            # the MAC takes no beat past line_mux's register before it has started the frame
+            stall = stall or (taken > 0 and cycles < start_after) or taken == beats
             dut.hot_tx_tready.value = int(not stall)
+            dut.hot_tx_started.value = int(cycles == start_after)
             await ReadOnly()
-            cycles += 1
             assert cycles < 2000, "the frame did not end"
-            # beat 0 the cycle after go, and no gap from there on
+            # tstart from go's cycle until the MAC has started
+            assert int(dut.hot_tx_tstart.value) == (cycles <= start_after), f"cycle {cycles}"
+            cycles += 1
+            if int(dut.tpl_rd_en.value):
+                reads.append(int(dut.tpl_rd_addr.value))
+            if taken == beats:
+                assert not int(dut.hot_tx_tvalid.value)
+                await FallingEdge(dut.clk)
+                continue
+            # beat 0 in go's cycle, and no gap from there on
             assert int(dut.hot_tx_tvalid.value), f"no beat {taken}"
             assert int(dut.busy.value) and not int(dut.idle.value)
             assert int(dut.hot_tx_flow.value) == flow
             assert int(dut.hot_tx_ctr.value) == 1 and int(dut.hot_tx_stamp.value) == 1
-            assert int(dut.hot_tx_tstart.value) == 0 and int(dut.hot_tx_tuser.value) == 0
+            assert int(dut.hot_tx_tuser.value) == 0
             last = taken == beats - 1
             assert int(dut.hot_tx_tlast.value) == last, f"tlast on beat {taken} of {beats}"
             keep = length - 8 * taken if last else 8
@@ -176,21 +182,20 @@ class Bench:
             shown = (int(dut.hot_tx_tdata.value), int(dut.hot_tx_tkeep.value))
             assert stalled is None or shown == stalled, f"beat {taken} changed while stalled"
             stalled = shown if stall else None
-            if int(dut.tpl_rd_en.value):
-                reads.append(int(dut.tpl_rd_addr.value))
             if not stall:
                 data += int(dut.hot_tx_tdata.value).to_bytes(8, "little")[:keep]
                 if during and taken in during:
                     tasks.append(cocotb.start_soon(self._later(during[taken])))
                 taken += 1
             await FallingEdge(dut.clk)
-        if ready == 1.0:
+            dut.go.value = 0
+        if ready == 1.0 and start_after == 0:
             assert cycles == beats
         # The template is read once a beat, inside the slot and the frame's length.
         assert reads == [slot << 5 | k for k in range(beats - 6)], f"reads {reads}"
-        dut.hot_tx_tready.value = 0
+        dut.hot_tx_tready.value = dut.hot_tx_started.value = 0
         await ReadOnly()
-        assert not int(dut.hot_tx_tvalid.value)
+        assert not int(dut.hot_tx_tvalid.value) and not int(dut.hot_tx_tstart.value)
         assert not int(dut.busy.value) and int(dut.idle.value)
         await FallingEdge(dut.clk)
         for task in tasks:
@@ -201,9 +206,9 @@ class Bench:
         await FallingEdge(self.dut.clk)
         await action()
 
-    async def check(self, flow: int, slot: int, ready: float = 1.0) -> None:
+    async def check(self, flow: int, slot: int, ready: float = 1.0, start_after: int = 0) -> None:
         want = self.model_frame(flow, slot)
-        got = await self.frame(flow, slot, ready)
+        got = await self.frame(flow, slot, ready, start_after=start_after)
         assert got == want, f"flow {flow} slot {slot} len {len(want)}: {got.hex()} {want.hex()}"
 
 
@@ -345,3 +350,17 @@ def test_t2t_emit(flows: int, slots: int) -> None:
         parameters={"F": flows, "SLOTS": slots},
         extra_sources=[Path(__file__).with_name("t2t_emit_tables.sv")],
     )
+
+
+@cocotb.test()
+async def a_late_start_holds_tstart_and_leaves_no_gap(dut: Any) -> None:
+    bench = Bench(dut, 3)
+    await bench.start()
+    slots = some_slots(bench)
+    for _ in range(2):
+        await bench.load(slots, some_lengths(bench))
+        await bench.swap()
+    for start_after in range(41):
+        for ready in (1.0, 0.5, 0.05):
+            flow = bench.rng.randrange(bench.flows)
+            await bench.check(flow, bench.rng.choice(slots), ready, start_after)

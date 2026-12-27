@@ -788,9 +788,9 @@ Module & Role & Latency and size \\
 \module{t2t\_tables} & the table port: CAM, rules, templates, header rows (\module{t2t\_hdr\_regs}), log read & a command takes 1 to 22 cycles; a swap also waits for the frame in flight \\
 \module{t2t\_risk} & KILL, watchdog, buckets, poison limiter, outstanding counts, credits, auto-disarm, risk gate & decision from the cycle before; 2.2k flip-flops, 6.4k LUTs at 64 entries and 16 flows \\
 \module{t2t\_fire} & the host fire: gates, \texttt{BUSY}, commit or poison & \sig{go} 1 cycle after the write; about 110 flip-flops \\
-\module{t2t\_emit} & streams the header row, then the template slot & beat 0 is valid 1 cycle after \sig{go}, then a beat a cycle; about 160 flip-flops, 260 LUTs \\
+\module{t2t\_emit} & streams the header row, then the template slot & beat 0 and \sig{tstart} in \sig{go}'s cycle (combinational), \sig{tstart} held until \sig{hot\_tx\_started}, then a beat a cycle; about 160 flip-flops, 290 LUTs \\
 \module{t2t\_log} & reason counters and the log ring & a record is readable 5 to 8 cycles after its event; 1.2k flip-flops, 1.1k LUTs, 3.5 block RAM tiles \\
-\module{t2t\_top} & wiring, with the register block & hot-path beat 0 is valid 4 cycles after a fire write's handshakes \\
+\module{t2t\_top} & wiring, with the register block & hot-path beat 0 is valid 3 cycles after a fire write's handshakes \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -1058,7 +1058,7 @@ The card and the model differ in time, and comparisons between them go by outcom
 \begin{description}[leftmargin=2em,style=nextline]
 \item[Commit] The model applies it when its clock reaches the order's last beat.
 The card applies it when the NIC reports that beat taken (\sig{hot\_tx\_end}), because the stamper can still poison the frame until then.
-On a quiet line that is 2 or 3 cycles later, one more when the transmit gearbox pauses, and later still behind a host frame.
+On a quiet line that is 0 or 1 cycles later (1 when the length mod 8 is 1 to 4), one more when the transmit gearbox pauses, and later still behind a host frame.
 \item[\texttt{BUSY}] It lasts until the cycle after \sig{hot\_tx\_end}, so only one order is in flight and no credit is spent twice.
 A host firing back to back can see \texttt{BUSY} on the card where the model already commits.
 \item[Gates] A fire in the cycle after \sig{hot\_tx\_end} still sees the state from before that commit, since the risk gate answers from registers.
@@ -1307,7 +1307,7 @@ Trigger path, low-latency MAC & 6.0--7.0 cycles (\qty{37}{ns}--\qty{43}{ns}) & h
 Fire after trigger byte & 3 cycles & \file{t2t.md} \\
 Ingress FCS verdict & 2 cycles after the last beat & \file{t2t.md} \\
 Largest ingress frame that still commits a 171-byte order & 229 bytes with FCS & \file{latency\_budget.md} \\
-Host fire: write handshakes to beat 0 on the hot port & 4 cycles & \file{t2t\_top.sv} \\
+Host fire: write handshakes to beat 0 on the hot port & 3 cycles & \file{t2t\_top.sv} \\
 CAM match after the Order Book ID's last byte & 1 cycle & \file{obid\_cam.sv} \\
 Retransmit ring & 128 slots of 256 bytes, 127 readable & \file{retx\_ring.sv} \\
 Setup slack of the 16-flow NIC's transmit clock, through the stamper & \qty{0.221}{ns} & \file{timing\_summary.rpt} \\

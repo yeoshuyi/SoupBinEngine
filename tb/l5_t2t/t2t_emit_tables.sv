@@ -39,6 +39,7 @@ module t2t_emit_tables #(
     output logic                hot_tx_tlast,
     output logic                hot_tx_tuser,
     output logic                hot_tx_tstart,
+    input  wire                 hot_tx_started,
     output logic [3:0]          hot_tx_flow,
     output logic                hot_tx_ctr,
     output logic                hot_tx_stamp
@@ -72,7 +73,7 @@ module t2t_emit_tables #(
         .clk, .rst, .go, .go_flow, .go_slot, .go_len, .busy, .idle, .sel, .head,
         .tpl_rd_en, .tpl_rd_addr, .tpl_rd_data,
         .hot_tx_tdata, .hot_tx_tkeep, .hot_tx_tvalid, .hot_tx_tready, .hot_tx_tlast,
-        .hot_tx_tuser, .hot_tx_tstart, .hot_tx_flow, .hot_tx_ctr, .hot_tx_stamp
+        .hot_tx_tuser, .hot_tx_tstart, .hot_tx_started, .hot_tx_flow, .hot_tx_ctr, .hot_tx_stamp
     );
 
 endmodule

@@ -1,6 +1,7 @@
 """cocotb tests for t2t_top against the card model: the host driver (sw.hal.t2t.T2t) runs over
 AXI-Lite in the block's clock, and a stub stands in for the order port, stamping the card's frames
-with the model's flow table.
+with the model's flow table. The stub reports each frame's start (hot_tx_started) some cycles after
+its beat 0 shows, and takes no later beat before that, as the MAC does.
 
 Every transaction the driver makes is also given to a MockT2t in the card's cycle, and every read
 (registers, table words, log records) must give the model's answer. The one difference in time:
@@ -153,6 +154,7 @@ class Bench:
         self.records = 0
         self.write_cycle = 0  # the later of the last write's AW and W handshakes
         self.first_beat_cycle = 0
+        self.start_at: int | None = None  # when the port starts the frame it is being offered
 
     # ------------------------------------------------------------------ the model's side
 
@@ -165,9 +167,10 @@ class Bench:
 
     def _model_write(self, address: int, value: int) -> None:
         self.time = self.cycle
-        before = len(self.model.pending)
+        before = [effect for _, effect in self.model.pending]
         self.model.write32(address, value)
-        if len(self.model.pending) > before:
+        # not by count: the same write may apply a commit left pending by a stop in its cycle
+        if any(effect not in before for _, effect in self.model.pending):
             assert not self.flight, "one order at a time"
             ((_, self.effect),) = self.model.pending
             self.model.pending = [(FAR, self.effect)]
@@ -216,7 +219,8 @@ class Bench:
         dut = self.dut
         Clock(dut.clk, 6.2, unit="ns").start()
         for name in (
-            "now", "hot_tx_tready", "tx_seq_valid", "tx_seq", "hot_tx_end", "hot_tx_poisoned",
+            "now", "hot_tx_tready", "hot_tx_started", "tx_seq_valid", "tx_seq", "hot_tx_end",
+            "hot_tx_poisoned",
             "flow_end_valid", "flow_end_flow", "flow_end_ts",
         ):  # fmt: skip
             getattr(dut, name).value = 0
@@ -245,7 +249,10 @@ class Bench:
             self.cycle += 1
             cycle = self.cycle
             dut.now.value = cycle
-            dut.hot_tx_tready.value = int(self.rng.random() >= self.pause)
+            starting = self.start_at is not None and cycle <= self.start_at
+            held = starting and bool(self.beats)  # no beat past 0 before the start
+            dut.hot_tx_tready.value = int(not held and self.rng.random() >= self.pause)
+            dut.hot_tx_started.value = int(cycle == self.start_at)
             dut.tx_seq_valid.value = int(self.seq_pulse is not None)
             dut.tx_seq.value = self.seq_pulse or 0
             self.seq_pulse = None
@@ -331,15 +338,21 @@ class Bench:
         dut = self.dut
         valid = bool(int(dut.hot_tx_tvalid.value))
         assert valid or not self.beats, "tvalid fell inside a frame"
+        tstart = bool(int(dut.hot_tx_tstart.value))
         if not valid:
+            assert not tstart, "tstart without a frame"
             return
+        if not self.beats and self.start_at is None:
+            self.start_at = self.cycle + self.rng.choice((1, 2, 3, 40))
+        assert self.start_at is not None
+        assert tstart == (self.cycle <= self.start_at), "tstart is held until the start"
         if not self.beats and not self.first_beat_cycle:
             self.first_beat_cycle = self.cycle
         if not int(dut.hot_tx_tready.value):
             return
         flow = int(dut.hot_tx_flow.value)
-        tags = [int(getattr(dut, f"hot_tx_{n}").value) for n in ("ctr", "stamp", "tuser", "tstart")]
-        assert tags == [1, 1, 0, 0]
+        tags = [int(getattr(dut, f"hot_tx_{n}").value) for n in ("ctr", "stamp", "tuser")]
+        assert tags == [1, 1, 0]
         if not self.beats:
             f = self.card_flows.owned(flow)
             if f is not None:
@@ -352,7 +365,7 @@ class Bench:
         if not last:
             return
         out, poisoned = self.card_flows.send(b"".join(self.beats), True, True, flow, False, True)
-        self.beats = []
+        self.beats, self.start_at = [], None
         assert self.model_sent, "the model sent no order"
         assert (flow, out, poisoned) == self.model_sent.pop(0)
         self.sent += 1
@@ -700,7 +713,7 @@ async def a_fire_goes_out_stamped_and_commits_at_the_ports_end(dut: Any) -> None
         bench.first_beat_cycle = 0
         h.t2t.fire(0)
         h.wait(20)
-        assert bench.first_beat_cycle - bench.write_cycle == 4
+        assert bench.first_beat_cycle - bench.write_cycle == 3
         # sent, not yet ended: no credit taken, and the next fire is BUSY
         assert h.t2t.credit(0) == 100 and h.drain_log() == []
         h.fire(0)

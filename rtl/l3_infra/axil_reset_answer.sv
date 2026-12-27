@@ -10,6 +10,8 @@
 // open for its next access. A response the master has been shown is held unchanged until taken,
 // across a reset too. The slave's responses are always taken at once; one that no access is
 // waiting for is dropped.
+// The slave must drop its own answer when slv_rst is raised (csr_axil does): one it shows after
+// its reset, with no access in hand, is dropped here, but one could not be told from the next.
 // Parameters : AW (address bits)
 // Latency    : 0 cycles through, requests and responses. A cut access: B/R valid 1 cycle after the
 //              first cycle of slv_rst, or for half a write 1 cycle after the later of that cycle

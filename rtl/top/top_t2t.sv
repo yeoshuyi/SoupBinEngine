@@ -3,19 +3,20 @@
 // the NIC's register window at 0x120000, its 512 bytes repeating through the window. The block
 // runs in clk, so the window crosses into it (axil_cdc), held back while the block is busy. Port
 // 0's hot input is the block's; port 1's is tied off. The session table's ports and the decode's
-// events and records are plain ports in clk, for the trigger that follows (and the testbench).
-// The window's crossing resets on both sides together, on a host reset (ring_reset_bridge), so a
-// line reset alone leaves it in step; the block itself resets with rst, as port 0's line side
-// does. A line reset in the cycle or two after the block takes a window access drops its answer,
-// so the host's access waits for a host reset: the host must not touch the window while it resets
-// the line side. The block's clock (now) is a ts_counter of its own on rst, so it counts as
-// nic_core's does and compares with the flow ends' stamps.
+// events and records are plain ports in clk, for the trigger that follows (and the testbench). The
+// window's crossing resets on both sides together, on a host reset (ring_reset_bridge), so a line
+// reset alone leaves it in step; the block itself resets with rst, as port 0's line side does.
+// axil_reset_answer, between the two, answers SLVERR for an access that rst takes from the block
+// (it may or may not have taken effect) and holds new ones back while rst lasts, so the host's
+// access completes without a host reset. The block's clock (now) is a ts_counter of its own on
+// rst, so it counts as nic_core's does and compares with the flow ends' stamps.
 // Parameters : SYNC_STAGES, FLOWS (port 0's flows, 1..16), FEED_PORT (0 or 1),
 //              S (MoldUDP64 sessions)
 // Latency    : receive: nic_port's path to hot_rx, then feed_rx. A host fire: axil_cdc's request,
-//              then t2t_top's, then nic_port's transmit path
+//              then t2t_top's (axil_reset_answer adds none), then nic_port's transmit path
 // Back-press.: as nic_core; none on the decode
-// Resources  : nic_core, feed_rx, t2t_top, axil_cdc, ring_reset_bridge, ts_counter
+// Resources  : nic_core, feed_rx, t2t_top, axil_cdc, axil_reset_answer, ring_reset_bridge,
+//              ts_counter
 
 `default_nettype none
 
@@ -204,7 +205,14 @@ module top_t2t
     logic [3:0]        t_wstrb;
     logic [1:0]        t_bresp, t_rresp;
 
-    // held during rst too: the block would take an access and lose its answer
+    // the crossing's side of axil_reset_answer
+    logic [T2T_AW-1:0] c_awaddr, c_araddr;
+    logic              c_awvalid, c_awready, c_wvalid, c_wready, c_bvalid, c_bready;
+    logic              c_arvalid, c_arready, c_rvalid, c_rready;
+    logic [31:0]       c_wdata, c_rdata;
+    logic [3:0]        c_wstrb;
+    logic [1:0]        c_bresp, c_rresp;
+
     axil_cdc #(.AW(T2T_AW)) u_cdc (
         .src_clk(host_clk), .src_rst(host_ring_rst),
         .s_axil_awaddr(w_awaddr[T2T_AW-1:0]), .s_axil_awvalid(w_awvalid),
@@ -215,6 +223,22 @@ module top_t2t
         .s_axil_arready(w_arready), .s_axil_rdata(w_rdata), .s_axil_rresp(w_rresp),
         .s_axil_rvalid(w_rvalid), .s_axil_rready(w_rready),
         .dst_clk(clk), .dst_rst(line_ring_rst), .dst_hold(t_busy || rst),
+        .m_axil_awaddr(c_awaddr), .m_axil_awvalid(c_awvalid), .m_axil_awready(c_awready),
+        .m_axil_wdata(c_wdata), .m_axil_wstrb(c_wstrb), .m_axil_wvalid(c_wvalid),
+        .m_axil_wready(c_wready), .m_axil_bresp(c_bresp), .m_axil_bvalid(c_bvalid),
+        .m_axil_bready(c_bready), .m_axil_araddr(c_araddr), .m_axil_arvalid(c_arvalid),
+        .m_axil_arready(c_arready), .m_axil_rdata(c_rdata), .m_axil_rresp(c_rresp),
+        .m_axil_rvalid(c_rvalid), .m_axil_rready(c_rready)
+    );
+
+    axil_reset_answer #(.AW(T2T_AW)) u_answer (
+        .clk, .rst(line_ring_rst), .slv_rst(rst),
+        .s_axil_awaddr(c_awaddr), .s_axil_awvalid(c_awvalid), .s_axil_awready(c_awready),
+        .s_axil_wdata(c_wdata), .s_axil_wstrb(c_wstrb), .s_axil_wvalid(c_wvalid),
+        .s_axil_wready(c_wready), .s_axil_bresp(c_bresp), .s_axil_bvalid(c_bvalid),
+        .s_axil_bready(c_bready), .s_axil_araddr(c_araddr), .s_axil_arvalid(c_arvalid),
+        .s_axil_arready(c_arready), .s_axil_rdata(c_rdata), .s_axil_rresp(c_rresp),
+        .s_axil_rvalid(c_rvalid), .s_axil_rready(c_rready),
         .m_axil_awaddr(t_awaddr), .m_axil_awvalid(t_awvalid), .m_axil_awready(t_awready),
         .m_axil_wdata(t_wdata), .m_axil_wstrb(t_wstrb), .m_axil_wvalid(t_wvalid),
         .m_axil_wready(t_wready), .m_axil_bresp(t_bresp), .m_axil_bvalid(t_bvalid),

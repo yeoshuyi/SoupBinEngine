@@ -18,9 +18,13 @@ there.
 decode on `FEED_PORT` as in `top_feed`, and `t2t_top` behind this window, crossed into the line
 clock. Its tests run the host-fired order scenario of `tb/lib/t2t_orders.py` on the RTL and compare
 everything it observes with the model's run of the same scenario (`tb/top/test_top_t2t_orders.py`),
-and check one host fire on the wire with scapy (`tb/top/test_top_t2t.py`). The host must not access
-the window while it resets the line side: a line reset just after the block takes an access drops
-the answer.
+and check one host fire on the wire with scapy (`tb/top/test_top_t2t.py`).
+
+A reset of the line side alone resets the block but not the crossing. An access that the reset cuts
+after the block has taken it, and before the block has answered, is answered SLVERR
+(`axil_reset_answer`): it may or may not have taken effect, as with the accesses the crossing's
+clock guard refuses. Other accesses are held back while the line reset lasts, so a long one holds
+them that long.
 
 ## Registers
 

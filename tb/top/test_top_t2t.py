@@ -13,7 +13,7 @@ from typing import Any
 
 import cocotb
 from cocotb.task import bridge, resume
-from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, ReadOnly, RisingEdge, with_timeout
 from scapy.layers.inet import IP, TCP
 from scapy.layers.l2 import Ether
 
@@ -35,6 +35,9 @@ from tb.runner import run
 from tb.top.test_top_flow import CTR_OFF, DIGITS, frame, make_flow, soup, token, unbcd
 
 BOOK, SLOT = 7, 3
+WINDOW = 0x120000  # the block's window in the card's address map
+OKAY, SLVERR = 0, 2
+ANSWER_US = 5  # far beyond one crossing and back
 
 
 @cocotb.test()
@@ -95,6 +98,59 @@ async def the_block_answers_and_a_host_fire_reaches_the_wire(dut: Any) -> None:
     assert (again[IP].chksum, again[TCP].chksum) == sums, "checksums"
     want = payload[:CTR_OFF] + token(unbcd(flow.ctr)) + payload[CTR_OFF + DIGITS :]
     assert bytes(tcp.payload) == want
+
+
+async def pulse_rst_after_take(dut: Any, write: bool, offset: int) -> None:
+    """A one-cycle rst, `offset` cycles after the cycle in which the block takes the access."""
+    block = dut.u_t2t
+    channel = "aw" if write else "ar"
+    valid = getattr(block, f"s_axil_{channel}valid")
+    ready = getattr(block, f"s_axil_{channel}ready")
+    while True:
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        if int(valid.value) and int(ready.value):
+            break
+    for _ in range(1 + offset):
+        await RisingEdge(dut.clk)
+    dut.rst.value = 1
+    await RisingEdge(dut.clk)
+    dut.rst.value = 0
+
+
+@cocotb.test()
+@cocotb.parametrize(write=[False, True])
+async def a_line_reset_leaves_the_window_answering(dut: Any, write: bool) -> None:
+    """rst alone, with no host reset: every access still completes."""
+    for name in H_PORTS:
+        getattr(dut, name).value = 0
+    master = (await start_nic_core(dut)).master
+    ident = BLOCK.register("id")
+
+    async def read_id() -> None:
+        resp = await with_timeout(master.read(WINDOW + ident.offset, 4), ANSWER_US, "us")
+        assert int(resp.resp) == OKAY
+        assert int.from_bytes(resp.data, "little") == ident.field("value").reset
+
+    # while idle
+    await RisingEdge(dut.clk)
+    dut.rst.value = 1
+    await ClockCycles(dut.clk, 2)
+    dut.rst.value = 0
+    await read_id()
+
+    for offset in range(5):
+        pulse = cocotb.start_soon(pulse_rst_after_take(dut, write, offset))
+        if write:
+            access = master.write(WINDOW + BLOCK.register("ctrl").offset, bytes(4))
+        else:
+            access = master.read(WINDOW + ident.offset, 4)
+        resp = await with_timeout(access, ANSWER_US, "us")
+        await pulse
+        # the block's answer shows two cycles after it takes an access, and a reset in either of
+        # those two cycles cuts it
+        assert int(resp.resp) == (SLVERR if offset < 2 else OKAY), f"offset {offset}"
+        await read_id()
 
 
 def test_top_t2t_feed_port_0() -> None:

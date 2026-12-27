@@ -365,6 +365,86 @@ Disarm events write a record too, with the event's cycle as its start. When the 
 new records are dropped, not written over older ones, and counted as `LOG_DROP`. `T2t.read_log()`
 reads the records written since the last call and moves `log_tail`.
 
+## Golden reference
+
+`tb/lib/golden.py` is what a full-path test of the block compares against. Given a table image and
+a stream, `golden.run(image, stream)` says which orders go on the wire, byte for byte, and why
+nothing went out for the rest. It holds no model of its own: the image is written into
+`MockNic(t2t=True)` by the host's driver and rule-set compiler, the stream is played into it, and
+what the model does is collected.
+
+### The image
+
+`TableImage` is what the host programs. In YAML (`golden.load_image`):
+
+```yaml
+flows:                       # connections handed to the card; addresses come from the lab profile
+  - {flow: 0, seq: 1000, ack: 5000, ip_id: 7, token: 100}
+globals: {arm_all: true}     # the risk settings, as in a rule set (docs/t2tctl.md)
+rules:                       # rule i is CAM entry i and template slot i
+  - {name: r, order_book_id: 7, types: A, sides: S, price_max: 99, mode: confirmed,
+     credits: 3, order: {side: B, quantity: 1, price: 100}}
+feed: {port: 0, group: 239.1.1.1, udp_port: 31001}    # the defaults
+preempt: false               # a hot frame may cut a host frame
+```
+
+`rules` and `globals` are a rule set as `t2tctl` takes it, and are checked the same way. The
+header rows are built from each flow's frame head, the templates from each rule's order.
+
+### The stream
+
+A list of events in the order they happen:
+
+| Event | What happens |
+|---|---|
+| `FeedFrame(data, bad, at)` | a frame on the feed port; `bad` fails its FCS |
+| `Wait(cycles)` | the line is idle |
+| `Fire(entry)`, `Kick()`, `Kill(on)`, `Done(flow, orders)`, `Arm(entry, credits)` | the host's writes |
+| `HostSend(flow, cut)` | a host heartbeat frame on the flow; `cut` marks it pre-empted |
+| `Link(port, up)` | a port loses or gains block lock |
+| `OrderPort(flow, kind)` | the exchange ends the flow's session: `rst`, `fin` or `end_of_session` |
+
+Frames follow each other back to back at line rate. `pcap_stream(path, timed=True)` starts each at
+its capture time instead, or as soon as the line is free.
+
+### The outputs
+
+`Result.decisions` has one `Decision` for every trigger and host fire, in the order the card logs
+them: a stop at once, an order's commit or poison on its last beat.
+
+| Field | Meaning |
+|---|---|
+| `msg` | (MoldUDP64 sequence number, index in its packet); `None` for a host fire |
+| `entry` | the CAM entry |
+| `outcome` | `COMMIT`, `POISON` (sent with a bad FCS) or `SUPPRESS` (nothing sent) |
+| `reason` | the `Reason` of the log record |
+| `order` | the frame on the wire, stamped, without FCS; `None` when suppressed |
+
+`Result` also has the log `records` (all of them, even those a full ring drops), the disarm
+`events` among them, the `counters` as with a host that never reads the ring, the `credits` left,
+and the `host_frames` as sent. Times are the model's, so compare a card with it by outcome and
+bytes, not by cycle. The model does not place a pre-emption's cut: the stream says which host
+frame is cut.
+
+### Adding a scenario
+
+Add an entry to `tb/lib/scenarios.yaml`; `tb/lib/test_golden.py` runs each as a test case. It
+needs a `name`, a `tier` and an `image`, one source of frames, and `expect`:
+
+- `stream`: a hand-built feed. A message entry (`add`, `execute`, `execute_with_price`, `delete`,
+  `trade`, `state`, with the fields that matter) is one packet in one frame; `packet` puts several
+  in one; `seq`, `bad` and `times` change an entry; the other entries are the events above.
+  `spacing` sets the idle cycles before each frame (default 1000).
+- `synth`: a `tools/synth_titan_feed` configuration, plus `one_per_frame` and `spacing`. Rules name
+  their book by rank (`book: 0` is the busiest), and are armed after the session's opening states.
+- `capture`: a pcap under `TESTDATA_DIR` (`glob`, `limit`, `arm_after`). Books come from its Order
+  Book Directory, and each order is one round lot. It is skipped without a capture.
+
+Write the expectation from what the scenario is built to show, with the reasoning in a comment
+(`reasons`, `msgs`, `events`, `credits`, `host_frames_bad`, or a property of a synthetic feed such
+as `rule_split`), not from a run's output. Every scenario's orders are also checked: checksums,
+SEQ, IP ID, token and fields.
+
 ## Not in the model
 
 The model sends a hot frame at once, so none ever meets a host frame on the line. A test makes the

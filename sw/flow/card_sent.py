@@ -247,6 +247,11 @@ class CardSent:
             self._pending.clear()
         self._missing, self._card_in_hole = 0, False
 
+    def check_open(self) -> None:
+        """Raises once resending has been given up: a frame sent now could be cut unseen."""
+        if self._broken:
+            raise TcpError(self._broken)
+
     def _give_up(self, why: str) -> NoReturn:
         self._broken = why
         self._pending.clear()  # none of them may be sent again

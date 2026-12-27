@@ -456,6 +456,9 @@ def test_a_cut_frame_beside_an_overwritten_one_ends_the_connection() -> None:
         with pytest.raises(TcpError, match="unknown"):
             client.poll()
     assert client.cut_resends == 0 and client.take_abandoned() == []
+    with pytest.raises(TcpError, match="unknown"):  # nothing more could be checked or resent
+        client.send_order(packet("3"), with_token=False)
+    assert packet("3") not in payloads(b)
 
 
 def test_a_cut_frame_beside_an_overwritten_fired_order_ends_the_connection() -> None:

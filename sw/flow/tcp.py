@@ -278,6 +278,7 @@ class TcpClient:
         """An order (or any message) for the card to stamp: its token bytes are left zero."""
         if self._flows is None or self._counter is None or self._card is None:
             raise TcpError("the card doesn't own this connection")
+        self._card.check_open()
         if with_token:
             payload = _zero_token(payload, self._counter)
         if HEADERS_LEN + len(payload) > RETX_MAX:  # the ring would not keep a copy to resend

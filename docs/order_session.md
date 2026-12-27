@@ -67,9 +67,10 @@ The session does no resending of its own: its `TcpClient` does (see
   unaccounted for and it cannot be told which of them went out: resending one that did would send
   the order twice. Call `take_back()` (which then raises `TcpError` too), then `login()` with a
   new `TcpClient`. A `take_back()` that fails like this closes the session: until that login it
-  refuses orders and sends no heartbeat, since nothing says where the stream stands; the replay tells which orders reached the exchange. One that never did gets no
-  reply and stays `SENT`: after such an error, treat an order still `SENT` once the replay is in
-  as unconfirmed.
+  refuses orders and sends no heartbeat, since nothing says where the stream stands. The replay
+  tells which orders reached the exchange. One that never did gets no reply and stays `SENT`:
+  after such an error, treat an order still `SENT` once the replay is in as unconfirmed. Until
+  that take-back the client refuses new orders too, since none sent could be checked.
 - **A card reset** also takes the card's token count. The trigger may have used any of the
   hand-off's tokens, so `next_token` goes past all of them: later orders take host tokens, and the
   session refuses another hand-off.

@@ -6,15 +6,18 @@ SoupBinTCP header). Then frames, in wire order and with back-pressure:
 - host frames on owned flows, with zeros in the IP ID, SEQ, ACK and token and checksums computed
   that way; some carry the token, some are heartbeats;
 - hot frames, already stamped from the flow's state, as the hot path would;
+- resends: a frame that went out earlier on an owned flow, sent again with neither the stamp nor
+  the hot bit, which must pass as it is, untracked, and move nothing;
 - frames poisoned by their source, frames cut by a pre-emption (the MAC aborts them);
 - frames of flows the host owns, and frames that fail the stamper's checks (a stranger's 4-tuple,
   IPv4 options, a message type other than 'O' with the token asked for), which must come out
   poisoned.
 Every frame out must be what scapy builds with the expected values, and poisoned exactly when it
 should be. A frame from the hot input that the card stamps must report its SEQ in one pulse, the
-cycle after its first beat is taken; no other frame may. At the end each flow's state must be the
-model's, and on every flow the SEQ and token of the frames that went out whole must run without a
-gap and only go up.
+cycle after its first beat is taken; no other frame may. The flow table must hear of the first and
+last beat of exactly the stamped and hot frames of owned flows. At the end each flow's state must be
+the model's, and on every flow the SEQ and token of the frames that went out whole must run without
+a gap and only go up.
 """
 
 from __future__ import annotations
@@ -51,6 +54,7 @@ class Flow:
     ctr: int  # the token's value, a decimal number
     owned: bool = False
     wire: list[tuple[int, int, int | None]] = field(default_factory=list)  # (seq, len, token)
+    sent: list[bytes] = field(default_factory=list)  # the frames that went out whole
 
 
 def ip_int(ip: str) -> int:
@@ -98,6 +102,9 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
     out: list[tuple[bytes, bool]] = []
     starts: list[int] = []  # the cycle each frame's first beat was taken
     pulses: list[tuple[int, int]] = []  # (cycle, SEQ)
+    begins: list[int] = []  # the cycles with frm_begin
+    ends: list[int] = []  # the cycles with frm_end
+    lasts: list[int] = []  # the cycle each frame's last beat was taken
 
     async def sink() -> None:
         data_out = b""
@@ -109,6 +116,10 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
             await Timer(1, unit="ns")
             if not int(dut.rst.value) and int(dut.m_seq_valid.value):
                 pulses.append((cycle, int(dut.m_seq.value)))
+            if int(dut.frm_begin.value):
+                begins.append(cycle)
+            if int(dut.frm_end.value):
+                ends.append(cycle)
             if int(dut.m_axis_tvalid.value) and int(dut.m_axis_tready.value):
                 if not data_out:
                     starts.append(cycle)
@@ -117,6 +128,7 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
                 data_out += bytes(b for i, b in enumerate(raw) if keep >> i & 1)
                 if int(dut.m_axis_tlast.value):
                     out.append((data_out, bool(int(dut.m_axis_tuser.value))))
+                    lasts.append(cycle)
                     data_out = b""
 
     cocotb.start_soon(sink())
@@ -154,17 +166,19 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
 
     want: list[tuple[bytes, bool]] = []
     want_seq: list[tuple[int, int]] = []  # (frame, SEQ)
-    kinds = ("stamped", "hot", "poisoned", "aborted", "checks", "host_owned", "seq")
+    tracked: list[int] = []  # the frames the flow table must hear of
+    kinds = ("stamped", "hot", "resend", "poisoned", "aborted", "checks", "host_owned", "seq")
     seen = dict.fromkeys(kinds, 0)
     for _ in range(400):
         n = rng.randrange(N)
         f = flows[n]
         roll = rng.random()
         hot = f.owned and roll < 0.25
+        resend = not hot and bool(f.sent) and rng.random() < 0.15
         with_token = rng.random() < 0.6
         token = str(f.ctr).rjust(DIGITS, "0").encode()
         kind, opts, stranger, corrupt = b"O", False, False, None
-        if not hot and f.owned and rng.random() < 0.15:  # a frame the checks must poison
+        if not hot and not resend and f.owned and rng.random() < 0.15:  # to poison
             what = rng.randrange(5)
             if what == 0:
                 stranger = True
@@ -180,7 +194,9 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
                 stranger = True
         fin = rng.random() < 0.05
         flags = "FA" if fin else "PA"
-        if hot or not f.owned:  # the frame goes as it is
+        if resend:  # as stamped from an older state of the flow
+            the_frame = expect = rng.choice(f.sent)
+        elif hot or not f.owned:  # the frame goes as it is
             payload = soup(rng, b"O" if hot else b"H", token if hot else bytes(DIGITS))
             seq = f.seq if hot else rng.getrandbits(32)
             the_frame = frame(f, payload, seq, f.ack, f.ip_id if hot else 7, flags)
@@ -205,22 +221,26 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
         abort = not hot and f.owned and rng.random() < 0.08
         bad_check = f.owned and not hot and (stranger or opts or kind != b"O" or bool(corrupt))
         out_poison = poison_src or bad_check
-        whole = f.owned and not (poison_src or bad_check or abort)
+        whole = f.owned and not (resend or poison_src or bad_check or abort)
+        if f.owned and not resend:
+            tracked.append(len(want))
         # With IPv4 options the card's fixed offsets land inside the header: only the poison counts.
         want.append((b"" if opts or corrupt else expect, out_poison))
         from0 = hot or rng.random() < 0.5
-        if from0 and not hot and f.owned:
+        if from0 and not hot and not resend and f.owned:
             want_seq.append((len(want) - 1, f.seq))
             seen["seq"] += 1
         if whole:
             adv = len(payload) + int(fin)
             f.wire.append((f.seq, adv, f.ctr if with_token or hot else None))
+            f.sent.append(expect)
             f.seq = (f.seq + adv) & 0xFFFFFFFF
             f.ip_id = (f.ip_id + 1) & 0xFFFF
             if with_token or hot:
                 f.ctr += 1
-        seen["stamped"] += f.owned and not hot
+        seen["stamped"] += f.owned and not hot and not resend
         seen["hot"] += hot
+        seen["resend"] += resend
         seen["poisoned"] += poison_src
         seen["aborted"] += abort
         seen["checks"] += bad_check
@@ -238,7 +258,8 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
             dut.s_axis_tuser.value = int(poison_src and k == len(beats) - 1)
             dut.s_axis_tvalid.value = 1
             # A hot frame's stamp bit means nothing: the stamper must leave it alone either way.
-            dut.s_hot.value, dut.s_stamp.value = int(hot), int(not hot or stamp_hot)
+            dut.s_hot.value = int(hot)
+            dut.s_stamp.value = int(not resend and (not hot or stamp_hot))
             dut.s_ctr.value, dut.s_flow.value = int(hot or with_token), n
             dut.s_from0.value = int(from0)
             while True:
@@ -260,6 +281,8 @@ async def owned_flows_stamped_and_advanced_only_by_whole_frames(dut: Any) -> Non
             diff = [(k, g, e) for k, (g, e) in enumerate(zip(got, exp, strict=False)) if g != e]
             assert got == exp, (i, diff[:6])
     assert pulses == [(starts[i] + 1, seq) for i, seq in want_seq]
+    assert begins == [starts[i] for i in tracked]
+    assert ends == [lasts[i] for i in tracked]
     # Each flow's state, and the numbers on its frames that went out whole.
     for n, f in enumerate(flows):
         dut.rd_flow.value = n

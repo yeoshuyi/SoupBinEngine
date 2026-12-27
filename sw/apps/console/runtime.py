@@ -43,7 +43,7 @@ from sw.apps.t2tsession.session import TOKEN, OrderSession, OrderStatus, Session
 from sw.book.market import MarketBook, Update
 from sw.flow.tcp import Endpoint, TcpClient
 from sw.hal.csr import BusError
-from sw.hal.flows import FlowTag
+from sw.hal.flows import FlowTag, RetxFrame
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import DMA_REGIONS, Nic, NicError, RxFrame
 from sw.hal.t2t import CREDIT_MAX, Reason, T2t
@@ -365,6 +365,18 @@ class _Share:
     def receive(self, port: int) -> list[RxFrame]:
         out, self.inbox = self.inbox, []
         return out
+
+    def tx_mark(self, port: int) -> int:
+        return self.nic.tx_mark(port)
+
+    def tx_done(self, port: int, mark: int) -> bool:
+        return self.nic.tx_done(port, mark)
+
+    def retx_head(self) -> int:
+        return self.nic.retx_head()
+
+    def retx_frames(self, since: int = 0) -> tuple[int, list[RetxFrame]]:
+        return self.nic.retx_frames(since)
 
 
 STEP_PHASES = ("commands", "exchange", "capture", "card rx", "books", "sessions", "card", "publish")

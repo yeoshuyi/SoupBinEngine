@@ -27,12 +27,15 @@ from sw.apps.console.runtime import (
     SetHeartbeat,
     SetStrategy,
     Unkill,
+    _Share,
 )
 from sw.apps.console.venue import LabVenue
 from sw.apps.t2tctl.image import Card
 from sw.apps.t2tctl.ruleset import Globals, Order, Rule, RuleSet
 from sw.apps.t2tsession.session import OrderSession
 from sw.hal.csr import BusError
+from sw.hal.mock_nic import MockNic
+from sw.hal.nic import Nic
 from sw.hal.t2t import Reason
 from sw.hal.xdma import XdmaBus
 from tools.mock_titan.engine import IOC
@@ -564,3 +567,16 @@ def test_latency_is_timed_from_rows_every_venue_of_the_mode_has() -> None:
     assert [latency_source(m) for m in (Mode.MOCK, Mode.NETNS, Mode.HW)] == [
         "cable", "cable", "wire",
     ]  # fmt: skip
+
+
+def test_a_share_of_the_order_port_offers_the_drivers_transmit_and_ring_calls() -> None:
+    card = MockNic(flows=1)
+    nic = Nic(card)
+    share = _Share(nic)
+    card.hold_tx[0] = True
+    assert share.send(0, [bytes(60)]) == 1
+    mark = share.tx_mark(0)
+    assert mark == 1 and not share.tx_done(0, mark)
+    card.release_tx(0)
+    assert share.tx_done(0, mark)
+    assert share.retx_head() == 0 and share.retx_frames() == (0, [])

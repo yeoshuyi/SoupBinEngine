@@ -57,8 +57,9 @@ in time. Instead every frame carries a tag: from the hot input, already stamped 
 stamped, counter, flow. The host sets it through its ring, and the hot path on its inputs. The
 flow's state is read at the frame's first beat.
 
-**Host frames on a flow the card owns** get the IP ID, SEQ, ACK and, with the counter flag, the
-Order Token written in as they pass. Both checksums are fixed by adding the new values' words. The
+**Host frames tagged for stamping on a flow the card owns** get the IP ID, SEQ, ACK and, with the
+counter flag, the Order Token written in as they pass (an untagged one passes untouched; see
+Resending). Both checksums are fixed by adding the new values' words. The
 contract, as for a template, is that the host leaves those fields zero and computes its checksums
 that way.
 

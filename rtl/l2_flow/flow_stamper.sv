@@ -5,8 +5,9 @@
 // (a frame asking to be stamped, from the host or the hot path), s_ctr (the frame carries the app
 // counter), s_flow and s_from0 (the frame came from the hot input; it only passes through, as
 // m_hot, for the taps after the stamper). At a frame's first beat the flow's state is read from
-// flow_table (st_flow, st, st_ctr). If the card owns the flow, the frame is tracked (frm_begin, so
-// the flow's owner can't flip under it) and:
+// flow_table (st_flow, st, st_ctr). If the card owns the flow and the frame is hot (s_hot) or
+// tagged for stamping (s_stamp), it is tracked (frm_begin, so the flow's owner can't flip under
+// it) and:
 // - a frame with s_stamp and not s_hot gets the IP ID, SEQ, ACK and, with s_ctr, the counter
 //   written in as its bytes pass, and both checksums fixed by adding the new values (RFC 1624 with
 //   old words of zero). Its source, a template or a stamped hot frame, leaves those fields zero

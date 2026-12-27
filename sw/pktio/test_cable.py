@@ -164,7 +164,7 @@ def test_a_restarted_host_reconnects_from_the_same_port_and_frames_are_padded() 
     assert all(len(c.frame) >= 60 for c in lab.captured if c.direction is Direction.TO_CARD)
 
 
-def test_the_drop_hook_loses_frames_both_ways_and_counts_them() -> None:
+def test_the_drop_hook_loses_frames_from_the_card_and_counts_them() -> None:
     lab = new_lab()
     offered: list[tuple[Direction, bytes]] = []
 

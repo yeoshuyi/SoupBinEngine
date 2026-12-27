@@ -9,10 +9,11 @@
 //
 // The decision is registered, so at fire it reflects the cycle before: the model checks these
 // gates at fire - 1 too. The flow's bucket takes its token at fire, from the registered allow,
-// so the take never waits on this cycle's tokens.
+// so the take never waits on this cycle's tokens. reasons gives every entry's answer at once, for a
+// caller that picks an entry itself (the feed trigger); reason and allow are the one of sel.
 // Parameters : N (entries, up to 64), F (flows built, up to 16), CW (credit bits), LW (level bits)
 // Latency    : allow and reason for `sel` combinational from registers (the state of the cycle
-//              before)
+//              before); reasons straight from registers
 // Back-press.: none
 // Resources  : N x 5 flip-flops, a compare and a few gates per flow
 
@@ -43,7 +44,8 @@ module risk_gate #(
 
     input  wire  [5:0]           sel,            // the matched entry
     output logic                 allow,
-    output logic [4:0]           reason          // the stopping gate, 0 when allowed
+    output logic [4:0]           reason,         // the stopping gate, 0 when allowed
+    output logic [N-1:0][4:0]    reasons         // every entry's, as reason is for sel
 );
 
     localparam logic [4:0] NONE = 5'd0, NO_CREDIT = 5'd6, KILL = 5'd7, DISARMED = 5'd8;
@@ -83,6 +85,8 @@ module risk_gate #(
     end
 
     logic [N-1:0][4:0] stop_q;
+    assign reasons = stop_q;
+
     always_ff @(posedge clk) begin
         for (int e = 0; e < N; e++) begin
             stop_q[e] <= card_stop != NONE    ? card_stop

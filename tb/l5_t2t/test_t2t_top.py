@@ -5,8 +5,8 @@ its beat 0 shows, and takes no later beat before that, as the MAC does.
 
 Every transaction the driver makes is also given to a MockT2t in the card's cycle, and every read
 (registers, table words, log records) must give the model's answer. The one difference in time:
-the card commits or poisons an order when the port reports its last beat (hot_tx_end), not at the
-model's order_end, so the model's effect and its BUSY are moved there, and the outcome is compared.
+the stub port reports an order's last beat (hot_tx_end) when it likes, not when the model's quiet
+line would, so the model's effect and its BUSY are moved there, and the outcome is compared.
 """
 
 from __future__ import annotations

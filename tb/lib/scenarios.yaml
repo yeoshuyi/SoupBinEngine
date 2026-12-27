@@ -408,25 +408,27 @@ scenarios:
       reasons: [BUSY, COMMITTED]
       msgs: [null, null]
 
-  # BUSY at its boundary. A host fire's order has its last beat 23 cycles after the write (as
-  # above): a fire in that cycle is BUSY, logged after the commit of that beat, and a fire one
-  # cycle later goes.
-  - name: host_fire_on_the_last_beat
+  # BUSY at its boundary, from docs/t2t.md. A host fire's go is a cycle after the write, so the
+  # 171-byte order's last beat is taken at go + ceil(171 / 8) - 1 = 22 cycles after it. The order
+  # port reports that 2 cycles later, at 24, where the order commits; the risk gate shows the
+  # commit from 26 on, so BUSY lasts through 25. A fire at 25 is BUSY, logged after the commit,
+  # and one a cycle later goes. (The order's last beat on the line is at 23.)
+  - name: host_fire_on_the_last_busy_cycle
     tier: T0
     image: *one_book
     stream:
       - {fire: 0}
-      - {wait: 23}
+      - {wait: 25}
       - {fire: 0}
     expect:
       reasons: [COMMITTED, BUSY]
       credits: [4]
-  - name: host_fire_after_the_last_beat
+  - name: host_fire_after_busy
     tier: T0
     image: *one_book
     stream:
       - {fire: 0}
-      - {wait: 24}
+      - {wait: 26}
       - {fire: 0}
     expect:
       reasons: [COMMITTED, COMMITTED]

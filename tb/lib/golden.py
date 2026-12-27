@@ -25,7 +25,7 @@ from sw.apps.t2tsession.session import TOKEN
 from sw.flow.packet import ACK, FIN, PSH, RST, Segment, build_segment
 from sw.hal.flows import Flow, FlowTag
 from sw.hal.mock_nic import MockNic, SentFrame
-from sw.hal.mock_t2t import feed_packet, poison_at
+from sw.hal.mock_t2t import busy_end, feed_packet, poison_at
 from sw.hal.nic import Nic
 from sw.hal.t2t import LogRecord, Reason, T2t, Table
 from sw.pktio import pcap
@@ -258,7 +258,7 @@ class Decision:
     reason: Reason
     order: bytes | None  # the frame on the wire, without the FCS; None when suppressed
     # Cycles to the two timing boundaries, for a trigger that got as far as them (else None).
-    # From the previous hot order's last beat to this fire: BUSY at 0 or below.
+    # From the previous hot order's last BUSY cycle to this fire: BUSY at 0 or below.
     busy_slack: int | None = None
     # From the last cycle the FCS verdict may come in to the one it does: DEADLINE below 0.
     deadline_slack: int | None = None
@@ -296,7 +296,7 @@ class _Run:
         # each record, the hot frame it is the outcome of, and the hot frames sent before it
         # (record, hot frame sent, sends before it, the flow's row length when it was logged)
         self.log: list[tuple[LogRecord, int | None, int, int]] = []
-        self.ends: list[int] = []  # each hot frame's last beat, by send number
+        self.ends: list[int] = []  # each hot frame's last BUSY cycle, by send number
         self.first_seq: dict[int, int] = {}  # by a feed frame's start cycle: its packet's sequence
         assert self.card.t2t is not None
         self.block = self.card.t2t
@@ -394,7 +394,9 @@ class _Run:
         counters = self.t2t.counters()  # the read brings the last orders to their last beats
         assert len(self.hot) == self.block.sends, "a hot frame was missed on the wire"
         sends = sorted(
-            (sent, r.sof + r.order_end) for r, sent, _, _ in self.log if sent is not None
+            (sent, r.sof + busy_end(r.fire, length, host=not r.msg_type))
+            for r, sent, _, length in self.log
+            if sent is not None
         )
         self.ends = [end for _, end in sends]
         credits = [self.t2t.credit(i) for i in range(len(self.image.rules.rules))]

@@ -31,6 +31,7 @@ module t2t_emit_tables #(
     input  wire  [7:0]          go_len,
     output logic                busy,
     output logic                idle,
+    input  wire                 poison,
 
     output logic [63:0]         hot_tx_tdata,
     output logic [7:0]          hot_tx_tkeep,
@@ -70,7 +71,8 @@ module t2t_emit_tables #(
     );
 
     t2t_emit #(.F(F), .SLOTS(SLOTS)) emit_i (
-        .clk, .rst, .go, .go_flow, .go_slot, .go_len, .busy, .idle, .sel, .head,
+        .clk, .rst, .go, .go_flow, .go_slot, .go_len, .busy, .idle, .poison,
+        .sel, .head,
         .tpl_rd_en, .tpl_rd_addr, .tpl_rd_data,
         .hot_tx_tdata, .hot_tx_tkeep, .hot_tx_tvalid, .hot_tx_tready, .hot_tx_tlast,
         .hot_tx_tuser, .hot_tx_tstart, .hot_tx_started, .hot_tx_flow, .hot_tx_ctr, .hot_tx_stamp

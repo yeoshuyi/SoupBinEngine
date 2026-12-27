@@ -161,7 +161,8 @@ def check_packed(scenario: Scenario, result: golden.Result, seen: list[tuple[int
         for i, m in enumerate(packet.messages):
             seq = packet.sequence + i
             fire = (at + 2 + 17 - 1) // 8 + 3
-            order_end = fire + 1 + (8 + length + 4 - 1) // 8
+            # the emitter's last beat is the port's report less 2, BUSY a cycle past that
+            busy_end = fire + (length + 7) // 8 + 2
             poisonable = fire + (length + 7) // 8 - 1
             at += 2 + len(m)
             if seq not in triggers:
@@ -173,7 +174,7 @@ def check_packed(scenario: Scenario, result: golden.Result, seen: list[tuple[int
             elif verdict + margin > poisonable:
                 want[seq] = Reason.DEADLINE
             else:
-                want[seq], busy_until = Reason.COMMITTED, sof + order_end
+                want[seq], busy_until = Reason.COMMITTED, sof + busy_end
         armed = armed or any(m[:1] == b"O" for m in packet.messages)
         sof += -(-(size + 8 + 4 + 12) // 8)  # preamble, FCS and the gap between frames
     assert {d.msg[0]: d.reason for d in result.decisions if d.msg} == want
@@ -362,7 +363,7 @@ def test_decisions_give_their_distance_from_the_timing_boundaries() -> None:
     result = golden.run(image, [one, golden.Wait(100), golden.Fire(0)])
     busy, committed, fired = result.decisions
     assert committed.order is not None
-    send = 1 + (8 + len(committed.order) + 4 - 1) // 8  # fire to the order's last beat
+    hold = (len(committed.order) + 7) // 8 + 2  # a trigger's fire to its last BUSY cycle
     poisonable = (len(committed.order) + 7) // 8 - 1  # fire to the emitter's last beat
     verdict = (len(one.data) + 4 - 1) // 8 + 7
     price_at = 14 + 20 + 8 + 20 + 2 + 30 + 4 - 1  # the last byte of the first price
@@ -371,11 +372,11 @@ def test_decisions_give_their_distance_from_the_timing_boundaries() -> None:
     assert (committed.busy_slack, committed.deadline_slack) == (None, slack)
     assert busy.reason is Reason.BUSY
     assert (busy.busy_slack, busy.deadline_slack) == (
-        second - (first + send),
+        second - (first + hold),
         second + poisonable - verdict - 3,
     )
     line = -(-(len(one.data) + 24) // 8)
-    assert (fired.busy_slack, fired.deadline_slack) == (line + 100 - (first + send), None)
+    assert (fired.busy_slack, fired.deadline_slack) == (line + 100 - (first + hold), None)
 
 
 def test_a_stop_before_the_line_gates_has_no_distance() -> None:

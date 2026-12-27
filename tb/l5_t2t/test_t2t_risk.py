@@ -3,7 +3,8 @@ arm_all, limits, periods, timeouts, risk_status clears, outstanding reports), ki
 unkill, link drops and session ends, triggers on random entries, and their commits and poisons
 some cycles later. The model is stepped a cycle at a time: its timers, then the cycle's events in
 the order the wired modules take them (commit, host write, disarm). In every cycle the read-backs,
-the gates' answer for the selected entry and the disarm records are the model's."""
+the gates' answer for the selected entry and for entries in reasons (all of them every few
+cycles), and the disarm records are the model's."""
 
 from __future__ import annotations
 
@@ -281,6 +282,8 @@ async def the_unit_follows_the_card_model(dut: Any) -> None:
     due_cycles: list[int] = []
     rec_cycles: list[int] = []
     lock = LOCKED
+    wants = {e: int(Reason.NO_CREDIT) for e in range(N)}  # reasons, of some entries
+    pick = random.Random(flows)  # apart, so the traffic stays what it was
     for cycle in range(40000):
         card.now = cycle
         t.settle(card)
@@ -316,6 +319,8 @@ async def the_unit_follows_the_card_model(dut: Any) -> None:
         assert levels[:flows] == refilled[:flows], cycle
         assert levels[flows:] == [t.bucket_burst] * (16 - flows), "unbuilt flows read full"
         assert (int(dut.reason.value), int(dut.allow.value)) == (want, int(not want)), (cycle, sel)
+        every = unpack(int(dut.reasons.value), 5, N)
+        assert {e: every[e] for e in wants} == wants, cycle
         if int(dut.rec_valid.value):
             reason = int(dut.rec_reason.value)
             records.append((reason, int(dut.rec_entry.value), int(dut.rec_flow.value),
@@ -328,6 +333,8 @@ async def the_unit_follows_the_card_model(dut: Any) -> None:
 
         sel = t.entry()  # the next cycle's entry, whose answer comes from this cycle's state
         want = card.gate(sel)
+        some = range(N) if cycle % 97 == 0 else pick.sample(range(N), 3)
+        wants = {e: card.gate(e) for e in some}
         logged = len(card.records)
         model_events(card, t, ev, lock & ~t.lock & t.ports)
         lock = t.lock

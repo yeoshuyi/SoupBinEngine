@@ -13,6 +13,7 @@ from sw.hal.mock_t2t import BYTES_PER_CYCLE, FCS, FIRE_DELAY, PREAMBLE, TX_START
 from sw.hal.nic import Nic
 from sw.hal.t2t import (
     HEADER_BYTES,
+    MAX_FRAME,
     ROW_WORDS,
     TAPS,
     CamEntry,
@@ -340,6 +341,22 @@ def test_the_fcs_deadline() -> None:
     late.t2t.regs.update("ctrl", deadline_margin=1)  # one cycle less margin lets it go
     late.feed(add(), pad=limit - FCS - base + 1)
     assert len(late.sent()) == 1
+
+
+def test_a_row_length_above_the_slot_counts_as_the_whole_slot() -> None:
+    card = Card(credits=2)
+    card.load(OBID, Rule(), swap=False)
+    head = pack_bytes(order_frame()[:HEADER_BYTES], 12)
+    card.t2t.write_row(Table.HEADERS, 0, [*head, 1000])  # header_words refuses such a length
+    card.t2t.swap()
+    end = TX_START + (PREAMBLE + MAX_FRAME + FCS - 1) // BYTES_PER_CYCLE
+    card.t2t.fire(0)
+    card.model.cycles += end + 1  # past the last beat of the 240 bytes sent
+    card.t2t.fire(0)
+    card.model.cycles += SETTLE
+    assert [len(s.data) for s in card.model.wire[0]] == [MAX_FRAME, MAX_FRAME]
+    assert [r.order_end for r in card.t2t.read_log()] == [end, end]
+    assert card.t2t.counters()[Reason.BUSY] == 0
 
 
 def test_moldudp64_duplicates_and_gaps_disarm_everything() -> None:

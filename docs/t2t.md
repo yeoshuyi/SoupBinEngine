@@ -312,7 +312,7 @@ In RTL the `DEADLINE` gate is `deadline_check` (`rtl/l5_t2t`), not yet wired int
 takes the ingress frame's IPv4 Total Length, the fire cycle (which carries the send mode), the
 flow header row's length and `deadline_margin`. One cycle later it gives `late`, the model's
 `verdict + deadline_margin > order_end`, with that `verdict` and `order_end` for the log record.
-As in `t2t_fire`, a header length above 240 bytes counts as 240; the model uses the row's length.
+As in the model and `t2t_fire`, a header length above 240 bytes counts as 240.
 
 These follow the trigger path in [latency_budget.md](latency_budget.md); the trigger RTL's tests
 are to confirm them. `sw/hal/test_mock_t2t.py` asserts the largest ingress frame that commits for
@@ -342,8 +342,8 @@ The card can then trade on its own flows, risk-gated, before the trigger is buil
   The model keeps its estimate; comparisons of the card with it go by outcome, not by cycle.
 - A record's `tcp_seq` is the SEQ the flow stamper wrote into the order, which the NIC reports
   on `hot_tx_seq_valid` and `hot_tx_seq` as the frame's first beat leaves.
-- A header row's length above 240 is sent as 240 bytes, the whole template slot. The card also
-  times `BUSY` and the record's `order_end` from those 240 bytes; the model uses the row's length.
+- A header row's length above 240 is sent as 240 bytes, the whole template slot. `BUSY` and the
+  record's `order_end` are timed from those 240 bytes, on the card and in the model.
 - A fire in the cycle after an order's `hot_tx_end` still sees the gates from before its commit,
   since the risk gate answers from registered state; the card has logged the commit already, so
   if a gate stops the fire, its record comes after the commit's.

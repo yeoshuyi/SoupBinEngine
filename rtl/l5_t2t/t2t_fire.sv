@@ -15,7 +15,7 @@
 // this one's commit.
 //
 // A header length above 240 bytes is cut to 240, the frame a whole template slot fills, as the
-// model sends it; order_end then counts the cut length.
+// model does; order_end then counts the cut length.
 //
 // order_end counts from the fire: TX_START (1) + the beat of the last FCS byte after the 8
 // preamble bytes. A record's fire offset is 0 and its message fields are 0. The log fills in

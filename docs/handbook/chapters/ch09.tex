@@ -947,9 +947,10 @@ It keeps its SEQ and token, so the exchange takes it once.
 That matters in one case: a Cancel that went out before the order it cancels is ignored by the exchange, so the session sends the Cancel again behind the resent Enter Order.
 \item After three resends the client gives the frame up and the order is \texttt{UNSENT}: it never reached the exchange.
 The session carries on.
-\item A loss that cannot be repaired (a ring overrun, or a card reset) makes \texttt{poll()} raise \texttt{TcpError}.
-Call \texttt{take\_back()}, which then raises it too and closes the session, so that until the next login it refuses orders and sends no heartbeat.
-Then \texttt{login()} with a new \module{TcpClient}; the replay tells which orders reached the exchange.
+\item A loss that cannot be repaired makes \texttt{poll()} raise \texttt{TcpError}: frames overwritten in the ring and not acknowledged within \sig{rto}, a damaged frame in the ring, host frames behind a hole that cannot be told apart, or a card reset.
+Call \texttt{take\_back()}, then \texttt{login()} with a new \module{TcpClient}; the replay tells which orders reached the exchange.
+In every case but the first, \texttt{take\_back()} raises too and closes the session, so that until the next login it refuses orders and sends no heartbeat.
+Until that take-back the client refuses new orders as well, since none it sent could be checked.
 One that never did gets no reply and stays \texttt{SENT}, so an order still \texttt{SENT} once the replay is in is unconfirmed.
 \item A card reset also takes the card's token count, and the trigger may have used any of the hand-off's tokens.
 So \texttt{next\_token} goes past all of them: later orders take host tokens, and the session refuses another hand-off.
@@ -987,7 +988,7 @@ Fills are filed once per order and execution number, so a login that asks for me
 A self-trade fills both of its orders.
 
 \file{sw/apps/t2tsession/test\_session.py} covers two partitions trading through the card with unique tokens, heartbeats on the host and on the card, a cancel on the card, take-back and a new login from the same port replaying the stream, every order state, a refused login, and a cut order sent again with its Cancel.
-\file{test\_retransmit.py} beside it loses and cuts chosen frames between a card with its trading block and the exchange (\cref{sec:t2t-handoff}).
+\file{test\_retransmit.py} beside it loses and cuts chosen frames between a card with its trading block and the exchange (\cref{sec:t2t-recovery}).
 
 \section{Strategy and rules}\label{sec:sw-strategy}
 

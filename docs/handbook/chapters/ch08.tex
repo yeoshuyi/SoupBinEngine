@@ -412,7 +412,7 @@ In this build the clock is \qty{250}{MHz}, a 4~ns period (the clock table of \fi
 The same clock is called \sig{host\_clk} in the top level.
 
 The 2~MiB size of the AXI4-Lite BAR is chosen to cover the NIC's address map.
-The map is nine \qty{128}{KB} windows: window 0, shared by the register block and the SYSMON window, and eight ring windows (\file{docs/nic.md}), with the tick-to-trade block's window above them at \hex{120000} (\cref{ch:t2t}) and the retransmit ring's at \hex{140000} (\cref{sec:t2t-retx}).
+The map is eleven \qty{128}{KB} windows: window 0, shared by the register block and the SYSMON window, and eight ring windows (\file{docs/nic.md}), with the tick-to-trade block's window above them at \hex{120000} (\cref{ch:t2t}) and the retransmit ring's at \hex{140000} (\cref{sec:t2t-retx}).
 \cref{tab:host-map} lists them.
 The BSP's own example sized it differently, which is why the file notes that it widens the BAR from the BSP's.
 

@@ -44,8 +44,8 @@ flowchart LR
     gtrx --> rxpcs[RX PCS<br/>gearbox · block lock<br/>descrambler]
     rxpcs --> cdc[66-bit clock<br/>crossing]
     cdc --> rxmac[RX MAC<br/>deframer · early<br/>lane view]
-    rxmac --> parse[parse · book ID<br/>match]
-    parse --> trig[trigger<br/>rules]:::planned
+    rxmac --> parse[parse<br/>MoldUDP64 · ITCH]
+    parse --> trig[book ID match<br/>trigger rules]:::planned
     trig --> risk[risk gate<br/>fire]
     rxmac -. FCS verdict .-> risk
     risk --> txmac[TX MAC<br/>early start · poison]
@@ -70,10 +70,10 @@ PCIe, the web console trades the same exchange through the card's rings for an h
 
 Not built yet:
 
-- The trigger in RTL, which turns a matched feed message into an order. The rules run in the host
-  executor, a model of the block behind the same register map. The card's risk gate, emitter and
+- The book ID match and trigger in RTL, which turn a feed message into an order. The rules run in
+  the host executor, a model of the block behind the same register map. The card's risk gate, emitter and
   log are in RTL and match that model in simulation, with orders fired by the host.
-- The trading block on the board: the build of the NIC with it inside has not been run yet.
+- The trading block on the board: no board top includes it yet.
 - The wire-to-wire measurement on a cable self-loop
   ([#11](https://github.com/yeoshuyi/SoupBinEngine/issues/11)).
 - A check of the protocol layouts against the SGX specifications.

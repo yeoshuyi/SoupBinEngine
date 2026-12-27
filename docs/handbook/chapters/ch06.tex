@@ -1418,9 +1418,10 @@ The host may rewrite its own indices only forward.
 \texttt{Nic} checks both at start-up and raises \texttt{NicError} if either differs.
 Software never sees a refused BAR read as an error: the CPU's load returns \hex{FFFFFFFF} (\file{docs/\allowbreak{}host.md}), so this check is also what notices a card that is not there or is in the wrong state.
 \reg{version} is \texttt{0xMMMMmmmm}.
-The value \hex{00010001} has major 1 and minor 1.
+The value \hex{00010002} has major 1 and minor 2.
 The driver refuses a different major.
 Minor 1 added the traffic counters and the SYSMON window; \texttt{Nic.has\_\allowbreak{}telemetry} is true from minor 1, and an older bitstream makes \texttt{Nic.traffic} and \texttt{Nic.sysmon} return \texttt{None}.
+Minor 2 added the retransmit ring (\reg{retx\_head}, \reg{retx\_oversize} and the window at \hex{140000}); \texttt{Nic.retx\_head} refuses an older bitstream.
 
 \subsection{The match table registers}
 

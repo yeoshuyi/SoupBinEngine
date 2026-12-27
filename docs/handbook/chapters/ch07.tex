@@ -633,7 +633,7 @@ The method also needs a card with a retransmit ring: it notes the ring's count b
 
 \subsection{While the card owns the flow}
 
-Three things continue on the host.
+Four things continue on the host.
 
 \begin{itemize}
 \item \textbf{Replies.}
@@ -650,7 +650,7 @@ Every \cmd{poll} reads the ring's new frames of the flow and resends what was lo
 
 The token ranges separate the sources of orders so that each token's owner is known.
 A partition draws from its own range of $10^{12}$ tokens.
-The lower half is counted by \texttt{next\_token}: the host's own orders while it owns the connection, and the card's counter while the card owns it, which only the trigger uses.
+The lower half is counted by \texttt{next\_token}: the host's own orders while it owns the connection, and the card's counter while the card owns it, which only the block's own orders use.
 The card's counter starts where the host's count stopped, and \cmd{take\_back} reads it back, so the two never overlap.
 The upper half starts at \sig{HOST\_TOKENS} = $5\times10^{11}$ and belongs to host orders sent while the card owns the connection.
 Those frames carry their token and are sent with \sig{s\_ctr} clear, so the card does not stamp one (\file{docs/order\_session.md}).
@@ -671,6 +671,8 @@ Every committed frame is in it, so a host frame it does not show was cut.
 \item Cut frames are sent from the host as new data.
 One that needs the card to write its token is given up.
 \end{enumerate}
+
+Holes in the stream are still checked by \texttt{poll()} after the take-back.
 
 If step 2 or 3 finds the connection lost (a reset card, or host frames that cannot be told apart), \texttt{take\_back} raises \texttt{TcpError} and the client is \texttt{State.LOST}: it sends nothing more on the connection, not even an ACK.
 
@@ -694,13 +696,14 @@ A frame still waiting in the transmit ring is never taken for cut.
 It goes through the stamp again with a new SEQ, so it now follows whatever was sent after it.
 After three resends it is given up.
 A frame that a full transmit ring refuses is not lost: a cut frame is offered again at the next \texttt{poll}, and at a take-back the host's retransmission sends it.
+If the ring stays full for a second, \texttt{poll()} raises \texttt{TcpError} (``the transmit ring stayed full'') with the frame kept.
 
 \paragraph{Holes.}
 Frames overwritten in the ring before the host read them leave a hole in the stream.
 This is fatal if the exchange has not acknowledged the hole within \sig{rto}, since nobody has the bytes.
 A hole may also hide host frames that did go out, which must not be sent twice.
 The pending host frames older than the next one the ring shows are taken as sent only if their lengths fill the hole exactly, no other pending frame could be the one shown, and the card sent nothing of its own there (each of its frames takes a token, so the tokens tell).
-In every other case the client raises \texttt{TcpError} and resends nothing more, as it does for good after a damaged frame in the ring.
+In every other case the client raises \texttt{TcpError}, resends nothing more and sends no new orders, as it does for good after a damaged frame in the ring.
 
 \paragraph{A card reset} takes the ring and the flow table with it.
 Every \cmd{poll} checks that the card still owns the flow, since a reset card may already have written past the ring count the host knows.
@@ -781,7 +784,7 @@ The whole block runs in the line clock, so the window crosses into it through on
 \toprule
 Module & Role & Latency and size \\
 \midrule
-\module{t2t\_tables} & the table port: CAM, rules, templates, header rows (\module{t2t\_hdr\_regs}), log read & a command takes 2 to 22 cycles; a swap also waits for the frame in flight \\
+\module{t2t\_tables} & the table port: CAM, rules, templates, header rows (\module{t2t\_hdr\_regs}), log read & a command takes 1 to 22 cycles; a swap also waits for the frame in flight \\
 \module{t2t\_risk} & KILL, watchdog, buckets, poison limiter, outstanding counts, credits, auto-disarm, risk gate & decision from the cycle before; 2.2k flip-flops, 6.4k LUTs at 64 entries and 16 flows \\
 \module{t2t\_fire} & the host fire: gates, \texttt{BUSY}, commit or poison & \sig{go} 1 cycle after the write; about 110 flip-flops \\
 \module{t2t\_emit} & streams the header row, then the template slot & beat 0 is valid 1 cycle after \sig{go}, then a beat a cycle; about 160 flip-flops, 260 LUTs \\

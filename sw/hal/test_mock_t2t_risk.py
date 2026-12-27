@@ -358,3 +358,13 @@ def test_a_poison_token_comes_back_a_period_after_the_orders_last_beat() -> None
         idle = back - card.model.cycles - first.fire + 1 + late  # the gates look at fire - 1
         card.feed(add(), idle=idle)
         assert reasons(card)[-1] == (Reason.POISON_RULE if through else Reason.POISON_RATE)
+
+
+def test_a_flow_not_built_reads_a_full_bucket() -> None:
+    """The card has no bucket for a flow it doesn't build; its read-back is the burst."""
+    card = Card(credits=10)  # two flows built
+    card.t2t.regs.write("bucket_period", 3_000_000)
+    card.t2t.regs.update("limits", bucket_burst=2)
+    card.t2t.regs.update("limits", bucket_burst=8)
+    assert card.t2t.bucket_level(2) == 8
+    assert card.t2t.bucket_level(0) == 2  # a built flow keeps its level

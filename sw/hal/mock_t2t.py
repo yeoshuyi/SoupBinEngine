@@ -273,8 +273,13 @@ class MockT2t:
             "hb": lambda: int(self.expired) << 8,
             "risk_status": lambda: int(self.poison_limited),
             "outstanding": lambda: self.outstanding[index],
-            "bucket_level": lambda: self.buckets[index].refill(
-                now, self._reg("bucket_period"), self._field("limits", "bucket_burst")
+            # a flow not built has no bucket: it reads full, as on the card
+            "bucket_level": lambda: (
+                self.buckets[index].refill(
+                    now, self._reg("bucket_period"), self._field("limits", "bucket_burst")
+                )
+                if index < self.flows
+                else self._field("limits", "bucket_burst")
             ),
         }
         return live[reg.name]() if reg.name in live else self._stored[offset]

@@ -26,7 +26,6 @@ import json
 import threading
 import time
 from collections import Counter, deque
-from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from itertools import islice, pairwise
@@ -41,9 +40,9 @@ from sw.apps.t2tctl.image import Card, Problem, compile_image, validate
 from sw.apps.t2tctl.ruleset import Globals, RuleSet
 from sw.apps.t2tsession.session import TOKEN, OrderSession, OrderStatus, SessionState
 from sw.book.market import MarketBook, Update
+from sw.flow.port_share import PortShare, route
 from sw.flow.tcp import Endpoint, TcpClient
 from sw.hal.csr import BusError
-from sw.hal.flows import FlowTag
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import DMA_REGIONS, Nic, NicError, RxFrame
 from sw.hal.t2t import CREDIT_MAX, Reason, T2t
@@ -349,24 +348,6 @@ class Snapshot:
 # ---------------------------------------------------------------------------- the runtime
 
 
-class _Share:
-    """One TCP client's share of the order port: it sends through the NIC and receives only
-    what the runtime routed to it, since one client reading the ring would take all of it."""
-
-    def __init__(self, nic: Nic) -> None:
-        self.nic = nic
-        self.inbox: list[RxFrame] = []
-
-    def send(
-        self, port: int, frames: Sequence[bytes], *, tags: Sequence[FlowTag | None] | None = None
-    ) -> int:
-        return self.nic.send(port, frames, tags=tags)
-
-    def receive(self, port: int) -> list[RxFrame]:
-        out, self.inbox = self.inbox, []
-        return out
-
-
 STEP_PHASES = ("commands", "exchange", "capture", "card rx", "books", "sessions", "card", "publish")
 
 
@@ -446,7 +427,7 @@ class Runtime:
         self.cable_frames = 0
         self.latency = Latency(source=latency_source(c.mode))
         self._setting_up = True  # waits while setting up let the lab run
-        self.shares: list[_Share] = []
+        self.shares: list[PortShare] = []
         # the lab's exchange is new, but the daemon's has seen the tokens of earlier runs today
         run_ms = 0 if self.venue.modelled else self.venue.t % NS_PER_DAY // 10**6
         run = run_ms * TOKENS_PER_MS
@@ -454,7 +435,7 @@ class Runtime:
         # from the same port is refused unless its sequence number happens to be higher
         ports = run_ms // 100 % PORT_RUNS * len(c.accounts)  # a start takes longer than 100 ms
         for i, account in enumerate(c.accounts):
-            share = _Share(self.venue.nic)
+            share = PortShare(self.venue.nic)
             client = TcpClient(
                 share, 0, Endpoint(p.card_mac, p.card_ip, p.local_ports[i] + ports), p.exchange_ip,
                 p.session_ports[i], now=self._clock, rto=0.05,
@@ -793,10 +774,7 @@ class Runtime:
             for update in self.market.on_datagram(frame[UDP_PAYLOAD_AT:]):
                 self._on_update(update)
             return
-        dst_port = int.from_bytes(frame[36:38], "big")
-        for share, s in zip(self.shares, self.sessions, strict=True):
-            if frame[12:14] == b"\x08\x06" or s.client.local.port == dst_port:
-                share.inbox.append(rx)  # ARP is for everyone
+        route(rx, zip(self.shares, (s.client.local.port for s in self.sessions), strict=True))
 
     def _on_update(self, update: Update) -> None:
         if self._setting_up:  # no flows are up yet: the strategy starts with the next move

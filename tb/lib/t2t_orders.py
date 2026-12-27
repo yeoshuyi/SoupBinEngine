@@ -19,6 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from sw.apps.t2tsession.session import TOKEN, Order, OrderSession, OrderStatus
+from sw.flow.port_share import PortShare, route
 from sw.flow.tcp import Endpoint, TcpClient
 from sw.hal.flows import Field, RetxFrame
 from sw.hal.t2t import (
@@ -90,6 +91,7 @@ class Script:
         self.lab = lab
         self.t2t = T2t(lab.nic.bus)
         self.sessions: list[OrderSession] = []
+        self.shares: list[PortShare] = []  # of port 0, one per session
         self.outcomes: list[Reason] = []
         self.records: list[LogRecord] = []  # read_log hands each record over once
 
@@ -97,6 +99,11 @@ class Script:
         new = self.t2t.read_log()
         self.records += new
         return new
+
+    def route_port(self) -> None:
+        ports = self.lab.profile.local_ports[: len(self.shares)]
+        for rx in self.lab.nic.receive(0):
+            route(rx, zip(self.shares, ports, strict=True))
 
     def step(self) -> None:
         self.lab.step()
@@ -106,8 +113,10 @@ class Script:
     def log_in(self) -> None:
         p = self.lab.profile
         for flow, account in enumerate(ACCOUNTS):
+            share = PortShare(self.lab.nic, self.route_port)
+            self.shares.append(share)
             client = TcpClient(
-                self.lab.nic, 0, Endpoint(p.card_mac, p.card_ip, p.local_ports[flow]),
+                share, 0, Endpoint(p.card_mac, p.card_ip, p.local_ports[flow]),
                 p.exchange_ip, p.session_ports[flow], now=self.lab.now, rto=0.05,
             )  # fmt: skip
             session = OrderSession(client, account.username, account.password, self.lab.now)

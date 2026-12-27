@@ -233,6 +233,8 @@ class Nic:
             raise NicError(f"register map version {self.version:#010x} is not supported")
         self._wait_for_rings()
         self._tx_head = [self.regs.read("tx_head", p) for p in range(PORTS)]
+        self._tx_count = [0] * PORTS  # frames handed over; unlike _tx_head it never wraps
+        self._retx_cache: dict[int, RetxFrame] = {}  # by frame number
         self._rx_tail = [self.regs.read("rx_tail", p) for p in range(PORTS)]
 
     def _wait_for_rings(self, polls: int = RING_RESET_POLLS) -> None:
@@ -277,22 +279,36 @@ class Nic:
     def set_preempt(self, enabled: bool) -> None:
         self.regs.update("ctrl", preempt_en=int(enabled))
 
-    def retx_frames(self, since: int = 0) -> tuple[int, list[RetxFrame]]:
-        """The retransmit ring's frames written after the first `since`, oldest first, and the
-        count written so far. Those already overwritten (more than a ring behind) are gone,
-        including any the card overwrote while they were read."""
+    def retx_head(self) -> int:
+        """The count of frames written to the retransmit ring so far."""
         if self.version & 0xFFFF < RETX_MINOR or not self.flows().count:
             raise NicError("this NIC has no retransmit ring")
         self._wait_for_rings()  # the window crosses into the line clock, which must be running
-        head = self.regs.read("retx_head")
+        return self.regs.read("retx_head")
+
+    def retx_frames(self, since: int = 0) -> tuple[int, list[RetxFrame]]:
+        """The retransmit ring's frames written after the first `since`, oldest first, and the
+        count written so far. Those already overwritten (more than a ring behind) are gone,
+        including any the card overwrote while they were read.
+
+        A frame is read from the card once: several connections can each follow the ring."""
+        head = self.retx_head()
+        if self._retx_cache and head <= max(self._retx_cache):
+            self._retx_cache.clear()  # the count went back: the card was reset
         if since > head:
             raise NicError(f"the ring has {head} frames, not {since}: was the card reset?")
-        first = max(since, head - RETX_SLOTS)
-        slots = [self._retx_slot(n % RETX_SLOTS) for n in range(first, head)]
-        # Slots older than this may have been rewritten; the card writes the next one before its
-        # head steps, so that one may be mid-write too.
-        kept = self.regs.read("retx_head") - RETX_SLOTS + 1
-        return head, [RetxFrame.from_slot(s) for n, s in enumerate(slots, first) if n >= kept]
+        # The card writes the next slot before its head steps, so a ring holds one frame less.
+        first = max(since, head - RETX_SLOTS + 1)
+        read = {
+            n: RetxFrame.from_slot(self._retx_slot(n % RETX_SLOTS))
+            for n in range(first, head)
+            if n not in self._retx_cache
+        }
+        kept = self.regs.read("retx_head") - RETX_SLOTS + 1  # older ones may have been rewritten
+        self._retx_cache.update((n, f) for n, f in read.items() if n >= kept)
+        for n in [n for n in self._retx_cache if n < head - RETX_SLOTS]:
+            del self._retx_cache[n]
+        return head, [self._retx_cache[n] for n in range(first, head) if n in self._retx_cache]
 
     def _retx_slot(self, slot: int) -> bytes:
         """A slot's header word, then only the words its frame fills."""
@@ -377,6 +393,15 @@ class Nic:
         """Transmit slots free now."""
         return SLOTS - ring_used(self._tx_head[port], self.regs.read("tx_tail", port))
 
+    def tx_mark(self, port: int) -> int:
+        """How many frames this driver has handed over on the port, for `tx_done`."""
+        return self._tx_count[port]
+
+    def tx_done(self, port: int, mark: int) -> bool:
+        """Whether the card has taken the first `mark` of them from the transmit ring."""
+        waiting = ring_used(self._tx_head[port], self.regs.read("tx_tail", port))
+        return self._tx_count[port] - waiting >= mark
+
     def send(
         self,
         port: int,
@@ -422,6 +447,7 @@ class Nic:
             head = (head + 1) % INDEX_WRAP
         if count:
             self._tx_head[port] = head
+            self._tx_count[port] += count
             self.regs.write("tx_head", head, port)
         return count
 

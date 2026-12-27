@@ -5,8 +5,9 @@ from __future__ import annotations
 import pytest
 
 from sw.hal.csr import BusError, WordBus
-from sw.hal.flows import FlowTag
+from sw.hal.flows import RETX_SLOT_BYTES, RETX_SLOTS, Flow, FlowTag
 from sw.hal.match import Entry, Fields, Key
+from sw.hal.mock_flows import MockFlowTable
 from sw.hal.mock_nic import MockNic, SentFrame
 from sw.hal.nic import (
     HEADER_BYTES,
@@ -353,3 +354,109 @@ def test_a_bitstream_without_telemetry_reads_none() -> None:
     nic = Nic(Old())
     assert not nic.has_telemetry
     assert nic.traffic(0) is None and nic.sysmon() is None
+
+
+class CountingBus(MockNic):
+    """Counts the reads of the first word of each retransmit slot."""
+
+    def __init__(self) -> None:
+        super().__init__(flows=1)
+        self.slot_reads = 0
+        s = Flow(local_ip=1, remote_ip=2, local_port=3, remote_port=4, seq=0, ack=0, ip_id=0)
+        flows = Nic(self).flows()
+        flows.set_up(0, s)
+        flows.give(0)
+
+    def read32(self, address: int) -> int:
+        offset = address - RETX_BASE
+        if 0 <= offset < RETX_SLOTS * RETX_SLOT_BYTES and offset % RETX_SLOT_BYTES == 0:
+            self.slot_reads += 1
+        return super().read32(address)
+
+    def keep(self, n: int) -> None:
+        """`n` hot frames into the ring, one byte of payload each."""
+        for _ in range(n):
+            self.send_hot(0, bytes(16) + (41).to_bytes(2, "big") + bytes(36 + 1), ctr=False)
+
+
+def test_each_retransmit_slot_is_read_from_the_card_once() -> None:
+    card = CountingBus()
+    nic = Nic(card)
+    card.keep(3)
+    first = nic.retx_frames(0)
+    assert first == nic.retx_frames(0) and len(first[1]) == 3 and card.slot_reads == 3
+    card.keep(2)
+    assert nic.retx_frames(3)[1] == nic.retx_frames(0)[1][3:] and card.slot_reads == 5
+    card.keep(RETX_SLOTS)  # all of them overwritten
+    head, frames = nic.retx_frames(0)
+    assert head == 5 + RETX_SLOTS and len(frames) == RETX_SLOTS - 1
+    assert card.slot_reads == 5 + RETX_SLOTS - 1
+    nic.retx_frames(0)
+    assert card.slot_reads == 5 + RETX_SLOTS - 1
+
+
+def test_a_reset_of_the_ring_drops_the_cached_frames() -> None:
+    card = CountingBus()
+    nic = Nic(card)
+    card.keep(3)
+    nic.retx_frames(0)
+    reset = MockFlowTable(1)
+    reset.flows = card.flow_table.flows
+    card.flow_table = reset
+    card.keep(1)
+    head, frames = nic.retx_frames(0)
+    assert (head, len(frames), card.slot_reads) == (1, 1, 4) and nic.retx_head() == 1
+    with pytest.raises(NicError, match="reset"):
+        nic.retx_frames(3)
+
+
+def test_tx_done_follows_what_the_card_has_taken() -> None:
+    card = MockNic()
+    nic = Nic(card)
+    assert nic.tx_done(0, nic.tx_mark(0))
+    for _ in range(2):  # past the ring indices' wrap
+        assert nic.send(0, [frame(1)] * SLOTS) == SLOTS
+    card.hold_tx[0] = True
+    assert nic.send(0, [frame(2)] * 3) == 3
+    mark = nic.tx_mark(0)
+    assert mark == 2 * SLOTS + 3
+    assert nic.tx_done(0, mark - 3) and not nic.tx_done(0, mark - 2)
+    card.release_tx(0)
+    assert nic.tx_done(0, mark)
+    assert Nic(card).tx_mark(0) == 0, "a new driver counts from its start"
+
+
+class OverwritingBus(CountingBus):
+    """Writes `burst` more frames as the header of slot `at` is read, once."""
+
+    def __init__(self) -> None:
+        self.at, self.burst = -1, 0  # before the base class reads the bus
+        super().__init__()
+
+    def read32(self, address: int) -> int:
+        if self.burst and address == RETX_BASE + self.at * RETX_SLOT_BYTES:
+            burst, self.burst = self.burst, 0
+            self.keep(burst)
+        return super().read32(address)
+
+
+def test_a_frame_overwritten_while_it_is_read_is_neither_returned_nor_kept() -> None:
+    card = OverwritingBus()
+    nic = Nic(card)
+    card.keep(RETX_SLOTS - 1)
+    card.at, card.burst = 0, 2  # slot 0 gets frame 128 just before frame 0 is read from it
+    head, frames = nic.retx_frames(0)
+    assert head == RETX_SLOTS - 1 and len(frames) == RETX_SLOTS - 3, "frames 0 and 1 are gone"
+    assert sorted(nic._retx_cache) == list(range(2, head)), "nothing torn was kept"
+
+
+def test_cached_frames_are_returned_even_if_their_slots_are_rewritten_during_a_read() -> None:
+    card = OverwritingBus()
+    nic = Nic(card)
+    card.keep(RETX_SLOTS - 1)
+    _, cached = nic.retx_frames(0)
+    card.keep(1)
+    card.at, card.burst = RETX_SLOTS - 1, 3  # as the one new frame is read
+    head, frames = nic.retx_frames(0)
+    assert head == RETX_SLOTS and frames[:-1] == cached[1:], "frames 1 to 3 are still known"
+    assert len(frames) == RETX_SLOTS - 1

@@ -53,6 +53,10 @@ with JtagBus.open(
 restarted host therefore carries on where the last one stopped, neither repeating nor skipping
 frames. Only one `Nic` may drive a card at a time.
 
+`tx_mark(port)` counts the frames this driver has handed over, and `tx_done(port, mark)` says
+whether the card has taken that many from the transmit ring. `retx_head()` and `retx_frames(since)`
+read the retransmit ring of a NIC with flows (docs/flow.md).
+
 `set_match(port, index, entry)` writes a match table entry. It uses the classifier model in
 `sw/hal/match.py`, which the testbenches also check the RTL against. The entry is disabled while
 its fields change, so no frame meets a half-written entry.

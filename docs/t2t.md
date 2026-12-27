@@ -5,7 +5,8 @@ order book, it sends a pre-built order on the order port, through a flow the car
 note describes its register and table map (`csr/t2t.yaml`) and the model of it that runs today
 (`sw/hal/mock_t2t.py`). In RTL, `t2t_top` (`rtl/l5_t2t`) holds the registers, the tables, the
 risk controls, the host fire, the order emitter and the log, and its test checks it against this
-model through the driver. The feed trigger RTL is still to come.
+model through the driver. The feed trigger RTL is still to come: its receive front end,
+`itch_trig_rx` (`rtl/l4_proto`), is not yet wired into `t2t_top`.
 
 ## Where it sits
 
@@ -169,7 +170,24 @@ For each message of a feed frame on the feed port, the block does the following:
    record. A trigger that fires before then still sees the credit, and stops on `BUSY`. A disarm
    in the cycle of the last beat, or before, wins: the commit leaves the credit at 0.
 
-### Risk controls
+### What counts as a feed packet, and where the card differs
+
+A feed packet is UDP over IPv4 without options, in a frame the match table sends to the hot path.
+A fragment or a VLAN-tagged frame is not one, for the card or the model.
+
+The RTL's receive front end (`itch_trig_rx`) places each message's Order Book ID on the MAC's
+early view of the frame, and differs from the model in these cases:
+
+| Case | Model | Card |
+|---|---|---|
+| messages of fewer than 4 bytes | counted like any other | not supported: the framing can stop, or a message behind them in the same beat can be lost |
+| a UDP length that disagrees with the frame's bytes | the message list ends with the frame | it ends with the UDP length, and a payload under the 20-byte MoldUDP64 header is no packet |
+| the time of an Order Book ID compare | the beat with the ID's last byte | the same on lane-0 frames; up to one cycle later for a lane-4 frame's messages after its first |
+| the time of an `O` message's compare | with its message | up to 1 cycle later on lane 0 and 2 on lane 4. It only disarms, but the next message's compare can then be a single cycle behind it |
+| duplicates framed faster than one a cycle (messages under 7 bytes) | one record each | the events come one a cycle; those left when the next frame starts are lost. The entries are disarmed all the same |
+
+A message of length 0 has no type byte: the model does not handle it, and the card passes over it.
+
 
 - **KILL** is sticky. A write of 0, or `clear` without the key, leaves it set.
 - **The watchdog.** With `hb_timeout` set, the card expects a `kick` at least that often. Writing

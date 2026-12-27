@@ -9,15 +9,18 @@
 // too short for their type's fields give nothing. Nothing here waits for the FCS verdict: the
 // trigger does.
 //
-// Messages of fewer than 4 bytes are not supported (msg_head drops a third one in a beat). The
-// message list ends by the UDP length; the card model ends it by the frame's bytes.
+// Where it differs from the card model (docs/t2t.md): messages of fewer than 4 bytes are not
+// supported (msg_head drops a third one in a beat); the message list and the MoldUDP64 header end
+// by the UDP length, the model's by the frame's bytes; an O message is compared late (see
+// itch_trig_win), and so are lane-4 frames' later messages.
 //
 // Outputs. in_* are obid_cam's, with in_kind the message's type for its take input: bits 4:0 A E
 // C D P as a rule's type mask, bit 5 an Order Book State message (every entry takes it); msg_*
 // describe that message. rec_* is a message's field record. mold_* are disarm_events' mold
 // inputs. pkt_seq and pkt_ts are the packet's sequence number and the cycle the early view
 // showed its block 0, less 2 (the model's sof); a message's sequence number is pkt_seq + its
-// index. They hold until the next packet's.
+// index. Both change the cycle after the header's beat of a feed packet, and no other frame
+// touches them.
 //
 // Parameters : none
 // Latency    : in cycles from the one in which the early view shows the block with the last byte
@@ -30,8 +33,14 @@
 //              mold_valid for a gap or duplicate at the first message is at t0 + 9 (lane 0) or
 //              t0 + 10 (lane 4), before the first ID's match.
 // Back-press.: none; every input may have gaps
-// Resources  : hdr_parse_l2l4, msg_framer, msg_head, itch_trig_win, mold_next_track (2,266 LUTs,
+// Resources  : hdr_parse_l2l4, msg_framer, msg_head, itch_trig_win, mold_next_track (2,277 LUTs,
 //              1,475 FFs)
+// Timing     : 161.13 MHz out of context. in_word and in_valid are combinational from the heads
+//              and the early window (hq_byte to in_word is 4.68 ns, with 1 ns of output delay).
+//              Placed and routed with a 64-entry obid_cam behind it and 3 ns of input delay on
+//              the early window's FIFO-read signals (bytes, valid, last, n; blk, prev and shift
+//              are registers), the slack is +0.091 ns (Vivado 2025.1, xcku3p-1, a throwaway
+//              wrapper of the two run through scripts/ooc_timing.tcl).
 
 `default_nettype none
 
@@ -181,17 +190,21 @@ module itch_trig_rx (
     wire [63:0] hdr_seq = {<<8{hdr_seq_le}};
     wire [15:0] hdr_count = {trig_rx_tdata[39:32], trig_rx_tdata[47:40]};
 
+    logic [63:0] frame_ts;  // of the frame in the early view, a feed packet or not
+
     always_ff @(posedge clk) begin
-        if (trig_early_valid && trig_early_blk == '0) pkt_ts <= now - 64'(SOF_BEFORE_BLOCK0);
+        if (trig_early_valid && trig_early_blk == '0) frame_ts <= now - 64'(SOF_BEFORE_BLOCK0);
     end
 
     logic [15:0] count, dup_msgs;
 
     mold_next_track u_mold (
-        .clk, .rst, .hdr_valid, .hdr_seq, .hdr_count, .hdr_ts(pkt_ts), .msgs,
+        .clk, .rst, .hdr_valid, .hdr_seq, .hdr_count, .hdr_ts(frame_ts), .msgs,
         .mold_valid, .mold_dup, .mold_seq, .mold_ts, .pkt_seq, .pkt_count(count),
         .dup_msgs, .mold_next
     );
+
+    assign pkt_ts = mold_ts;  // taken with the header, as pkt_seq is
 
     // ------------------------------------------------------------------ fields
     logic cam_valid;

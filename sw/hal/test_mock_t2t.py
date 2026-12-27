@@ -17,6 +17,7 @@ from sw.hal.mock_t2t import (
     PREAMBLE,
     TX_START,
     VERDICT_DELAY,
+    feed_packet,
     poison_at,
 )
 from sw.hal.nic import Nic
@@ -383,6 +384,26 @@ def test_moldudp64_duplicates_and_gaps_disarm_everything() -> None:
     assert reasons == [
         Reason.COMMITTED, Reason.MOLD_DUPLICATE, Reason.MOLD_GAP, Reason.NO_CREDIT, Reason.MOLD_GAP,
     ]  # fmt: skip
+
+
+@pytest.mark.parametrize("flags_offset", [0x2000, 0x0001, 0x2001])
+def test_a_fragment_is_no_feed_packet(flags_offset: int) -> None:
+    """More fragments, or an offset: the card drops it before MoldUDP64, so it neither triggers
+    nor moves the sequence."""
+    card = Card(credits=5)
+    datagram = Datagram(
+        EXCHANGE_MAC, multicast_mac(P.feed_group), P.exchange_ip, P.feed_group, 50000,
+        P.feed_udp_port, Packet("SESSION001", 7, (add(),)).encode(),
+    )  # fmt: skip
+    whole = build(datagram)
+    fragment = whole[:20] + flags_offset.to_bytes(2, "big") + whole[22:]
+    assert feed_packet(whole) is not None and feed_packet(fragment) is None
+    card.t2t.set_credit(0, 5)
+    card.model.cycles += 1000
+    assert card.model.t2t is not None
+    card.model.t2t.on_frame(fragment, card.model.cycles, False)
+    card.model.cycles += SETTLE
+    assert card.sent() == [] and card.t2t.mold_next() == 0 and card.t2t.read_log() == []
 
 
 def test_the_shadow_bank_changes_nothing_until_the_swap() -> None:

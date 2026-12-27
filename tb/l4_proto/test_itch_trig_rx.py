@@ -22,6 +22,7 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, Timer
 
+from sw.hal.mock_t2t import feed_packet
 from tb.lib import trig_feed as feed
 from tb.lib.baser import ERROR, encode
 from tb.lib.eth import LaneStream, with_fcs
@@ -40,6 +41,7 @@ class Frame:
     arrival: dict[int, int] = field(default_factory=dict)  # block number -> cycle
     beats: list[int] = field(default_factory=list)  # the cycle of each aligned beat
     mold_next: int = 0  # the module's, once the frame is over
+    packet: tuple[int, int] = (0, 0)  # and its pkt_seq and pkt_ts
 
     @property
     def shift(self) -> int:
@@ -89,7 +91,7 @@ class Bench:
             blk = int(dut.trig_early_blk.value)
             if blk == 0:
                 if self.early >= 0:
-                    self.frames[self.early].mold_next = int(dut.mold_next.value)
+                    self.frame_over()
                 self.early += 1
             self.frames[self.early].arrival[blk] = self.cycle
         if int(dut.trig_rx_tvalid.value):
@@ -122,6 +124,11 @@ class Bench:
             dup, seq = bool(int(dut.mold_dup.value)), int(dut.mold_seq.value)
             self.events.append((self.cycle, dup, seq, int(dut.mold_ts.value)))
 
+    def frame_over(self) -> None:
+        f = self.frames[self.early]
+        f.mold_next = int(self.dut.mold_next.value)
+        f.packet = (int(self.dut.pkt_seq.value), int(self.dut.pkt_ts.value))
+
     async def play(self, rng: random.Random, gaps: float) -> None:
         for f in self.frames:
             stream = LaneStream()
@@ -137,7 +144,20 @@ class Bench:
                 await self.step(block)
         for _ in range(8):
             await self.step(None)
-        self.frames[-1].mold_next = int(self.dut.mold_next.value)
+        self.frame_over()
+
+    async def play_close(self, rng: random.Random, gaps: float) -> None:
+        """Every frame in one stream, 5 to 11 idle characters apart (play's are 32 or more)."""
+        stream = LaneStream()
+        for f in self.frames:
+            stream.add(with_fcs(f.data, f.good_fcs), f.lane, gap=rng.randrange(5, 12))
+        for block in stream.blocks():
+            while rng.random() < gaps:
+                await self.step(None)
+            await self.step(block)
+        for _ in range(8):
+            await self.step(None)
+        self.frame_over()
 
 
 def check(bench: Bench, gaps: float) -> Counter[tuple[int, str, str, int]]:
@@ -149,6 +169,7 @@ def check(bench: Bench, gaps: float) -> Counter[tuple[int, str, str, int]]:
     events: list[tuple[bool, int, int]] = []
     first_events: list[int] = []  # the cycle each packet's first event is due
     offsets: Counter[tuple[int, str, str, int]] = Counter()
+    packet: tuple[int, int] | None = None  # the last feed packet's sequence number and time
     for f in bench.frames:
         if f.cut is not None:
             continue
@@ -157,6 +178,9 @@ def check(bench: Bench, gaps: float) -> Counter[tuple[int, str, str, int]]:
         else:
             evs, taken = [], []
         t0 = f.arrival[0]
+        if f.hot and feed_packet(f.data) is not None:
+            packet = (int.from_bytes(f.data[52:60], "big"), t0 - SOF_BEFORE_BLOCK0)
+        assert packet is None or f.packet == packet, (f.packet, packet, f.hot, f.data[:24].hex())
         if evs:
             first_events.append(f.beats[7] + 1)
             events += [(dup, seq, t0 - SOF_BEFORE_BLOCK0) for dup, seq in evs]
@@ -175,7 +199,7 @@ def check(bench: Bench, gaps: float) -> Counter[tuple[int, str, str, int]]:
             elif first:
                 assert late <= f.shift, (f.lane, late)
             else:
-                assert late <= (1 if f.lane == 0 else 2) + (gaps > 0), (f.lane, late)
+                assert late <= (1 if f.lane == 0 else 2), (f.lane, late)
             last_blk = 0 if m.state else (m.last + 4 * f.shift) // 8  # an O has no record
             ids.append((cycle, m.obid, m.kind, m.type, m.index, id_blk, last_blk))
             if not m.state:
@@ -235,23 +259,35 @@ def random_frames(rng: random.Random, n: int, lanes: tuple[int, ...]) -> list[Fr
         other = rng.random()
         if other < 0.02:  # not IPv4
             data, hot = data[:12] + b"\x86\xdd" + data[14:], False
-        elif other < 0.04:  # IPv4 options, or TCP: the card model gives no packet either
-            at, value = rng.choice(((14, 0x46), (23, 6)))
-            data = data[:at] + bytes([value]) + data[at + 1 :]
-        if hot and feed_packet_ok(data):
+        elif other < 0.10:
+            data = not_a_packet(rng, data)
+        if hot and feed_packet(data) is not None:
             expected = max(expected, seq + (count and min(count, len(messages))))
         frames.append(Frame(data, rng.choice(lanes), hot, good_fcs=rng.random() > 0.1))
     return frames
 
 
-def feed_packet_ok(data: bytes) -> bool:
-    return data[12:14] == b"\x08\x00" and data[14] == 0x45 and data[23] == 17
+def not_a_packet(rng: random.Random, data: bytes) -> bytes:
+    """The frame made one that neither the card nor its model reads as a feed packet, though the
+    match table may still send it to the hot path: IPv4 options, TCP, a fragment or a VLAN tag."""
+    how = rng.choice(("options", "tcp", "more fragments", "fragment offset", "vlan"))
+    if how == "vlan":
+        return data[:12] + b"\x81\x00\x00\x05" + data[12:]
+    at, value = {
+        "options": (14, 0x46),
+        "tcp": (23, 6),
+        "more fragments": (20, 0x20),
+        "fragment offset": (21, 1 + rng.randrange(255)),
+    }[how]
+    return data[:at] + bytes([value]) + data[at + 1 :]
 
 
-async def run_frames(dut: Any, frames: list[Frame], seed: int, gaps: float) -> Any:
+async def run_frames(
+    dut: Any, frames: list[Frame], seed: int, gaps: float, close: bool = False
+) -> Any:
     bench = Bench(dut, frames)
     await bench.start()
-    await bench.play(random.Random(seed), gaps)
+    await (bench.play_close if close else bench.play)(random.Random(seed), gaps)
     offsets = check(bench, gaps)
     return bench, offsets
 
@@ -358,6 +394,77 @@ async def a_frame_cut_short_leaves_nothing_behind(dut: Any) -> None:
         end = max(f.arrival.values()) + 8
         got = [(i[1], i[4]) for i in bench.ids if t0 <= i[0] <= end]
         assert got == [(m.obid, m.index) for m in taken], (got, taken)
+
+
+@cocotb.test()
+async def frames_close_together(dut: Any) -> None:
+    rng = random.Random(559)
+    await run_frames(dut, random_frames(rng, 1200, (0, 4)), 7, gaps=0.0, close=True)
+
+
+@cocotb.test()
+async def frames_close_together_with_gaps(dut: Any) -> None:
+    rng = random.Random(562)
+    await run_frames(dut, random_frames(rng, 600, (0, 4)), 8, gaps=0.15, close=True)
+
+
+@cocotb.test()
+async def pkt_ts_and_seq_hold_over_other_frames(dut: Any) -> None:
+    rng = random.Random(560)
+    msgs = [b"A" + rng.randbytes(44)]
+    frames = []
+    for lane in (0, 4):
+        base = 1 + 100 * lane
+        other = feed.frame(feed.payload(base + 50, 1, msgs))
+        frames.append(Frame(feed.frame(feed.payload(base, 1, msgs)), lane))
+        frames.append(Frame(other, lane, hot=False))
+        frames.append(Frame(other[:12] + b"\x86\xdd" + other[14:], lane, hot=False))
+        frames += [Frame(not_a_packet(rng, other), lane) for _ in range(12)]
+    await run_frames(dut, frames, 10, gaps=0.0)
+    for first in (0, len(frames) // 2):
+        want = (1 + 100 * frames[first].lane, frames[first].arrival[0] - SOF_BEFORE_BLOCK0)
+        got = {f.packet for f in frames[first : first + len(frames) // 2]}
+        assert got == {want}, (got, want)
+
+
+async def short_o_then_a(dut: Any, gaps: float) -> None:
+    """`[T, O, A]` on one book, for T and O of every length around their limits, on both lanes:
+    the A is compared q//8 - p//8 cycles after the O, p and q being their type bytes' offsets (as
+    few as 1); with gaps between blocks, still at least 1."""
+    rng = random.Random(561)
+    book = (0x01020304).to_bytes(4, "big")
+    frames: list[Frame] = []
+    shapes: list[tuple[int, int]] = []  # (p, q)
+    for lane in (0, 4):
+        for first in range(4, 12):
+            for size in range(9, 30):
+                o = b"O" + bytes(4) + book + bytes(size - 9)
+                a = b"A" + bytes(12) + book + rng.randbytes(45 - 17)
+                data = feed.payload(1 + 3 * len(frames), 3, [b"T" + bytes(first - 1), o, a])
+                frames.append(Frame(feed.frame(data), lane))
+                p = 64 + first + 2
+                shapes.append((p, p + size + 2))
+    bench, _ = await run_frames(dut, frames, 11, gaps=gaps)
+    assert [chr(i[3]) for i in bench.ids] == ["O", "A"] * len(frames)
+    closest = {0: 99, 4: 99}
+    for k, (f, (p, q)) in enumerate(zip(frames, shapes, strict=True)):
+        apart = bench.ids[2 * k + 1][0] - bench.ids[2 * k][0]
+        closest[f.lane] = min(closest[f.lane], apart)
+        if gaps:
+            assert apart >= 1, (f.lane, p, q, apart)
+        else:
+            assert apart == q // 8 - p // 8, (f.lane, p, q, apart)
+    assert closest == {0: 1, 4: 1}, closest
+
+
+@cocotb.test()
+async def a_short_o_before_a_message_on_its_book(dut: Any) -> None:
+    await short_o_then_a(dut, gaps=0.0)
+
+
+@cocotb.test()
+async def a_short_o_before_a_message_with_gaps(dut: Any) -> None:
+    await short_o_then_a(dut, gaps=0.2)
 
 
 def test_itch_trig_rx() -> None:

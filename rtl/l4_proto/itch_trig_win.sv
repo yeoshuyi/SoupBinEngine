@@ -24,7 +24,16 @@
 //              A head registered later gives both at its own cycle instead (rec_valid 1 after):
 //              on lane 0 only an O message's (1 late), on lane 4 an A/E/C/D message's (up to 1
 //              late) and an O's (up to 2); never the first message's A/E/C/D/P. A first message
-//              O of a lane-4 frame is 1 late, waiting for the header.
+//              O of a lane-4 frame is 1 late, waiting for the header. Gaps between blocks don't
+//              add to these figures.
+// Order      : compares come one a cycle at most, in message order. With p and q the frame offsets
+//              of two neighbouring messages' type bytes, a message's compare comes q//8 - p//8
+//              cycles, at least 1, after the one before it: exactly that without gaps behind a
+//              later A, E, C, D or O, one more behind a packet's first message where that one
+//              was compared early (an O, or any on lane 4), fewer behind a P (its ID is far in).
+//              With gaps it is still at least 1. A short O's compare can so be one cycle before
+//              the next message's; obid_cam's match pulses one cycle after each compare, so
+//              the O's match can share a cycle with the next message's compare.
 // Back-press.: none; early_valid may have gaps
 // Resources  : about 450 flip-flops, five 3:1 x 8:1 window selects (OOC with itch_trig_rx)
 

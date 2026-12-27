@@ -123,11 +123,13 @@ class FeedPacket:
 
 
 def feed_packet(frame: bytes) -> FeedPacket | None:
-    """The MoldUDP64 packet in a feed frame as the card reads it: IPv4 without options, UDP. None
-    for any other frame. A message that runs past the frame ends the list."""
+    """The MoldUDP64 packet in a feed frame as the card reads it: IPv4 without options, UDP, not a
+    fragment (a feed packet is never one). None for any other frame. A message that runs past the
+    frame ends the list."""
     if len(frame) < UDP_PAYLOAD_AT + MOLD_HEADER or frame[12:14] != b"\x08\x00":
         return None
-    if frame[14] != 0x45 or frame[23] != 17:
+    fragment = int.from_bytes(frame[20:22], "big") & 0x3FFF  # more fragments, or an offset
+    if frame[14] != 0x45 or frame[23] != 17 or fragment:
         return None
     sequence = int.from_bytes(frame[UDP_PAYLOAD_AT + 10 : UDP_PAYLOAD_AT + 18], "big")
     count = int.from_bytes(frame[UDP_PAYLOAD_AT + 18 : UDP_PAYLOAD_AT + 20], "big")

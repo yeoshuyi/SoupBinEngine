@@ -11,16 +11,17 @@
 // access at a time (axil_cdc), and busy holds the next one back while the table port works: wire
 // it to axil_cdc's dst_hold. A swap waits for the frame being sent, so busy does too.
 //
-// The order port (nic_port): tx_seq_valid is a pulse with the SEQ the stamper put into the card's
+// The order port (nic_port): hot_tx_tstart is held until the MAC reports the frame's start
+// (hot_tx_started). tx_seq_valid is a pulse with the SEQ the stamper put into the card's
 // frame, no later than the frame's end; hot_tx_end is a pulse when the MAC takes a card frame's
 // last beat, hot_tx_poisoned with it if the frame was poisoned. An order in flight waits for that
 // pulse with no timeout, so rst must be the same line-side reset as the order port's: a reset that
 // abandons a frame there then clears the wait here. The tables keep their contents through rst.
 //
 // Parameters : FEED_PORT (the port the trigger listens to, 0 or 1), FLOWS (flows built, 1..16)
-// Latency    : hot_tx beat 0 is valid 4 cycles after the later of a fire write's AW and W
-//              handshakes (2 to the fire decision), then one beat a cycle while hot_tx_tready is
-//              high; a commit or poison lands in the hot_tx_end cycle
+// Latency    : hot_tx beat 0 and tstart are valid 3 cycles after the later of a fire write's AW
+//              and W handshakes (2 to the fire decision), then one beat a cycle while
+//              hot_tx_tready is high; a commit or poison lands in the hot_tx_end cycle
 // Back-press.: hot_tx_tready; busy for the host
 // Resources  : the parts' (t2t_tables, t2t_risk, t2t_log, t2t_fire, t2t_emit, t2t_csr)
 
@@ -62,6 +63,7 @@ module t2t_top #(
     output logic        hot_tx_tlast,
     output logic        hot_tx_tuser,
     output logic        hot_tx_tstart,
+    input  wire         hot_tx_started,
     output logic [3:0]  hot_tx_flow,
     output logic        hot_tx_ctr,
     output logic        hot_tx_stamp,
@@ -290,7 +292,7 @@ module t2t_top #(
         .clk, .rst, .go, .go_flow, .go_slot, .go_len, .busy(), .idle(emit_idle),
         .sel(hdr_sel), .head(hdr_head), .tpl_rd_en, .tpl_rd_addr, .tpl_rd_data,
         .hot_tx_tdata, .hot_tx_tkeep, .hot_tx_tvalid, .hot_tx_tready, .hot_tx_tlast,
-        .hot_tx_tuser, .hot_tx_tstart, .hot_tx_flow, .hot_tx_ctr, .hot_tx_stamp
+        .hot_tx_tuser, .hot_tx_tstart, .hot_tx_started, .hot_tx_flow, .hot_tx_ctr, .hot_tx_stamp
     );
 
     // ------------------------------------------------------------------ records

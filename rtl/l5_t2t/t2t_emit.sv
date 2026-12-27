@@ -7,20 +7,24 @@
 // template); the frame's source checks that before go.
 // go starts a frame only when none is running (busy was low the cycle before); a go during a
 // frame, its last-beat cycle included, is dropped (the fire logic's BUSY gate keeps it from
-// happening, and its go is registered, so it may gate on idle without a loop). go_flow, go_slot and go_len are latched with it, so sel and the
-// header row stay the ones the fire chose. busy is high from the go cycle until the cycle the
-// last beat is taken, and idle is its inverse, for the tables' swap_ok: no swap falls inside a
-// frame, go's cycle included.
+// happening). The go cycle already carries beat 0 and tstart, so go, go_flow, go_slot and go_len
+// may be combinational from a fire condition; they must not depend on hot_tx_tready or
+// hot_tx_started. busy is high from the go cycle until the cycle the last beat is taken, and idle
+// is its inverse, for the tables' swap_ok: no swap falls inside a frame, go's cycle included.
+// tstart makes the MAC send the start block while beat 0 is still in line_mux's register, and is
+// held until hot_tx_started, since the MAC may be busy with another frame or its gap. The MAC
+// wants beat 0 the cycle after it takes a start, or it aborts the frame, so tvalid rises with
+// tstart.
 // The template is read from the live bank ahead of the stream, into a two-beat skid. The hot port
 // has priority in t2t_tables (a host read of the live bank waits for a cycle without tpl_rd_en),
 // so no read is refused or delayed, and tvalid stays high for the whole frame, as line_mux
 // requires. tpl_rd_en does not depend on hot_tx_tready.
-// The frame asks to be stamped (stamp and ctr high), starts without an early start (tstart low)
-// and is never poisoned here (tuser low).
+// The frame asks to be stamped (stamp and ctr high) and is never poisoned here (tuser low).
 // Parameters : F (flows, up to 16), SLOTS (template slots, up to 64, a power of two)
-// Latency    : beat 0 is valid 1 cycle after go; then one beat a cycle while hot_tx_tready is high
+// Latency    : beat 0 and tstart 0 cycles after go (combinational); then one beat a cycle while
+//              hot_tx_tready is high
 // Back-press.: hot_tx_tready; go has none (see busy)
-// Resources  : about 160 flip-flops and 260 LUTs (a 64-bit 8 to 1 beat mux)
+// Resources  : about 160 flip-flops and 290 LUTs (a 64-bit 8 to 1 beat mux)
 
 `default_nettype none
 
@@ -59,6 +63,7 @@ module t2t_emit #(
     output logic                hot_tx_tlast,
     output logic                hot_tx_tuser,
     output logic                hot_tx_tstart,
+    input  wire                 hot_tx_started, // the MAC took this frame's start
     output logic [3:0]          hot_tx_flow,
     output logic                hot_tx_ctr,
     output logic                hot_tx_stamp
@@ -75,12 +80,14 @@ module t2t_emit #(
     logic          rd_valid;  // tpl_rd_data holds a beat
     logic [1:0]    held;      // beats in the skid
     logic [63:0]   skid [2];
+    logic          waiting;   // the MAC has not started the frame yet
 
     wire       start     = go && !running;
     wire [7:0] last_byte = len - 8'd1;
     wire [4:0] last_beat = last_byte[7:3];
-    wire       in_head   = beat < HEADER_BEATS;
-    wire       take      = running && hot_tx_tready;
+    wire [4:0] at        = running ? beat : 5'd0;  // beat still holds the last frame's in go's cycle
+    wire       in_head   = at < HEADER_BEATS;
+    wire       take      = hot_tx_tvalid && hot_tx_tready;
     wire       tpl_take  = take && !in_head;
     wire       unskid    = tpl_take && held != 2'd0;
     // a read beat goes to the skid unless the stream takes it straight from the RAM
@@ -98,7 +105,7 @@ module t2t_emit #(
         if (push) skid[push_at] <= tpl_rd_data;
         held <= held + 2'(push) - 2'(unskid);
         if (take) begin
-            beat <= beat + 5'd1;
+            beat <= at + 5'd1;
             if (hot_tx_tlast) running <= 1'b0;
         end
         if (start) begin
@@ -106,27 +113,29 @@ module t2t_emit #(
             flow    <= go_flow;
             slot    <= go_slot;
             len     <= go_len;
-            beat    <= '0;
+            beat    <= 5'(hot_tx_tready);  // beat 0 may go in go's cycle
             rd_beat <= '0;
         end
         if (start || rst) held <= '0;
+        waiting <= hot_tx_tstart && !hot_tx_started;
         if (rst) begin
             running  <= 1'b0;
             rd_valid <= 1'b0;
+            waiting  <= 1'b0;
         end
     end
 
     assign busy = running || go;
     assign idle = !busy;
-    assign sel  = flow;
+    assign sel  = running ? flow : go_flow;
 
-    assign hot_tx_tdata  = in_head ? head[beat[2:0]] : held != 2'd0 ? skid[0] : tpl_rd_data;
-    assign hot_tx_tlast  = beat == last_beat;
+    assign hot_tx_tdata  = in_head ? head[at[2:0]] : held != 2'd0 ? skid[0] : tpl_rd_data;
+    assign hot_tx_tlast  = running && beat == last_beat;  // len is not latched in go's cycle
     assign hot_tx_tkeep  = hot_tx_tlast ? 8'hFF >> (3'd7 - last_byte[2:0]) : 8'hFF;
-    assign hot_tx_tvalid = running;
+    assign hot_tx_tvalid = running || start;
     assign hot_tx_tuser  = 1'b0;
-    assign hot_tx_tstart = 1'b0;
-    assign hot_tx_flow   = 4'(flow);
+    assign hot_tx_tstart = start || waiting;
+    assign hot_tx_flow   = 4'(sel);
     assign hot_tx_ctr    = 1'b1;
     assign hot_tx_stamp  = 1'b1;
 

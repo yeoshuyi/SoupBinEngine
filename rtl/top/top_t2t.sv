@@ -264,7 +264,7 @@ module top_t2t
         .s_axil_rvalid(t_rvalid), .s_axil_rready(t_rready), .busy(t_busy),
         .hot_tx_tdata(tx_tdata), .hot_tx_tkeep(tx_tkeep), .hot_tx_tvalid(tx_tvalid),
         .hot_tx_tready(tx_tready[0]), .hot_tx_tlast(tx_tlast), .hot_tx_tuser(tx_tuser),
-        .hot_tx_tstart(tx_tstart), .hot_tx_flow(tx_flow), .hot_tx_ctr(tx_ctr),
+        .hot_tx_tstart(tx_tstart), .hot_tx_started(tx_started[0]), .hot_tx_flow(tx_flow), .hot_tx_ctr(tx_ctr),
         .hot_tx_stamp(tx_stamp), .tx_seq_valid, .tx_seq, .hot_tx_end(tx_end[0]),
         .hot_tx_poisoned(tx_poisoned[0]), .flow_owned, .flow_end_valid, .flow_end_flow,
         .flow_end_ts, .block_lock
@@ -272,7 +272,7 @@ module top_t2t
 
     // the other port's streams and feedback, the timestamps, and the window's upper address bits
     wire unused_ok = &{1'b0, hot_rx_ts, hot_rx_tdata, hot_rx_tkeep, hot_rx_tvalid, hot_rx_tlast,
-                       hot_rx_tuser, tx_tready[1], tx_started, tx_end[1], tx_poisoned[1],
+                       hot_rx_tuser, tx_tready[1], tx_started[1], tx_end[1], tx_poisoned[1],
                        w_awaddr[16:T2T_AW], w_araddr[16:T2T_AW], 1'b0};
 
 endmodule

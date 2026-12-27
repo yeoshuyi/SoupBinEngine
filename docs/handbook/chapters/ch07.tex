@@ -789,7 +789,7 @@ Module & Role & Latency and size \\
 \module{t2t\_fire} & the host fire: gates, \texttt{BUSY}, commit or poison & \sig{go} 1 cycle after the write; about 110 flip-flops \\
 \module{t2t\_emit} & streams the header row, then the template slot & beat 0 is valid 1 cycle after \sig{go}, then a beat a cycle; about 160 flip-flops, 260 LUTs \\
 \module{t2t\_log} & reason counters and the log ring & a record is readable 5 to 8 cycles after its event; 1.2k flip-flops, 1.1k LUTs, 3.5 block RAM tiles \\
-\module{t2t\_top} & wiring, with the register block & hot-path beat 0 is valid 4 cycles after a fire write's handshakes \\
+\module{t2t\_top} & wiring, with the register block & hot-path beat 0 is valid 3 cycles after a fire write's handshakes \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -1057,7 +1057,7 @@ The card and the model differ in time, and comparisons between them go by outcom
 \begin{description}[leftmargin=2em,style=nextline]
 \item[Commit] The model applies it when its clock reaches the order's last beat.
 The card applies it when the NIC reports that beat taken (\sig{hot\_tx\_end}), because the stamper can still poison the frame until then.
-On a quiet line that is 2 or 3 cycles later, one more when the transmit gearbox pauses, and later still behind a host frame.
+On a quiet line that is 0 or 1 cycles later (1 when the length mod 8 is 1 to 4), one more when the transmit gearbox pauses, and later still behind a host frame.
 \item[\texttt{BUSY}] It lasts until the cycle after \sig{hot\_tx\_end}, so only one order is in flight and no credit is spent twice.
 A host firing back to back can see \texttt{BUSY} on the card where the model already commits.
 \item[Gates] A fire in the cycle after \sig{hot\_tx\_end} still sees the state from before that commit, since the risk gate answers from registers.

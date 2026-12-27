@@ -187,6 +187,10 @@ flow's SEQ, IP ID and counter do not move, and the ring keeps no second copy.
 
 ### One rule for the hot path
 
+This rule is for hot sources that send pre-stamped frames. The trading block's orders are not
+pre-stamped: the stamper numbers them in line, at their first beat at the MAC, after any host frame
+ahead of them, so the rule does not bind them.
+
 A pre-stamped hot frame takes its numbers from the flow's state when it fires. If a host frame of
 the same flow is ahead of it in the mux and reaches the wire whole, that frame advances the flow
 after the hot frame was stamped. The two frames would then carry the same SEQ. So the hot path fires

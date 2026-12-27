@@ -328,6 +328,13 @@ The card can then trade on its own flows, risk-gated, before the trigger is buil
   not valid stops the fire as `BAD_TEMPLATE`.
 - The order is the flow's header row and the entry's template, stamped by the flow stamper as
   a trigger's order is. It commits or is poisoned on its last beat, as above.
+- On the card the order starts early: `t2t_emit` asks the MAC to start (`tstart`) and presents
+  beat 0 in the cycle it is handed the order, so the start block need not wait for beat 0 to pass
+  the transmit mux's register. On a quiet line the start block leaves 3 cycles after the fire
+  write (the later of its address and data handshakes at the block): 2 to the fire decision,
+  then 1, the model's time from fire to the start block. A transmit gearbox pause adds one; a
+  host frame on the wire or the gap after it delays the start, or the host frame is cut
+  (`docs/flow.md`).
 - It counts and logs as a trigger does, with the write's cycle as `sof`, 0 as `fire`, and no
   message type, Order Book ID, sequence number, price or quantity.
 - The model applies a commit when its clock reaches the order's last beat, so a host that
@@ -335,8 +342,9 @@ The card can then trade on its own flows, risk-gated, before the trigger is buil
   always runs; a model's moves only with the frames and steps it is given.
 - On the card (`t2t_fire`), the commit or poison lands when the NIC reports the order's last beat
   taken (`hot_tx_end`), because the stamper can still poison the frame until then. On a quiet
-  line that is 2 or 3 cycles after the model's `order_end` (3 when the length mod 8 is 1 to 4),
-  one more when the transmit gearbox pauses, and later behind a host frame. `BUSY` lasts until
+  line that is 0 or 1 cycles after the model's `order_end` (1 when the length mod 8 is 1 to 4),
+  one more for each cycle the transmit gearbox pauses, and later behind a host frame.
+  `tb/top/test_top_t2t.py` checks both this and the start block's time on the real MAC. `BUSY` lasts until
   the cycle after it, so only one order is ever in flight and no credit is spent twice. A host
   firing back to back can therefore see `BUSY` on the card where the model already commits.
   The model keeps its estimate; comparisons of the card with it go by outcome, not by cycle.

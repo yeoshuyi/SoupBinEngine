@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import pytest
 
+from sw.flow.card_sent import CUT_TRIES, SETTLE_S
 from sw.flow.packet import ACK, PSH, SYN, Segment, build_segment, parse_segment
 from sw.flow.tcp import TcpClient, TcpError
 from sw.flow.test_tcp import TOKEN, Bench, bench, order
@@ -38,12 +39,12 @@ def packet(mark: str) -> bytes:
     return order(mark.encode().rjust(14, b"0"))
 
 
-def fire(b: Bench, client: TcpClient, payload: bytes) -> None:
+def fire(b: Bench, client: TcpClient, payload: bytes, ctr: bool = False) -> None:
     """A frame from the card's hot path, pre-stamped from its flow's state."""
     f = b.mock.flow_table.flows[FLOW]
     s = parse_segment(client.stamped_frame(payload, TOKEN))
     stamped = replace(s, payload=payload, seq=f.seq, ack=f.ack, ip_id=f.ip_id)
-    b.mock.send_hot(FLOW, build_segment(stamped), ctr=False)
+    b.mock.send_hot(FLOW, build_segment(stamped), ctr=ctr)
 
 
 def acknowledged(client: TcpClient, b: Bench) -> bool:
@@ -256,3 +257,205 @@ def test_a_repeated_syn_ack_is_not_taken_as_data() -> None:
     b.peer.send(SYN | ACK)
     client.poll()
     assert client.rcv_nxt == rcv_nxt and client.take() == b""
+
+
+def release_later(b: Bench, client: TcpClient, seconds: float) -> None:
+    """The transmit ring of port 0 is taken `seconds` from now, by the client's clock."""
+    due, clock = b.t + seconds, client.now
+
+    def now() -> float:
+        t = clock()
+        if t >= due and b.mock.hold_tx[0]:
+            b.mock.release_tx(0)
+        return t
+
+    client.now = now
+
+
+def test_take_back_waits_for_a_frame_still_on_its_way_to_the_stamper() -> None:
+    b, client = handed_off()
+    seq = b.mock.flow_table.flows[FLOW].seq
+    b.mock.hold_tx[0] = True
+    client.send_order(packet("1"), with_token=False)
+    release_later(b, client, 0.1)
+    client.take_back()
+    if b.mock.hold_tx[0]:
+        b.mock.release_tx(0)  # if take_back did not wait, the frame leaves only now
+    b.peer.poll()
+    sent = next(s for s in b.peer.segments if s.payload == packet("1"))
+    assert sent.seq == seq, "stamped before the flow went back to the host"
+
+
+def cut(b: Bench, mark: str, times: int = 1) -> None:
+    """A hot frame cuts the first `times` copies of packet(mark)."""
+    left = [times]
+
+    def hit(frame: bytes) -> bool:
+        if not left[0] or packet(mark) not in frame:
+            return False
+        left[0] -= 1
+        return True
+
+    b.nic.set_preempt(True)
+    b.mock.cut_host = hit
+
+
+def run_for(b: Bench, client: TcpClient, seconds: float) -> None:
+    end = b.t + seconds
+    while b.t < end:
+        client.poll()
+
+
+def good_frames_only(b: Bench) -> None:
+    """The peer's NIC drops bad frames, as a real one does."""
+    receive = b.peer.nic.receive
+    b.peer.nic.receive = lambda port: [f for f in receive(port) if not f.bad]  # type: ignore
+
+
+def cut_bench() -> tuple[Bench, TcpClient]:
+    b, client = handed_off(rto=1000.0)
+    good_frames_only(b)
+    return b, client
+
+
+def test_a_cut_host_frame_is_sent_again_through_the_stamp() -> None:
+    b, client = cut_bench()
+    cut(b, "1")
+    client.send_order(packet("1"), with_token=False)
+    client.send_order(packet("2"), with_token=False)
+    settle(client, b)
+    assert payloads(b).endswith(packet("2") + packet("1")), "with a new SEQ, behind the other"
+    assert client.cut_resends == 1 and client.take_cut_resends() == [packet("1")]
+    assert client.take_cut_resends() == [] and client.card_retransmits == 0
+
+
+def test_a_cut_last_frame_is_found_once_it_has_settled() -> None:
+    b, client = cut_bench()
+    cut(b, "1")
+    start = b.t
+    client.send_order(packet("1"), with_token=False)
+    client._wait(lambda: client.cut_resends == 1, 1.0, "not found")
+    assert b.t - start >= SETTLE_S
+    settle(client, b)
+    assert payloads(b).endswith(packet("1"))
+
+
+def test_a_frame_still_in_the_transmit_ring_is_not_taken_for_cut() -> None:
+    b, client = cut_bench()
+    b.mock.hold_tx[0] = True
+    client.send_order(packet("1"), with_token=False)
+    run_for(b, client, 10 * SETTLE_S)
+    assert client.cut_resends == 0
+    b.mock.release_tx(0)
+    settle(client, b)
+    assert payloads(b).count(packet("1")) == 1 and client.cut_resends == 0
+
+
+def test_a_frame_cut_every_time_is_given_up() -> None:
+    b, client = cut_bench()
+    cut(b, "1", times=1000)
+    client.send_order(packet("1"), with_token=False)
+    run_for(b, client, 20 * SETTLE_S)
+    assert client.take_abandoned() == [packet("1")] and client.take_abandoned() == []
+    assert client.cut_resends == CUT_TRIES
+    assert b.nic.counters(0).preemptions == CUT_TRIES + 1 and b.nic.retx_head() == 0
+
+
+def test_an_order_whose_token_the_card_wrote_is_matched_in_the_ring() -> None:
+    b, client = cut_bench()
+    client.send_order(packet("9"))  # the card writes the token over it
+    settle(client, b)
+    run_for(b, client, 3 * SETTLE_S)
+    assert client.cut_resends == 0, "the ring's copy, its token written, is the frame"
+
+
+def test_take_back_leaves_the_host_to_resend_what_the_card_sent() -> None:
+    b, client = handed_off()
+    lose(b, tcp_payload_has(b"00000000000001"))
+    fire(b, client, packet("1"))
+    client.take_back()
+    client.flush()
+    assert payloads(b).endswith(packet("1"))
+    assert client.retransmits == 1 and client.card_retransmits == 0
+
+
+def test_take_back_sends_a_cut_frame_from_the_host() -> None:
+    b, client = cut_bench()
+    cut(b, "1")
+    client.send_order(packet("1"), with_token=False)
+    head = b.nic.retx_head()
+    client.take_back()
+    assert client.cut_resends == 1 and client.take_cut_resends() == [packet("1")]
+    client.flush()
+    assert payloads(b).endswith(packet("1")) and b.nic.retx_head() == head, "not stamped"
+
+
+def test_take_back_gives_up_a_cut_order_only_the_card_could_write() -> None:
+    b, client = cut_bench()
+    b.nic.set_preempt(True)
+    b.mock.cut_host = lambda _: True
+    client.send_order(packet("9"))
+    client.take_back()
+    assert client.take_abandoned() == [order(bytes(14))] and client.cut_resends == 0
+
+
+def test_a_hole_still_counts_after_the_take_back() -> None:
+    b, client = handed_off()
+    lose(b, tcp_payload_has(b"00000000000001"))
+    fire(b, client, packet("1"))
+    b.peer.poll()
+    other_flow_fills_the_ring(b)
+    client.take_back()
+    with pytest.raises(TcpError, match="no longer in the retransmit ring"):
+        client._wait(lambda: False, 1.0, "no error")
+
+
+def test_a_take_back_from_a_reset_card_fails_and_lets_the_connection_go() -> None:
+    b, client = handed_off()
+    b.mock.flow_table = MockFlowTable(2)
+    with pytest.raises(TcpError, match="reset"):
+        client.take_back()
+    assert not client.owned
+
+
+def test_a_card_that_does_not_take_the_queued_frames_keeps_the_flow() -> None:
+    b, client = handed_off()
+    b.mock.hold_tx[0] = True
+    client.send_order(packet("1"), with_token=False)
+    with pytest.raises(TcpError, match="did not take"):
+        client.take_back()
+    assert client.owned and b.mock.flow_table.owned(FLOW) is not None
+
+
+def test_an_overwritten_host_frame_that_fills_the_hole_is_not_resent() -> None:
+    b, client = cut_bench()
+    client.send_order(packet("1"), with_token=False)
+    b.peer.poll()
+    other_flow_fills_the_ring(b)
+    settle(client, b)
+    run_for(b, client, 3 * SETTLE_S)
+    assert client.cut_resends == 0 and payloads(b).count(packet("1")) == 1
+
+
+def test_a_cut_frame_beside_an_overwritten_one_ends_the_connection() -> None:
+    b, client = cut_bench()
+    cut(b, "1")
+    client.send_order(packet("1"), with_token=False)
+    client.send_order(packet("2"), with_token=False)
+    b.peer.poll()
+    other_flow_fills_the_ring(b)
+    for _ in range(2):  # and it stays ended
+        with pytest.raises(TcpError, match="unknown"):
+            client.poll()
+    assert client.cut_resends == 0 and client.take_abandoned() == []
+
+
+def test_a_cut_frame_beside_an_overwritten_fired_order_ends_the_connection() -> None:
+    b, client = cut_bench()
+    cut(b, "1")
+    client.send_order(packet("1"), with_token=False)
+    fire(b, client, packet("2"), ctr=True)  # as long as the cut frame, and it takes a token
+    b.peer.poll()
+    other_flow_fills_the_ring(b)
+    with pytest.raises(TcpError, match="unknown"):
+        client.poll()

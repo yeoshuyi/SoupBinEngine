@@ -236,6 +236,24 @@ It writes SEQ, ACK, IP ID, the 4-tuple and the counter layout, then gives the fl
 - A segment that repeats bytes already taken and carries new ones after them gives up its new part.
 - Whatever the exchange acknowledges, the host takes as acknowledged.
 
+**Resending what was cut.** A host frame the card is to stamp can be cut short by a hot frame, or
+poisoned by the stamper. It then takes no SEQ and is not in the ring, so the client keeps each one
+that takes sequence space until the ring shows it (matching payloads, the token left out, oldest
+first). It was cut if a later host frame of the flow shows first, or if the card took it from the
+transmit ring 10 ms ago and the ring still does not show it. A frame still waiting in the transmit
+ring is never taken for cut. A cut frame goes through the stamp again, with a new SEQ, and is
+counted in `cut_resends`; `take_cut_resends()` hands the caller its payload, since it now follows
+what was sent after it. After three resends it is given up, in `take_abandoned()`.
+
+**Holes and host frames.** Frames overwritten in the ring leave a hole, which may hide host frames
+that went out; sending one again would repeat it. A cut frame takes no SEQ, so a hole is committed
+frames only. The pending host frames older than the next one the ring shows are taken as sent if
+their lengths fill the hole exactly, no other pending frame could be the one shown, and the card
+sent nothing of its own there (its frames each take a token, so the next one shown, or else the
+flow's counter, tells). With none older, there is nothing to decide. In every other case the client
+raises `TcpError` and resends nothing more. `take_back()` raises it too, but still takes the flow
+back, leaving the card's next token in `card_end` (`None` after a reset).
+
 **Resending what the card sent.** `give_to_fpga` needs a card with a retransmit ring, and notes its
 count before the card gets the flow. From then on every `poll()` reads the ring's new frames of the
 flow and keeps them until they are acknowledged (`sw.flow.card_sent.CardSent`). They are resent as
@@ -254,9 +272,18 @@ to be made.
 - A card reset takes the ring and the flow table with it. Every `poll()` checks that the card still
   owns the flow, since a reset card may already have written past the ring count the host knows.
 
-**Taking back.** `take_back()` takes the flow back and returns the next Order Token. The client
-then carries on from the card's SEQ and IP ID. What the card sent and the exchange has not
-acknowledged by then is not resent afterwards.
+**Taking back.** `take_back()` returns the next Order Token, and the client carries on from the
+card's SEQ and IP ID:
+1. It waits until the card has taken every frame it queued, and 10 ms more, sending nothing: a
+   tagged frame that reached the stamper after the flip would go out unstamped, with SEQ 0. If the
+   card takes longer than a second, `TcpError`, and the flow stays the card's.
+2. It takes the flow back.
+3. It reads the ring a last time. Every committed frame is in it, so a host frame it does not show
+   was cut.
+4. What the card sent and the exchange has not acknowledged joins the host's own retransmission.
+5. Holes in the stream are still checked by `poll()`.
+6. Cut frames are sent from the host as new data. One that needs the card to write its token is
+   given up.
 
 **Counters.** `Counter` gives the counter's layout and encodes its starting value: BCD digits for
 decimal, the value itself for hex and binary.
@@ -289,8 +316,9 @@ The tests cover:
   order;
 - an ARP timeout.
 
-`sw/flow/test_card_resend.py` loses chosen frames between the two (`sw.pktio.loss`) while the card
-owns the connection: each way of resending, the holes, a card reset and the refusals.
+`sw/flow/test_card_resend.py` loses and cuts chosen frames between the two (`sw.pktio.loss`,
+`MockNic.cut_host`) while the card owns the connection: each way of resending, the take-back, the
+holes, a card reset and the refusals.
 `sw/flow/test_card_sent.py` tests `CardSent` alone.
 
 `sw/flow/test_packet.py` checks segments and ARP against scapy, and what parsing refuses.

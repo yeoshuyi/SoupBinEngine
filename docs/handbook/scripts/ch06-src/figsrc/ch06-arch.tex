@@ -6,7 +6,7 @@
   \draw[dashed, rounded corners=3pt] (-6.4,-0.2) rectangle (6.4,7.2);
   \node[lbl, anchor=south east] at (6.4,7.2) {\module{nic_core}};
   \node[blk, minimum width=12.8cm] (host) at (0,8.4) {Host: AXI4-Lite master (JTAG-to-AXI at 100\,MHz, or XDMA at 250\,MHz)};
-  \node[blk, minimum width=11.6cm, fill=blue!6] (dmx) at (0,6.5) {\module{bsp_axil_demux}: nine 128\,KB windows};
+  \node[blk, minimum width=11.6cm, fill=blue!6] (dmx) at (0,6.5) {\module{bsp_axil_demux}: eleven 128\,KB windows};
   \draw[darr] (host) -- (dmx);
   \node[blk, minimum width=2.7cm] (csr) at (-4.5,4.6) {\module{nic_csr}\\ registers, 64\,KB};
   \node[blk, minimum width=2.7cm] (drp) at (-1.5,4.6) {\module{bsp_axil_drp}\\ $\rightarrow$ SYSMONE4};

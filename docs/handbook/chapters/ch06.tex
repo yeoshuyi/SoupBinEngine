@@ -515,7 +515,7 @@ One side of it is meaningful on receive and the other on transmit.
 \bitbox{32}{\texttt{ts\_\allowbreak{}sof[63:32]}} \\
 \bitbox{32}{\texttt{ts\_\allowbreak{}sof[31:0]}} \\
 \bitbox{32}{\texttt{reserved[37:6]}} \\
-\bitbox{6}{\scriptsize rsvd} & \bitbox{1}{\tiny st} & \bitbox{1}{\tiny ct} & \bitbox{4}{flow} & \bitbox{2}{port} & \bitbox{1}{\tiny po} & \bitbox{1}{\tiny bd} & \bitbox{16}{length}
+\bitbox{6}{\scriptsize rsvd} & \bitbox{1}{\tiny st} & \bitbox{1}{\tiny ct} & \bitbox{4}{flow} & \bitbox{2}{\scriptsize port} & \bitbox{1}{\tiny po} & \bitbox{1}{\tiny bd} & \bitbox{16}{length}
 \end{bytefield}
 \caption{The 128-bit frame header, as four 32-bit lanes with the top lane first. Bit 0 is on the right. In the last row, \texttt{st} is \texttt{stamp}, \texttt{ct} is \texttt{ctr}, \texttt{po} is \texttt{poison} and \texttt{bd} is \texttt{bad}.}\label{fig:nic-pkthdr}
 \end{figure}

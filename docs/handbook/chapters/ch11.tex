@@ -16,9 +16,9 @@ Four deliberately corrupted frames left the card and never reached the capture.
 
 \subsection{What was captured}
 
-The file is \file{docs/handbook/data/port0\_duplex\_jtag.pcap}, a classic pcap file with nanosecond timestamps.
+The chapter scripts expect a local copy at \file{docs/handbook/data/port0\_duplex\_jtag.pcap}. The file uses classic pcap with nanosecond timestamps.
 The exchange daemon recorded the frames with its wire capture, an \texttt{AF\_PACKET} socket on the X520 port that is cabled to the card's port~0 (\cref{sec:sw-daemon}).
-At the end of the bring-up logged in \file{docs/evidence/port0\_duplex\_jtag.log}, the test (\file{tests/hw/port0\_duplex.py}) read the daemon's whole capture ring over its control socket and wrote it out, and the log reports \texttt{saved 1251 captured frames (0 lost, 0 truncated)}.
+At the end of the bring-up logged in \file{docs/evidence/port0\_duplex\_jtag.log}, the test (\file{tests/hw/port0\_duplex.py}) read the daemon's whole capture ring over its control socket and wrote it out, and the log reports \texttt{saved 1251 captured frames to build/port0\_duplex.pcap (0 lost, 0 truncated)}.
 In that run the card's host drives the card's rings over JTAG (\cref{sec:host-jtag}), not over PCIe.
 Every frame the card sends is therefore pushed into a transmit ring by JTAG writes, and every frame it receives is found by polling.
 
@@ -43,8 +43,9 @@ The packet numbers that \cmd{tcpdump -r} prints are one higher.
 Times in the captions of the tables are seconds from the first frame of the file.
 Times in the text that say \emph{run time} are seconds from the ARP request that opens the logged run, frame 1124.
 The log has its own clock, which starts earlier: its ARP line is at 8.39~s.
-The tables in this chapter come from a short Python script that reads the file with the project's own codecs (\file{sw/pktio/pcap.py}, \file{sw/proto/}, \file{sw/flow/packet.py}).
-A reader can reproduce any of them with, for example,
+The repository includes the tables and plot data so the chapter builds without the capture.
+The scripts in \file{docs/handbook/scripts/ch11/} regenerate them from the original file.
+With that file in the current directory, this command prints the TCP exchange on port 4000:
 \begin{lstlisting}[language=bash]
 tcpdump -nn -tt -XX -r port0_duplex_jtag.pcap 'tcp port 4000'
 \end{lstlisting}
@@ -404,9 +405,10 @@ It adds the new words into the host's checksum, as RFC~1624 allows (\cref{sec:ne
 The host's frame is built with the checksums computed as if the stamped fields were zero.
 Both checksums are the one's complement of a sum of 16-bit words, so adding a word to the sum is adding it to the complemented checksum before complementing again.
 
-The script recomputes every checksum of the 54 frames the card sent in the logged run.
-All of them verify, whether the card stamped them or not.
-For frame 1173 it also rebuilds the host's template (identification, sequence number and acknowledgement set to zero, the token as the host wrote it) and replays the stamp.
+Of the 54 frames the card sent in the logged run, 46 carry TCP, six carry ICMP and two carry ARP.
+All 52 IPv4 header checksums and all 52 TCP or ICMP checksums verify.
+The comparison script checks the IPv4 and TCP checksums of the five Enter Order frames.
+For frame 1173 we can also rebuild the host's template (identification, sequence number and acknowledgement set to zero, the token as the host wrote it) and replay the stamp.
 
 \textbf{IPv4 header.}
 The header words of frame 1173 are \texttt{4500 009d 0010 4000 4006 ---- 0a0a 0002 0a0a 0001}.

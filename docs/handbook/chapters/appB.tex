@@ -23,9 +23,9 @@ Term & Definition & Chapter \\
 ARP & Address Resolution Protocol. A host asks who owns an IPv4 address and gets the owner's MAC address. The host resolves ARP; the card does not. & \cref{ch:net} \\
 AXI4-Lite & The simple register-access bus of AMD's AXI family. The host reaches the card's registers and ring windows through a 32-bit AXI4-Lite port. & \cref{ch:nic}, \cref{ch:host} \\
 AXI4-Stream & The streaming interface used for frames inside the card, with \sig{tdata}, \sig{tkeep}, \sig{tvalid}, \sig{tlast} and \sig{tuser}. Here the data width is 64 bits. & \cref{ch:overview} \\
-Back-pressure & A consumer's signal (\sig{tready}) that tells a producer to pause. Most receive stages have none, because frames arrive at the line rate. & \cref{ch:overview} \\
+Back-pressure & A consumer stalls the producer by holding \sig{tready} low. Most receive stages have none, because frames arrive at the line rate. & \cref{ch:overview} \\
 BAR & Base Address Register. A PCIe window through which the host reads and writes the card. BAR 0 of the NIC is 2 MB and carries registers. & \cref{ch:host} \\
-Beat & One transfer of a stream, here 8 bytes. A frame is a run of beats ending with \sig{tlast}. & \cref{ch:overview} \\
+Beat & One transfer of a stream. Here \sig{tkeep} marks which of the eight byte lanes are valid. A frame is a run of beats ending with \sig{tlast}. & \cref{ch:overview} \\
 Block (66-bit) & The unit of the 64b/66b code: a 2-bit sync header and 64 payload bits. Header 01 (in wire order) is data, 10 is control. & \cref{ch:phy} \\
 Block lock & The state in which the receiver has found the 66-bit block boundaries in the incoming bit stream, after enough valid sync headers. & \cref{ch:phy} \\
 BRAM & Block RAM. A dedicated memory tile of the FPGA. The XCKU3P has 360. & \cref{ch:verif} \\
@@ -37,7 +37,7 @@ CAM & Content-addressable memory: a table looked up by its contents. The tick-to
 CDC & Clock-domain crossing. A signal path between registers on unrelated clocks, which needs a synchroniser, a handshake or a Gray code. Also the name of Vivado's crossing report. & \cref{ch:verif} \\
 Classifier & The receive stage (\module{line\_demux}) that routes each frame to the host ring, the hot output or both, by comparing header fields with a match table. & \cref{ch:nic} \\
 cocotb & A Python framework for writing HDL testbenches. All module tests in the repository use it with Verilator. & \cref{ch:verif} \\
-Control block & A 64b/66b block with sync header 10. It carries start, terminate, idle and error characters instead of data. & \cref{ch:phy} \\
+Control block & A 64b/66b block with sync header 10. It can carry control characters and data together. A terminate block carries up to seven data bytes. & \cref{ch:phy} \\
 CRC-32 & The 32-bit cyclic redundancy check used as the Ethernet FCS. & \cref{ch:mac} \\
 Credit & A counter that arms the card to send orders for an instrument. It decreases only when an order commits. & \cref{ch:t2t} \\
 Cut-through & Sending a frame before it has been fully received or built. The receive MAC hands out a frame's bytes before its FCS verdict, and the order path starts an order frame before its trigger frame has ended. & \cref{ch:mac}, \cref{ch:t2t} \\

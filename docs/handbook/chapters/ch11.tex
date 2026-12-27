@@ -337,7 +337,7 @@ They leave the session ready for new orders.
 The session carries orders in two ways.
 Before the hand-off the host builds each order frame in full: it picks the TCP sequence number, the acknowledgement, the IPv4 identification and the order token, and computes both checksums.
 After the hand-off the card owns the connection's numbers, so the host builds the frame with the sequence number, the acknowledgement and the IPv4 identification zero and the checksums computed as for zero, and the card's stamper (\cref{sec:t2t-stamper}) writes the real values as the frame streams to the MAC.
-A host order sent while the card owns the flow still carries the host's own token, and the stamper leaves it alone; only an order fired by the card's trigger gets its token from the card's counter.
+A host order sent while the card owns the flow still carries the host's own token, and the stamper leaves it alone; only an order the card fires itself gets its token from the card's counter.
 The capture holds both kinds in one TCP connection, which lets one compare them field by field.
 
 \subsection{An Enter Order built by the host}

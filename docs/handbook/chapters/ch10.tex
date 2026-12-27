@@ -239,18 +239,31 @@ The \texttt{bridge} decorator runs the blocking host driver in a thread while co
 The same mock card powers the console in mock mode (\cref{ch:software}), so a defect found in the model is found in the demo too.
 A second test in the same file sends frames in both directions on both cages and compares what was received with what was sent.
 
+\paragraph{The trading block against its card model.}
+\module{t2t\_top} is driven by the host driver, and every transaction is also given to a \module{MockT2t} in the card's cycle; every read must give the model's answer (\cref{sec:t2t-fire}).
+The risk controls' own tests compare them with the model on every cycle.
+Above that, one scenario is run twice, on \module{top\_t2t} and on the card model, and the two observations are compared whole (\file{tb/top/test\_top\_t2t\_orders.py}).
+
 \paragraph{External libraries and cross-checks.}
 The README states that the synthetic feed and the packet helpers are cross-checked with scapy and with Python models.
 The exchange simulator's book is checked against the host's book rebuilt from the published packets, level by level, after every event of a random run (\file{docs/exchange\_sim.md}).
 
+\subsection{Replaying captures}\label{sec:ver-replay}
+
+\file{tools/pcap\_replay} sends the frames of a pcap file out of an interface in the \texttt{exch} namespace, at the file's spacing, at a set rate or as fast as the port takes them, with tcpreplay when it is installed and on a raw packet socket otherwise.
+The testbenches read the same files through \file{tools/pcap\_replay/source.py}: \module{AxisSource} drives a receive port from the frames, and \texttt{pcap\_to\_beats} writes the beats that \module{sim\_wrap\_feed} replays at simulator speed.
+A pcap file has no FCS, so \sig{tuser} stays low.
+\file{test\_source.py} plays a synthetic feed's file into \module{feed\_rx} and \module{sim\_wrap\_feed}, and each decode log must equal the host software's reading.
+
 \subsection{Hardware tests}
 
-Tests that need the board live in \file{tests/hw/} and reach the card over JTAG.
+Tests that need the board live in \file{tests/hw/}.
+All but the console soak reach the card over JTAG; \file{tests/hw/console\_soak.py} drives it over PCIe (\cref{ch:software}).
 \file{tests/hw/eth\_ll.tcl} runs the link test of \cref{sec:ver-evidence}.
 \file{tests/hw/eth\_ll\_latency.tcl} resets the transceivers 20 times and measures the loop latency of every frame.
 Both are Vivado Tcl, and both read register offsets from the generated register map through a short Python call, so a register that moves in the YAML moves in the test.
 \file{tests/hw/port0\_duplex.py} (\cmd{make hw-port0-duplex}) is Python on the host register model: it runs the JTAG NIC's port~0 against the exchange daemon on the partner NIC, and \cref{ch:captures} decodes its capture.
-All three load bitstreams over JTAG only and never touch the configuration flash.
+The three JTAG tests load bitstreams over JTAG only and never touch the configuration flash.
 
 \section{Lint and the source checks}\label{sec:ver-lint}
 
@@ -317,6 +330,8 @@ CI is one GitHub Actions workflow (\file{.github/workflows/ci.yml}) with one job
 It runs in the \texttt{verilator/verilator:v5.050} container, installs Python through uv from the locked environment, and runs, in order: \cmd{make lint}, \cmd{make gen-check}, \cmd{make sim} and \cmd{make test-sw}.
 It runs on every pull request and on pushes to \texttt{main}.
 A second workflow (\file{commitlint.yml}) checks the commit-message format.
+A third (\file{nightly.yml}) runs the long replays on a self-hosted runner that holds the licensed captures: the feed decode at a million messages per port, and every capture through the decode.
+The captures never leave the runner, the job is skipped unless the repository variable \texttt{NIGHTLY\_RUNNER} is \texttt{true}, and it has no pull request trigger.
 
 CI needs no Vivado and no hardware, so it cannot check timing.
 Timing closure is therefore a separate step that the author runs and that leaves its reports in \file{build/hw/<variant>/}, described next.
@@ -357,7 +372,7 @@ The names \texttt{eth\_\allowbreak ll\_\allowbreak sync2} and \texttt{nic\_\allo
 \subsection{The NIC build script}
 
 \file{scripts/build\_nic.tcl} wraps the BSP's non-project flow.
-It assembles the source list (packages first, then each layer's modules, then the board top and the infrastructure modules the top needs), selects the transceiver IP (with or without buffer bypass) and the host IP (JTAG-to-AXI or XDMA), passes the parameters as generics, adds the shared and top-specific constraint files, and calls \texttt{bsp::build}.
+It assembles the source list (packages first, then each layer's modules, then the board top and the infrastructure modules the top needs), selects the transceiver IP (with or without buffer bypass) and the host IP (JTAG-to-AXI or XDMA), passes the parameters as generics, adds the shared and top-specific constraint files (and \file{nic\_flows.xdc} for a build with flows, since a \texttt{set\_bus\_skew} that matches nothing fails), and calls \texttt{bsp::build}.
 After the build it calls \texttt{signoff}.
 
 \begin{lstlisting}[language=tcl,caption={The build call and its sign-off (\file{scripts/build\_nic.tcl}).},label=lst:ver-buildnic]
@@ -366,7 +381,8 @@ bsp::build -top $top \
     -sources $sources \
     -xdc [concat {clk_sys clk_sfp_ref sfp_gt sfp_ctrl} $host_xdc] \
     -extra_xdc [list [file join $root constraints nic_core.xdc] \
-                     [file join $root constraints [expr {$host eq "pcie" ? "nic_pcie.xdc" : "nic.xdc"}]]] \
+                     [file join $root constraints [expr {$host eq "pcie" ? "nic_pcie.xdc" : "nic.xdc"}]] \
+                     {*}$flow_xdc] \
     -ips [list $host_ip $gt_ip] \
     -out $out
 
@@ -501,6 +517,7 @@ They fall into seven patterns, each used where its assumptions hold.
     Follower plus Gray & \module{ring\_index\_cdc} & An index the other side can advance by many steps. A follower counts one step per cycle, so the Gray crossing only sees unit steps \\
     Toggle snapshot & \module{cdc\_snapshot} & A multi-bit value that changes all the time: the traffic counters. Request and acknowledge toggles; bus skew on the held copy \\
     Toggle command & \module{cdc\_cmd} & One command and its result at a time \\
+    Bus bridge & \module{axil\_cdc} & AXI4-Lite into a clock that may stop: the trading block's window and the retransmit ring's. One transaction at a time over \module{cdc\_cmd}, with a guard that answers SLVERR while the far clock is dead \\
     Four-phase reset & \module{ring\_reset\_bridge} & Resetting both sides of a ring together \\
     \bottomrule
   \end{tabularx}
@@ -967,6 +984,8 @@ A wire-to-wire measurement over a cable self-loop, which would also include the 
 \subsection{What the evidence does not show}
 
 The two bring-up logs cover the bring-up design in loopback.
-The full NIC has run against external traffic only over JTAG, at under 1~KB/s of host traffic (about 5~ms per 32-bit register access, \cref{ch:captures}), and the PCIe design has not run in a slot (\file{docs/nic.md}, \file{README.md}).
-The tick-to-trade latency on hardware is not measured, because the trigger is not yet in the RTL.
+Over JTAG the full NIC has run against external traffic at under 1~KB/s of host traffic (about 5~ms per 32-bit register access, \cref{ch:captures}).
+Over PCIe it has run the console for an hour (\file{docs/evidence/console\_hw\_host\_rules.log}), on an image made before the retransmit ring: the log shows register map \hex{00010001}.
+The retransmit ring and the trading block have no run on the board.
+The tick-to-trade latency on hardware is not measured, because the feed trigger is not yet in the RTL.
 The simulated budget of \cref{tab:ver-limits} is therefore the only figure for it.

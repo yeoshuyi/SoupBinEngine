@@ -8,9 +8,10 @@ The card owns the connection for the few microseconds in which an order must lea
 The chapter explains how the connection changes hands, how a frame built by either side gets correct TCP numbers on the way out, and how the card decides, in a handful of clock cycles, whether to fire.
 
 A note on what exists.
-The flow table, the stamper, the host command path and the register map of the tick-to-trade block are RTL with cocotb tests.
-The trigger that watches the feed and fires hot frames is not yet RTL in this repository.
-What stands in for it is a Python model (\file{sw/hal/mock\_t2t.py}) whose constants follow a latency harness that models the decision stages register by register (\file{tb/top/test\_latency\_harness.py}).
+The flow table, the stamper, the host command path, the retransmit ring and, in the tick-to-trade block, the tables, the risk controls, the host fire, the order stream and the event log are RTL with cocotb tests.
+The feed decode is RTL too (\cref{sec:mkt-feedrtl}).
+The trigger that connects the decode to the block and fires on a feed message is not yet RTL in this repository, and the block is not in a board bitstream.
+What stands in for the trigger is a Python model (\file{sw/hal/mock\_t2t.py}) whose constants follow a latency harness that models the decision stages register by register (\file{tb/top/test\_latency\_harness.py}).
 Where this chapter gives cycle counts for the trigger, it names that source, and it says so when a number is a contract rather than a measurement.
 
 \section{What tick-to-trade means}\label{sec:t2t-meaning}
@@ -75,6 +76,7 @@ With \sig{FLOWS} at 0 the port is an ordinary NIC port and none of the modules b
 \cref{fig:t2t-orderport} shows what the parameter adds to port 0's transmit side (\file{rtl/nic/nic\_port.sv}).
 There are two frame sources in front of the MAC: the hot input, which a trigger drives, and the host's transmit ring.
 A transmit mux picks between them, a \module{flow\_stamper} sits between the mux and the MAC, and a \module{flow\_table} holds the flows' state.
+Behind the stamper a \module{retx\_ring} keeps what the card committed (\cref{sec:t2t-retx}), and on the receive side a \module{flow\_watch} looks for the end of a card-owned session (\cref{sec:t2t-risk}).
 
 \begin{figure}[tb]
 \centering
@@ -182,6 +184,8 @@ The lowest matching entry wins.
 \item \sig{st\_flow} returns a flow's state \sig{st} and its counter as the bytes that go on the wire (\sig{st\_ctr}).
 \item \sig{rd\_flow} returns a whole entry to the host command path.
 \end{itemize}
+
+Two more outputs serve logic outside the port: \sig{owned} marks the flows that are enabled and the card's, and \sig{keys} gives every flow's 4-tuple, which \module{flow\_watch} compares received segments with.
 
 \sig{ctr\_bytes} converts the stored counter to wire bytes: binary bytes as they are, ASCII digits by adding \hex{30} to digits 0--9 and \hex{41} minus 10 to digits 10--15.
 \sig{ctr\_step} advances it.
@@ -292,15 +296,16 @@ A frame cannot be identified from its headers in time to stamp the bytes that pa
 \subsection{The tag}
 
 The design solves it with a \emph{tag}.
-Every frame arrives at the stamper with four sideband signals, held on every beat: \sig{s\_hot}, \sig{s\_stamp}, \sig{s\_ctr} and \sig{s\_flow}.
+Every frame arrives at the stamper with its tag in sideband signals, held on every beat: \sig{s\_hot}, \sig{s\_stamp}, \sig{s\_ctr}, \sig{s\_flow} and \sig{s\_from0}.
 
 \begin{itemize}
-\item \sig{s\_hot} marks a hot-path frame.
-The hot path names its flow and builds the frame from a template that is already stamped, so the stamper passes it untouched.
-It only notes its start and end.
-\item \sig{s\_stamp} marks a host frame that asks to be stamped.
+\item \sig{s\_hot} marks a frame the hot path has already stamped.
+The stamper passes it untouched and only notes its start and end.
+\item \sig{s\_stamp} marks a frame that asks to be stamped, from the host ring or from the hot input (\sig{hot\_tx\_stamp}).
 \item \sig{s\_ctr} says the frame carries the app counter.
 \item \sig{s\_flow} is the flow number.
+\item \sig{s\_from0} says the frame came from the hot input.
+It changes nothing in the stamping; it passes through as \sig{m\_hot} to the taps behind the stamper.
 \end{itemize}
 
 For a host frame the tag is not in the Ethernet bytes.
@@ -320,10 +325,10 @@ Nothing on the wire shows it.
 \subsection{What the stamper does}
 
 At a frame's first beat it reads the flow's state from the table (\sig{st}, \sig{st\_ctr}) and latches it.
-If the card owns the flow and the frame is hot or stamped, it tracks the frame and raises \sig{frm\_begin}.
+If the card owns the flow and the frame is hot or asks to be stamped, it tracks the frame and raises \sig{frm\_begin}.
 Frames of flows the card does not own pass untouched and untracked.
 
-For a stamped host frame the stamper writes bytes as they pass: bytes 18--19 get the IP ID, bytes 38--41 get SEQ, bytes 42--45 get ACK, and with \sig{s\_ctr} the counter's bytes land at 54 + \sig{offset}.
+For a frame that asks to be stamped, from either source, the stamper writes bytes as they pass: bytes 18--19 get the IP ID, bytes 38--41 get SEQ, bytes 42--45 get ACK, and with \sig{s\_ctr} the counter's bytes land at 54 + \sig{offset}.
 
 \paragraph{Why the host zeroes the stamped fields.}
 The two checksums cover those bytes.
@@ -334,7 +339,7 @@ HC' = \sim\!\bigl(\sim HC + \Delta\bigr),
 \]
 where $\Delta$ is the ones'-complement sum of the 16-bit words of the new values.
 That formula is correct only if the old values were zero when $HC$ was computed.
-So the contract with the host (and with the templates of the trigger) is: leave IP ID, SEQ, ACK and the counter digits zero, and compute both checksums over the frame with those fields at zero.
+So the contract with the host (and with the templates of the trading block) is: leave IP ID, SEQ, ACK and the counter digits zero, and compute both checksums over the frame with those fields at zero.
 The stamper's function that applies it is five lines.
 
 \begin{lstlisting}[language=SystemVerilog,caption={The checksum fix (\file{rtl/l2\_flow/flow\_stamper.sv}).},label=lst:t2t-fixed]
@@ -377,11 +382,12 @@ The tightest path left is the checksum fix, the checksum word on the bus plus th
 In the current routed build with 16 flows (\file{build/hw/nic\_sync1\_byp\_flows16/timing\_summary.rpt}) the worst setup path of the transmit clock runs from port 0's mux register through the stamper into the scrambler, with a slack of \qty{0.221}{ns}.
 The same build without flows (\file{nic\_sync1\_byp}) has \qty{0.736}{ns} on that clock.
 \file{docs/flow.md} quotes \qty{86}{ps} for the 16-flow NIC, a figure from an earlier build.
+The two reports quoted here were also read before the retransmit ring and the hot path's exports were added.
 A register stage would fix it and would cost every hot frame a cycle, so the design keeps the combinational path.
 
 \subsection{Checks and poison}
 
-While a host frame passes, the stamper checks it.
+While a frame that asks to be stamped passes, the stamper checks it.
 A failing frame is \emph{poisoned}: the last beat's \sig{tuser} is raised, the MAC sends a bad FCS, and the receiver drops the frame.
 The flow does not advance.
 The checks are:
@@ -396,6 +402,9 @@ The layout is fixed (no IP or TCP options, payload from byte 54) to keep byte po
 The test (\file{tb/l2\_flow/test\_flow\_stamper.py}) drives a stamper and a real flow table through 400 frames and compares every output frame with the frame \texttt{scapy} builds from the values the card should have written.
 Each frame in the set varies one field: a stranger's 4-tuple, real IP options, an IHL of 6 on its own, a TCP data offset of 6 on its own, the wrong message type.
 It then checks that the frames that went out whole carry SEQ with no gap and tokens that only go up.
+The set also holds resends of earlier frames with neither the stamp nor the hot bit, which must pass as they are and move nothing.
+A hot frame that the card stamps must report its SEQ in one pulse, and no other frame may.
+The flow table must hear of the first and last beat of exactly the stamped and hot frames of the card's flows, so a stamper that tracks every frame of an owned flow fails the test.
 
 \subsection{Telling the table about a frame}
 
@@ -414,6 +423,16 @@ frm_ctr_used   = first ? s_ctr : ctr;
 \sig{frm\_seq\_adv} is the TCP payload length: the IPv4 total length (bytes 16--17) less the 40 bytes of the IPv4 and TCP headers, plus one if SYN or FIN (flag bits at byte 47) is set.
 The module reads the total length and flags as the bytes pass.
 A frame advances its flow only if it reached the wire whole, so \sig{m\_aborted}, the MAC's pre-emption cut, is part of the commit.
+
+\subsection{Sequence numbers for the hot path, and untagged resends}
+
+The card logs the SEQ of every order it sends, but a hot frame that asks to be stamped does not know it: the stamper writes it.
+So for a frame from the hot input that it stamps, the stamper pulses \sig{m\_seq\_valid} with \sig{m\_seq} one cycle after the frame's first beat, whether or not the frame is poisoned later.
+No other frame pulses: not the host's, not one already stamped, not one of a flow the card does not own.
+
+A frame with neither bit set passes as it is, even on a flow the card owns.
+The host uses this to resend a frame that already went out: SEQ, IP ID and token are those of the first time, the flow's state does not move, and the retransmit ring keeps no second copy.
+
 
 \section{The host's command path}\label{sec:t2t-host}
 
@@ -503,6 +522,34 @@ One command is therefore four register writes and at least three reads.
 Setting up a flow is nine such commands: \cmd{set\_up} writes local IP, remote IP, ports, SEQ, ACK, IP ID, counter, counter layout and enable.
 The cost matters over JTAG (\cref{sec:host-jtag}), and it is not on any path that matters for latency.
 
+\section{The retransmit ring}\label{sec:t2t-retx}
+
+The card runs no TCP.
+If the exchange misses a segment that the card built, the host has never held its bytes.
+So the card keeps a copy of every frame it commits on a flow it owns, if the frame takes sequence space: its own orders and the host frames it stamped, as they left the stamper, without FCS or MAC padding (\module{retx\_ring}, \file{rtl/l2\_flow/retx\_ring.sv}).
+
+\begin{itemize}
+\item The ring has 128 slots of 256 bytes in UltraRAM.
+A slot is a header word (\{hot bit 24, flow bits 19:16, length bits 15:0\}), then up to 248 bytes of frame.
+\item A frame's words are written into slot \texttt{head \% 128} as they pass.
+If it commits and advances SEQ, the header is written and \sig{head} steps; otherwise the next frame overwrites the slot.
+A pure ACK takes no sequence space and is not kept.
+\item A frame too long for a slot is counted in \reg{retx\_oversize} and not kept.
+\item It is a history, not a queue: the newest frame overwrites the oldest.
+The slot being written is never safe to read, so a reader takes at most the 127 newest.
+\item A reset of the line side abandons the frame in progress, but a frame that has ended is kept, because the table has already moved the flow's SEQ past it.
+Only the ring reset clears \sig{head} and \sig{oversize}.
+\end{itemize}
+
+The inputs are registered once, so the ring adds only flip-flop loads to the stamper's nets.
+\sig{head} steps 2 clock edges after the edge that takes a kept frame's last beat, and the read port answers 2 cycles after \sig{rd\_en}.
+The module header gives about 70 LUTs and 180 flip-flops besides the RAM.
+The host sees \reg{retx\_head} (\hex{320}) and \reg{retx\_oversize} (\hex{324}), crossed Gray-coded into the host clock, with bus-skew constraints in \file{constraints/nic\_flows.xdc}, which only a build with flows reads.
+It reads the slots through the window at \hex{140000}; while the line clock is stopped a read is answered SLVERR.
+\texttt{Nic.retx\_frames(since)} returns the frames written after the first \texttt{since}, oldest first, reads each frame from the card only once, so several connections can follow the ring, and treats a count that has gone back as a card reset.
+
+\file{tb/l2\_flow/test\_retx\_ring.py} plays the stamper's output and the table's end of frame: beats with gaps and back-pressure, frames that are kept and frames that are not (untracked, poisoned or cut, a pure ACK, too long), and compares \sig{head} and \sig{oversize} with a model of the ring on every clock edge.
+
 \section{The hand-off}\label{sec:t2t-handoff}
 
 \subsection{Who does what}
@@ -581,6 +628,8 @@ The precondition matters.
 The connection must be quiet: everything sent must be acknowledged.
 The card keeps no copy of the host's data, so it could not retransmit what the host had in flight.
 \cmd{OrderSession.hand\_off} flushes first, then calls it.
+The listing shows the writes to the card.
+The method also needs a card with a retransmit ring: it notes the ring's count before the card gets the flow, and follows the flow's frames from there.
 
 \subsection{While the card owns the flow}
 
@@ -594,6 +643,9 @@ The session reads them and updates its order table (\cref{ch:software}).
 For every segment from the exchange the host writes the new ACK into the flow (the one write the table accepts from the host), then sends its pure ACK through the card's stamp, because only the card knows SEQ.
 \item \textbf{Host orders.}
 \cmd{send\_order} builds a frame with the stamp tag and the token bytes zeroed.
+It refuses a message whose frame would be over 248 bytes, since the ring would keep no copy to resend.
+\item \textbf{Recovery.}
+Every \cmd{poll} reads the ring's new frames of the flow and resends what was lost or cut (\cref{sec:t2t-recovery}).
 \end{itemize}
 
 The token ranges separate the sources of orders so that each token's owner is known.
@@ -605,23 +657,53 @@ Those frames carry their token and are sent with \sig{s\_ctr} clear, so the card
 
 \subsection{Taking back}
 
-\cmd{TcpClient.take\_back} flips the flow with the same wait for a frame in progress and reads SEQ, IP ID, ports and counter.
+\cmd{TcpClient.take\_back} returns the next Order Token, and the client carries on from the card's SEQ and IP ID.
+It works in this order (\file{docs/flow.md}).
 
-\begin{lstlisting}[language=Python,caption={Taking the connection back (\file{sw/flow/tcp.py}).},label=lst:t2t-back]
-def take_back(self) -> int:
-    """Take the connection back from the card; returns the next Order Token."""
-    if self._flows is None or self._counter is None:
-        raise TcpError("the card doesn't own this connection")
-    back = self._flows.take_back(self._flow)
-    self.snd_nxt, self.ip_id = back.seq, back.ip_id
-    token = self._counter.decode(back.ctr)
-    self._flows, self._flow, self._counter = None, -1, None
-    return token
-\end{lstlisting}
+\begin{enumerate}
+\item It waits until the card has taken every frame it queued, and \qty{10}{ms} more, sending nothing.
+A tagged frame that reached the stamper after the flip would go out unstamped, with SEQ 0.
+If the card takes longer than a second, it raises \texttt{TcpError} and the flow stays the card's.
+\item It flips the flow back, with the same wait for a frame in progress, and reads SEQ, IP ID and counter.
+\item It reads the ring a last time.
+Every committed frame is in it, so a host frame it does not show was cut.
+\item What the card sent and the exchange has not acknowledged joins the host's own retransmission.
+\item Cut frames are sent from the host as new data.
+One that needs the card to write its token is given up.
+\end{enumerate}
 
-The client carries on from the card's SEQ and IP ID.
-It cannot resend what the card sent, because it never held those bytes.
-If the exchange did not acknowledge a frame the card sent, the repair is the card's retransmit ring (\file{docs/flow.md}).
+If step 2 or 3 finds the connection lost (a reset card, or host frames that cannot be told apart), \texttt{take\_back} raises \texttt{TcpError} and the client is \texttt{State.LOST}: it sends nothing more on the connection, not even an ACK.
+
+\subsection{Recovering from loss}\label{sec:t2t-recovery}
+
+The card keeps the frames, and the host decides what to send again.
+\module{CardSent} (\file{sw/flow/card\_sent.py}) follows one flow's frames in the ring and says which of them are due; it does no I/O.
+
+\paragraph{Lost after it went out.}
+The host takes the ring's stamped copy, puts the current ACK number in it (a peer may drop a segment whose ACK is too old), fixes the checksum and sends it untagged.
+The frame keeps its SEQ and token, so the exchange takes it once.
+After \sig{rto} without an acknowledgement everything outstanding goes again (go-back-N).
+After three duplicate ACKs the oldest goes at once, then the next on each partial ACK (NewReno).
+These are counted in \texttt{card\_retransmits}.
+
+\paragraph{Cut on the line.}
+A host frame that a hot frame cut, or that the stamper poisoned, took no SEQ and is not in the ring.
+So the client keeps every frame it sends for stamping that takes sequence space until the ring shows it.
+It was cut if a later host frame of the flow shows first, or if the card took it from the transmit ring \qty{10}{ms} ago and the ring still does not show it.
+A frame still waiting in the transmit ring is never taken for cut.
+It goes through the stamp again with a new SEQ, so it now follows whatever was sent after it.
+After three resends it is given up.
+A frame that a full transmit ring refuses is not lost: a cut frame is offered again at the next \texttt{poll}, and at a take-back the host's retransmission sends it.
+
+\paragraph{Holes.}
+Frames overwritten in the ring before the host read them leave a hole in the stream.
+This is fatal if the exchange has not acknowledged the hole within \sig{rto}, since nobody has the bytes.
+A hole may also hide host frames that did go out, which must not be sent twice.
+The pending host frames older than the next one the ring shows are taken as sent only if their lengths fill the hole exactly, no other pending frame could be the one shown, and the card sent nothing of its own there (each of its frames takes a token, so the tokens tell).
+In every other case the client raises \texttt{TcpError} and resends nothing more, as it does for good after a damaged frame in the ring.
+
+\paragraph{A card reset} takes the ring and the flow table with it.
+Every \cmd{poll} checks that the card still owns the flow, since a reset card may already have written past the ring count the host knows.
 
 \subsection{A race the hot path must avoid}
 
@@ -629,6 +711,8 @@ A hot frame is pre-stamped from the flow's state at the time it fires.
 If a host frame of the same flow is ahead of it in the mux and reaches the wire whole, it advances the flow after the hot frame was stamped, and both frames would carry the same SEQ.
 So the hot path fires on a flow only while the host has no frame of that flow queued.
 This is the normal case: once a flow is the card's, the host sends on it only through the card's stamp.
+A resend of a ring copy is the one other thing it sends, and that advances nothing.
+A hot frame that asks to be stamped, as the trading block's orders do, has no such race: it takes its numbers at the stamper, in wire order.
 The test of the whole path (\file{tb/top/test\_top\_flow.py}) keeps to it.
 
 \subsection{Tested together}
@@ -649,10 +733,20 @@ On port 1, the frames of flows 0 and 1 that arrive whole must carry SEQ without 
 The card's final state must follow from those frames.
 The number of frames of flow 0 that were cut must be at least three and no more than the number of pre-emptions.
 
+The recovery has its own tests.
+\file{sw/flow/test\_card\_resend.py} loses and cuts chosen frames between the card model and a peer (\file{sw/pktio/loss.py}, \texttt{MockNic.cut\_host}): each way of resending, the take-back, the holes, a card reset and the refusals.
+\file{sw/flow/test\_card\_sent.py} tests \module{CardSent} alone.
+\file{sw/apps/t2tsession/test\_retransmit.py} does the same between a card model with its trading block and the lab exchange: orders from the trigger and the host, heartbeats, replies and acknowledgements, a take-back with a loss outstanding, a ring overrun, and \qty{10}{\percent} random loss on the order connections.
+\file{sw/apps/t2tsession/test\_retransmit\_netns.py} runs the recovery against the exchange daemon's kernel TCP, with the card model cabled to it through a TAP; it is skipped without \texttt{SOUPBIN\_NETNS=1}.
+\file{tb/lib/t2t\_retx.py} is a shorter run of the same kind that any card can be put through.
+It loses the first copy of a fired order, of one of four fired back to back, of a host order and of the exchange's answer to a fired order, and \file{tb/top/test\_top\_t2t\_retx.py} runs it on the RTL of \module{top\_t2t}, which must see what the card model sees.
+Cuts are not part of the RTL run, since nothing on the host bus can reliably place a fire in the few cycles a host frame is on the line.
+
 \subsection{Without the card}
 
 \texttt{MockNic(flows=N)} models the order port so the client can be tested without the card (\file{sw/hal/mock\_flows.py}).
-Port 0's frames pass a Python model of the stamper with the same stamping, checksum fix, checks, poisoning and bookkeeping.
+Port 0's frames pass a Python model of the stamper with the same stamping, checksum fix, checks, poisoning and bookkeeping, and the model keeps a retransmit ring.
+Its \texttt{cut\_host} hook picks the host frames of port 0 that are cut, as a hot frame does while \reg{preempt\_en} is set.
 \file{sw/flow/test\_tcp.py} runs the client against a minimal peer on the model's other port, cabled back.
 The tests cover a connect, \qty{20}{KB} through \qty{20}{\percent} loss with SEQ wrapping, a hand-over with tokens in order, a take-back, the refusals (handing over with data in flight, sending on a flow the card owns, a short order), and an ARP timeout.
 
@@ -660,9 +754,10 @@ The tests cover a connect, \qty{20}{KB} through \qty{20}{\percent} loss with SEQ
 
 The block has its own window of the card's address map: \qty{128}{KB} at \hex{120000}, after the NIC's register window and its eight ring windows (\file{docs/t2t.md}).
 Its 512-byte register block (\file{csr/t2t.yaml}, \reg{id} \hex{54325431}, ASCII ``T2T1'') repeats through the window.
-The register file is generated RTL (\file{rtl/csr/t2t\_csr.sv}) and has a cocotb test.
-The trigger that would sit behind it is not yet in RTL.
-This section describes the block as the register map, the model and the host executor specify it.
+\Cref{fig:t2t-e2e} shows where the block sits between the feed and the order port.
+In RTL, \module{t2t\_top} (\file{rtl/l5\_t2t}) holds the registers, the tables, the risk controls, the host fire, the order emitter and the log, and its test checks it against the card model through the driver.
+The CAM's compare inputs and the rules' read port are tied off, \reg{mold\_next} reads 0, and \reg{ctrl.deadline\_margin} and \reg{flow\_mode} are only held and read back: they belong to the feed trigger, which is not built.
+What the block can do on the card today is send an order when the host asks for one (\cref{sec:t2t-fire}).
 
 \subsection{What it does}
 
@@ -671,10 +766,49 @@ When a tapped message is for an armed order book, it sends a pre-built order on 
 Market data decides \emph{whether} an order goes; it never decides what the order says.
 The order's bytes come from tables the host wrote ahead of time.
 
+\subsection{The block in RTL}\label{sec:t2t-rtl}
+
+\file{rtl/top/top\_t2t.sv} puts the block in the NIC: \module{nic\_core} with port 0 as the order port, \module{feed\_rx} on \sig{FEED\_PORT} as in \module{top\_feed}, and \module{t2t\_top} behind the window.
+The whole block runs in the line clock, so the window crosses into it through one \module{axil\_cdc}.
+\Cref{tab:t2t-rtl} lists the parts.
+
+\begin{table}[tb]
+\centering
+\caption{The modules of the trading block, with figures from their headers.}
+\label{tab:t2t-rtl}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{3cm}X>{\raggedright\arraybackslash}p{4.6cm}@{}}
+\toprule
+Module & Role & Latency and size \\
+\midrule
+\module{t2t\_tables} & the table port: CAM, rules, templates, header rows (\module{t2t\_hdr\_regs}), log read & a command takes 2 to 22 cycles; a swap also waits for the frame in flight \\
+\module{t2t\_risk} & KILL, watchdog, buckets, poison limiter, outstanding counts, credits, auto-disarm, risk gate & decision from the cycle before; 2.2k flip-flops, 6.4k LUTs at 64 entries and 16 flows \\
+\module{t2t\_fire} & the host fire: gates, \texttt{BUSY}, commit or poison & \sig{go} 1 cycle after the write; about 110 flip-flops \\
+\module{t2t\_emit} & streams the header row, then the template slot & beat 0 is valid 1 cycle after \sig{go}, then a beat a cycle; about 160 flip-flops, 260 LUTs \\
+\module{t2t\_log} & reason counters and the log ring & a record is readable 5 to 8 cycles after its event; 1.2k flip-flops, 1.1k LUTs, 3.5 block RAM tiles \\
+\module{t2t\_top} & wiring, with the register block & hot-path beat 0 is valid 4 cycles after a fire write's handshakes \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The tables of the lower layers are general parts.
+\module{obid\_cam} is the CAM (\cref{sec:t2t-trigger-steps}), and \module{lut\_banked} is a double-banked table with one \module{ram\_sdp} per bank, both in the datapath clock so that a table may sit in UltraRAM.
+
+\paragraph{Crossing into the line clock.}
+\module{axil\_cdc} (\file{rtl/l3\_infra}) takes one AXI4-Lite transaction at a time across two unrelated clocks.
+The line clock is a transceiver clock and may stop, so the bridge watches a divided copy of it from the host side.
+While the line clock is dead, an access not yet sent is answered SLVERR and never reaches the block.
+If the clock dies with an access across, that one is answered SLVERR too, and it may or may not have taken effect, possibly later.
+A reset of the line side alone resets the block but not the crossing, so \module{axil\_reset\_answer} answers SLVERR, once, for an access the reset cuts after the block took it, and holds new ones back while the reset lasts.
+In a design without the block, \module{axil\_null} answers its window with DECERR.
+
 \subsection{Tables}
 
 All tables sit behind one indirect port with a cursor: write \reg{tbl\_addr} (table, row, word) to set it, then write \reg{tbl\_wdata} or read \reg{tbl\_rdata}.
 Writes go to the \emph{shadow} bank; \reg{bank.swap} makes it the active one between feed frames, so a trigger sees the old image or the new one and never a mix.
+The bank that was live becomes the shadow and still holds its image, so host software writes a whole image before each swap.
+Credits, counters and the log are live, not banked.
+A read or write outside its table is dropped or reads 0, and sets \reg{tbl\_status.range\_error}; the register block answers by address alone, so there is no bus error.
 \cref{tab:t2t-tables} lists them.
 
 \begin{table}[tb]
@@ -758,7 +892,7 @@ Credits live beside the banks, so an entry whose rows change is disarmed before 
 An entry whose rows, credits and mode are unchanged keeps its remaining credits, so re-applying a rule set after a trade does not hand the spent credits back.
 \texttt{validate} lists every problem before anything is written: field ranges, unique names, one mode per flow, the rule count against the CAM and template slots, that each rule's flow is owned by the card with its session open, and the host-side order limits (\texttt{max\_quantity}, \texttt{max\_notional}).
 
-\subsection{A trigger, step by step}
+\subsection{A trigger, step by step}\label{sec:t2t-trigger-steps}
 
 For each message of a feed frame (\file{docs/t2t.md}), the block does the following.
 
@@ -770,6 +904,9 @@ An Order Book State (\texttt{O}) message disarms the entries armed on its book.
 \item \textbf{Tap.}
 The Order Book ID of an \texttt{A}, \texttt{E}, \texttt{C}, \texttt{D} or \texttt{P} message is compared with the active CAM.
 The lowest valid entry with that ID whose rule takes the message type is the match.
+In RTL the CAM is \module{obid\_cam}: 64 register entries that compare the ID's bytes in the cycle they arrive, so the match is known one cycle after the last byte, with no RAM read on the way.
+The message type comes first, so the entries whose rule takes it are known by then.
+The decode that feeds it exists (\cref{sec:mkt-feedrtl}) and is not yet connected.
 \item \textbf{Risk gate.}
 The first gate that applies stops the trigger (\cref{sec:t2t-risk}).
 \item \textbf{Send.}
@@ -894,19 +1031,59 @@ The harness asserts the limit, so a change that adds a register fails CI (\file{
 The order may start while the MAC is still sending a host frame.
 The MAC cuts the host frame short and the order goes out whole.
 \sig{m\_aborted} tells the stamper, which keeps the flow's SEQ where it was, so the cut frame leaves no hole.
-The exchange never sees the cut frame as a whole frame, which is why a reply to a later host order marks the earlier unanswered ones \texttt{UNSENT} (\file{docs/order\_session.md}).
-The model sends a hot frame at once and does not model the cut, so its \texttt{preemptions} stays 0 (\file{docs/t2t.md}).
+The exchange never sees the cut frame as a whole frame, so the host sends it again (\cref{sec:t2t-recovery}).
+The model sends a hot frame at once and never meets a host frame on the line; a test makes the cut with \texttt{MockNic.cut\_host} instead (\file{docs/t2t.md}).
+
+\subsection{A host fire}\label{sec:t2t-fire}
+
+Writing \reg{fire.entry} sends that entry's order now, as a trigger with no feed message behind it.
+The card can then trade on its own flows, risk-gated, before the trigger is built.
+The order is the flow's header row and the entry's template.
+\module{t2t\_emit} asks for it to be stamped with the flow's counter, so the stamper writes SEQ, ACK, IP ID and token as it does for a host frame, and poisons it if it does not belong to its flow.
+
+\begin{itemize}
+\item The risk gates and \texttt{BUSY} apply as for a trigger, with the write's cycle as fire.
+\item \texttt{RULE\_MISS} and \texttt{DEADLINE} do not apply, and neither do the feed's poisons.
+A CAM row that is not valid stops the fire as \texttt{BAD\_TEMPLATE}.
+\item It commits or is poisoned on its last beat, and counts and logs as a trigger does, with the write's cycle as its start, 0 as fire, and no message fields.
+\item A header row's length above 240 bytes is cut to 240, the frame a whole template slot fills.
+\end{itemize}
+
+The card and the model differ in time, and comparisons between them go by outcome, not by cycle.
+
+\begin{description}[leftmargin=2em,style=nextline]
+\item[Commit] The model applies it when its clock reaches the order's last beat.
+The card applies it when the NIC reports that beat taken (\sig{hot\_tx\_end}), because the stamper can still poison the frame until then.
+On a quiet line that is 2 or 3 cycles later, one more when the transmit gearbox pauses, and later still behind a host frame.
+\item[\texttt{BUSY}] It lasts until the cycle after \sig{hot\_tx\_end}, so only one order is in flight and no credit is spent twice.
+A host firing back to back can see \texttt{BUSY} on the card where the model already commits.
+\item[Gates] A fire in the cycle after \sig{hot\_tx\_end} still sees the state from before that commit, since the risk gate answers from registers.
+\item[Log] A commit's credit is read a cycle after the commit, so a host write of that entry's credit in the commit's own cycle shows in the record.
+\item[Length] Past 240 bytes, the card times \texttt{BUSY} from the cut length and the model uses the row's length.
+\end{description}
+
+A record's \texttt{tcp\_seq} is the SEQ the stamper wrote, which the NIC reports on \sig{hot\_tx\_seq}.
+
+\subsection{Checking the block against the card model}
+
+\file{tb/l5\_t2t/test\_t2t\_top.py} runs the host driver over AXI-Lite against \module{t2t\_top}, with a stub for the order port that stamps with the model's flow table.
+Every transaction the driver makes is also given to a \module{MockT2t} in the card's cycle, and every read (registers, table words, log records) must give the model's answer; the model's commit is moved to the card's \sig{hot\_tx\_end}.
+\file{tb/top/test\_top\_t2t\_orders.py} runs a host-fired order scenario (\file{tb/lib/t2t\_orders.py}) on the whole \module{top\_t2t}, with the exchange behind port 1's host rings, and compares everything it observes with the model's run of the same scenario.
+\file{tb/top/test\_top\_t2t.py} fires once through the host bus, with \sig{FEED\_PORT} 0 and 1, and scapy reads the frame on the other port as the flow's next segment with good checksums.
+Each part also has its own test in \file{tb/l5\_t2t}.
 
 \section{Risk controls}\label{sec:t2t-risk}
 
 Everything above makes sending fast.
 The card must also be safe to leave running.
 The block has controls that the host sets and the trigger cannot override.
+In RTL \module{t2t\_risk} wires them together, one module per control in \file{rtl/l3\_infra}: \module{kill\_latch}, \module{hb\_watchdog}, \module{token\_bucket}, \module{poison\_limiter}, \module{outstanding}, \module{arm\_credit}, \module{disarm\_events} and \module{risk\_gate}.
+Their tests check them against the card model.
 
 \subsection{The gates}
 
 A trigger is stopped by the first gate that applies.
-The order of the gates is the contract for the RTL's risk gate, kept in \texttt{GATES} in \file{sw/hal/mock\_t2t.py}.
+The order of the gates is the contract between the model, which keeps it in \texttt{GATES} in \file{sw/hal/mock\_t2t.py}, and \module{risk\_gate}.
 Global stops come first, then the entry's arming, the flow, the rate limits, the rules, and the line's timing.
 \cref{tab:t2t-gates} lists them in that order.
 
@@ -934,6 +1111,9 @@ Global stops come first, then the entry's arming, the flow, the rate limits, the
 \end{tabularx}
 \end{table}
 
+The card works out the gates from \texttt{KILL} to \texttt{POISON\_RATE} in the cycle before fire: \module{risk\_gate} registers every entry's first stopping gate, so at fire the answer is one lookup.
+A watchdog that expires at fire, or a token that comes at fire, is too late for that order.
+
 Every trigger, sent or stopped, writes a 64-byte record to the log ring.
 It holds the reason, the entry, the flow, the send mode, the message type, the Order Book ID, the sequence number, the start cycle, the cycles of fire, of the order's last beat and of the verdict, the price, the quantity, the SEQ the order carried and the credits left.
 The counters (\reg{count[i]}) count each reason.
@@ -949,6 +1129,7 @@ The watchdog expects a \reg{hb.kick} from the host at least every \reg{hb\_timeo
 A late kick expires the watchdog at the last kick plus the timeout.
 Every entry is disarmed, and the \texttt{WATCHDOG} gate stops triggers until the next kick.
 Writing \reg{hb\_timeout} restarts the count, so turning the watchdog on late does not expire it.
+The register therefore has a write strobe even though it is readable.
 For the same reason the controller writes only global registers whose value changes: re-applying the same watchdog with each new limit would hide a heartbeat that had stopped (\file{docs/t2tctl.md}).
 
 \subsection{Token buckets and limits}
@@ -995,6 +1176,13 @@ An end of session means the exchange is closing the connection.
 A Mold duplicate or gap disarms and logs once per message, so a replayed packet of many messages writes many records.
 The NIC tells the block when a port's lock changes, so a flap between two frames still disarms.
 
+In RTL, \module{arm\_credit} holds the credits.
+In one cycle a commit takes its credit, then the host's set or saturating add lands, then a disarm clears, so a disarm always wins.
+\module{flow\_watch} (\file{rtl/l3\_infra}) watches the order port's receive stream for \texttt{DISARM\_SESSION}: it walks the SoupBinTCP packets of a segment, up to four packet starts a beat, and reports 3 cycles after the last beat.
+It does not wait for the FCS verdict: a damaged frame that looks like a session end disarms too, which is the safe way to be wrong.
+\module{disarm\_events} takes all the events of a cycle at once, clears their entries in that cycle and writes the records one a cycle in the model's order.
+Two cycles' records can wait in its queue; a cycle that finds it full still clears its entries but loses its records.
+
 \section{From a tick to an order on the wire}\label{sec:t2t-e2e}
 
 \cref{fig:t2t-e2e} puts the pieces together for one feed frame.
@@ -1020,7 +1208,7 @@ The NIC tells the block when a port's lock changes, so a flap between two frames
 \draw[->,dashed] (host) -- (tbl);
 \draw[->,dashed] (host.north) -- ++(0,0.8) -| (cam.south);
 \end{tikzpicture}
-\caption{The data path from a feed frame to an order. Solid arrows are the hot path; dashed arrows are host writes made ahead of time.}
+\caption{The data path from a feed frame to an order, as designed. Solid arrows are the hot path; dashed arrows are host writes made ahead of time. The connection from the decode to the CAM and the gate is not yet built.}
 \label{fig:t2t-e2e}
 \end{figure}
 
@@ -1029,8 +1217,8 @@ The sequence for one trigger, in the order things happen:
 \begin{enumerate}
 \item The first beat of the feed frame leaves the receive gearbox. The tap reads the MoldUDP64 sequence number and the message's type byte and Order Book ID as their bytes pass.
 \item Three cycles after the beat holding the Order Book ID's last byte, the match register decides: CAM hit, rule row selected, every gate passed except the verdict gate.
-\item The preamble goes out one cycle later. The header row (bytes 0 to 47) and the template (bytes 48 on) are read, and the frame goes onto the transmit mux with its tag (hot, flow, counter).
-\item The stamper reads the flow's state at the first beat, passes the hot frame untouched, and raises \sig{frm\_begin}.
+\item The preamble goes out one cycle later. The header row (bytes 0 to 47) and the template (bytes 48 on) are read, and the frame goes onto the transmit mux with its tag (stamp, counter, flow).
+\item The stamper reads the flow's state at the first beat, writes SEQ, ACK, IP ID, token and checksums into the frame as it passes, and raises \sig{frm\_begin}.
 \item On the order's last beat the verdict decides. If the ingress FCS was good and the rules passed, the frame commits: SEQ advances by the payload, the IP ID by one, the counter by one. If not, the beat carries \sig{tuser}, the MAC sends a bad FCS and nothing advances.
 \end{enumerate}
 
@@ -1061,7 +1249,7 @@ Its \texttt{orders} budget is the rule's credits, and the rule re-arms when the 
 
 \section{The host executor}\label{sec:t2t-hostexec}
 
-A card without the trigger RTL, or a test that wants to run the same rules against a captured feed, uses the host executor (\file{sw/apps/t2tctl/host.py}).
+A card without the feed trigger, or a test that wants to run the same rules against a captured feed, uses the host executor (\file{sw/apps/t2tctl/host.py}).
 It runs the card model, \texttt{MockT2t}, on the feed frames the host receives.
 Its orders leave through the order sessions on the host rather than through the card's stamper.
 A poisoned order is simply not sent.
@@ -1115,6 +1303,9 @@ Trigger path, low-latency MAC & 6.0--7.0 cycles (\qty{37}{ns}--\qty{43}{ns}) & h
 Fire after trigger byte & 3 cycles & \file{t2t.md} \\
 Ingress FCS verdict & 2 cycles after the last beat & \file{t2t.md} \\
 Largest ingress frame that still commits a 171-byte order & 229 bytes with FCS & \file{latency\_budget.md} \\
+Host fire: write handshakes to beat 0 on the hot port & 4 cycles & \file{t2t\_top.sv} \\
+CAM match after the Order Book ID's last byte & 1 cycle & \file{obid\_cam.sv} \\
+Retransmit ring & 128 slots of 256 bytes, 127 readable & \file{retx\_ring.sv} \\
 Setup slack of the 16-flow NIC's transmit clock, through the stamper & \qty{0.221}{ns} & \file{timing\_summary.rpt} \\
 Token bucket per flow & one per 3,836,429 cycles, burst 8 & \file{t2t.md} \\
 \bottomrule

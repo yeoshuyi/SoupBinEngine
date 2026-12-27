@@ -4,7 +4,7 @@
 The card is meant to trade on its own, in about 20 clock cycles (some \qty{120}{ns}) from the start of a market-data frame on the wire to the start of its order (\cref{ch:t2t}).
 Everything around that decision is software: the order book the strategy reads, the rules that tell the card what to buy, the order sessions the card sends on, the exchange the card trades against, and a web console that shows the whole loop and drives it.
 This chapter describes that software.
-One fact shapes it: the flow table, the stamper and the register map of the trading block are RTL, but the trigger that fires on the feed is still a Python model (\file{sw/hal/mock\_t2t.py}) behind that register map.
+One fact shapes it: the flow table, the stamper and the trading block behind a host fire are RTL, but the trigger that fires on the feed is still a Python model (\file{sw/hal/mock\_t2t.py}), and the block is not in a board bitstream.
 The software drives the model and the RTL through the same registers, so it does not change when the trigger moves into the bitstream.
 It is Python, it lives in \file{sw/} and \file{tools/}, and it runs unchanged against three different cards: the RTL in simulation, a Python model of the card, and the board.
 
@@ -766,7 +766,7 @@ Command & Does \\
 \midrule
 \texttt{status} & The exchange's checks, the sessions, each participant (our accounts with their resting orders), the bots, the book tops and the feed. \\
 \texttt{bot}, \texttt{order}, \texttt{cancel}, \texttt{mid} & Drive the players. Rates, quantities and prices are held to the ranges the console takes and checked before the engine books an order, so the feed can always carry what is booked. \\
-\texttt{poll} & The exchange's ladders, the bots, every fill and the wire frames, each list from a cursor the caller keeps, with the cursors for the next call. A cursor that fell out of the ring says how many items it missed. \\
+\texttt{poll} & The exchange's ladders with \texttt{feed\_seq} (the last feed message they include), the bots, every fill and the wire frames, each list from a cursor the caller keeps, with the cursors for the next call. A cursor that fell out of the ring says how many items it missed. With a capture, the answer also gives the interface's name and receive CRC errors. \\
 \texttt{feed} & The feed's messages already sent, from a sequence number, a page at a time. \\
 \texttt{tap} & The TAP device's file descriptor, passed with the answer over \texttt{SCM\_RIGHTS}. \\
 \texttt{stop} & Ends the daemon. \\
@@ -931,9 +931,31 @@ They carry their token and the card sends them without stamping one.
 
 The trigger may fire at any moment, even between a host order and its frame going out, and it changes nothing for the host's tokens.
 On the card, an order takes its token only once it is sent: a send that fails never reached the card, so the token is used again.
-A host frame on the card can be cut short on the line when a hot frame takes the port.
-The order then never reaches the exchange.
-The exchange answers Enter Orders in the order of the stream, so a reply to a later host order marks the earlier unanswered ones \texttt{UNSENT}, across hand-offs too.
+On the card, a host frame can be cut short on the line when a hot frame takes the port.
+The client sends it again, so the order still reaches the exchange.
+On the host, a send that raises is still queued and retransmitted by TCP, so the order is filed all the same.
+
+\subsection{Recovering from loss}\label{sec:sw-session-loss}
+
+The session does no resending of its own: its \module{TcpClient} does (\cref{sec:t2t-recovery}, \file{docs/order\_session.md}).
+While the card owns the connection:
+
+\begin{itemize}
+\item A frame the card sent, whether the trigger's order or a host order, Cancel or heartbeat it stamped, is resent from the card's retransmit ring with the current ACK number.
+It keeps its SEQ and token, so the exchange takes it once.
+\item A host frame that a hot frame cut goes through the card's stamp again, after whatever was sent behind it.
+That matters in one case: a Cancel that went out before the order it cancels is ignored by the exchange, so the session sends the Cancel again behind the resent Enter Order.
+\item After three resends the client gives the frame up and the order is \texttt{UNSENT}: it never reached the exchange.
+The session carries on.
+\item A loss that cannot be repaired (a ring overrun, or a card reset) makes \texttt{poll()} raise \texttt{TcpError}.
+Call \texttt{take\_back()}, which then raises it too and closes the session, so that until the next login it refuses orders and sends no heartbeat.
+Then \texttt{login()} with a new \module{TcpClient}; the replay tells which orders reached the exchange.
+One that never did gets no reply and stays \texttt{SENT}, so an order still \texttt{SENT} once the replay is in is unconfirmed.
+\item A card reset also takes the card's token count, and the trigger may have used any of the hand-off's tokens.
+So \texttt{next\_token} goes past all of them: later orders take host tokens, and the session refuses another hand-off.
+\end{itemize}
+
+Several clients may share one NIC port: \module{PortShare} (\file{sw/flow/port\_share.py}) sends through the NIC and hands each client only the frames for its local port, and ARP to all.
 
 \subsection{Order state}
 
@@ -964,7 +986,8 @@ Its fills then follow as for any other order, including replies that arrive afte
 Fills are filed once per order and execution number, so a login that asks for messages already read does not count a fill twice.
 A self-trade fills both of its orders.
 
-\file{sw/apps/t2tsession/test\_session.py} covers two partitions trading through the card with unique tokens, heartbeats on the host and on the card, a cancel on the card, take-back and a new login from the same port replaying the stream, every order state, and a refused login.
+\file{sw/apps/t2tsession/test\_session.py} covers two partitions trading through the card with unique tokens, heartbeats on the host and on the card, a cancel on the card, take-back and a new login from the same port replaying the stream, every order state, a refused login, and a cut order sent again with its Cancel.
+\file{test\_retransmit.py} beside it loses and cuts chosen frames between a card with its trading block and the exchange (\cref{sec:t2t-handoff}).
 
 \section{Strategy and rules}\label{sec:sw-strategy}
 
@@ -1028,6 +1051,7 @@ It re-centres when the top of the book moves (\cref{lst:sw-lifter}).
 
 A \module{Book}'s \texttt{orders} budget is the rule's \texttt{credits}, so the card stops after sending that many orders, however often the limit moves.
 The rule re-arms when the book returns to continuous trading, which starts a new budget.
+In the console the budget of 20 orders per book also comes back every \texttt{--budget-period} seconds (60 by default, 0 to keep one budget per trading phase), and a disarm, by the card or by \texttt{DisarmAll}, holds the refills until the strategy is switched off and on again (\file{docs/console.md}).
 A book's \texttt{mode} is the rule's: \texttt{speculative} by default, or \texttt{confirmed}, which suits a busy book.
 In speculative mode a fire that fails its rule is poisoned, and the poison limiter then holds the fires that would match.
 
@@ -1079,7 +1103,7 @@ Field & Meaning \\
 \subsection{Globals and risk limits}
 
 The globals are the block's settings, plus two limits the host checks (\cref{tab:sw-globals}).
-The card's trigger enforces the first group on every fire (today the trigger model does, \cref{ch:t2t}).
+The card enforces the first group on every fire: the trading block's RTL on a host fire, and the trigger model on a feed message (\cref{ch:t2t}).
 The gates and counters are described in \cref{ch:t2t}, and the values below are the defaults of \module{Globals}.
 The card's clock is 161.13~MHz, so a cycle is about 6.2~ns.
 
@@ -1134,7 +1158,7 @@ Re-arming is always the host's job.
 \subsection{Validation and compiling}
 
 \texttt{validate(rules, card)} in \file{image.py} lists every problem, and nothing is applied while there are any.
-It checks field ranges, the globals against their register fields, unique names, one mode per flow, the rule count against the CAM and template slots, that each rule's flow is up on the card, the order limits, and, with the host book's directory, that the book exists and the quantity is in whole lots.
+It checks field ranges, the globals against their register fields, unique names, one mode per flow, no two rules for one book that take the same message type (the CAM takes the lowest entry, so the second could never fire), the rule count against the CAM and template slots, that each rule's flow is up on the card, the order limits, and, with the host book's directory, that the book exists and the quantity is in whole lots.
 \Cref{lst:sw-validate} shows the checks that guard one rule's order.
 
 \begin{lstlisting}[language=Python,caption={Order checks in \texttt{validate} (\file{sw/apps/t2tctl/image.py}).},label=lst:sw-validate]
@@ -1175,7 +1199,7 @@ Credits are then a budget per rule name, not per version of the rule.
 The same image runs in two places.
 On the block it runs over a \module{CsrBus}.
 Today that bus leads to \texttt{MockNic(t2t=True)}, whose trigger model answers at the block's register addresses.
-The same code will drive the card over PCIe or JTAG once the trigger is in the bitstream.
+The same code will drive the block over PCIe or JTAG once it is in a bitstream.
 On the host executor (\file{host.py}) it runs for a card without the trigger RTL.
 The host executor runs the card model on the feed frames the host receives and sends its orders through the order sessions on the host rather than the card's stamper.
 It is slower, but it trades the same rules with the same gates, counters and log.
@@ -1226,7 +1250,7 @@ Mode & Exchange & Card \\
 \midrule
 \texttt{mock} & The lab exchange, in process, on model time. & The \module{MockNic} card model. The rules run on its trigger (executor \texttt{model}) or on the host executor (\texttt{host}). \\
 \texttt{netns} & The exchange daemon in its network namespace, through its TAP, on the wall clock. & As in mock. \\
-\texttt{hw} & The exchange on the X520. & The card over PCIe: its trigger (executor \texttt{card}) or the host executor. The mode is declared and the runtime refuses it for now, because driving the card over PCIe from the console is not connected yet. \\
+\texttt{hw} & The exchange daemon on the partner NIC (X520), over the fibre. & The card over PCIe, with the host executor (\texttt{host}). Its own trigger (\texttt{card}) waits for the trigger RTL. \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -1237,7 +1261,7 @@ Measured hardware figures (the transceiver loop latency, and a session through t
 
 The runtime is the host heartbeat: it kicks the watchdog every \texttt{heartbeat\_ms} (100 ms) and sets the watchdog to \texttt{watchdog\_ms} (500 ms).
 A runtime that stalls stops the triggers.
-The card model's clock follows the venue's time (\file{venue.py}), so its watchdog and token buckets run in model time in mock mode and on the wall clock in netns mode.
+The card model's clock follows the venue's time (\file{venue.py}), so its watchdog and token buckets run in model time in mock mode and on the wall clock in netns and hw modes.
 
 \subsubsection{Netns mode}
 
@@ -1266,6 +1290,28 @@ So a run's token base moves on by 5000 per millisecond of the day, and its local
 \end{itemize}
 
 The strategy trades in \texttt{confirmed} mode here, since in a busy book a speculative fire that fails its rule is poisoned and the poison limiter then holds the fires that would match.
+
+\subsubsection{Hw mode}
+
+\texttt{--hw --exchange unix:PATH --executor host} trades the daemon with the real card.
+The card runs the PCIe image with flows, loaded over JTAG and bound to \texttt{vfio-pci}, and its port 0 is cabled by fibre to the partner NIC, so the daemon needs no TAP, only a capture on that interface.
+
+\begin{lstlisting}[language=bash,caption={Hw mode (\file{docs/console.md}).},label=lst:sw-hw-run]
+sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve \
+    --control /run/soupbin/exch.sock --capture ens16f0
+sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m sw.apps.console --hw \
+    --exchange unix:/run/soupbin/exch.sock --pci 0000:01:00.0 --executor host
+\end{lstlisting}
+
+The console runs as root: a guest without a virtual IOMMU binds the card in vfio no-IOMMU mode, whose group the kernel opens only for a process with \texttt{CAP\_SYS\_RAWIO}.
+The token goes through the environment, since \cmd{sudo} drops it otherwise and \cmd{ps} would show it on the command line.
+The card's receive ring fills while nothing reads it, so \reg{rx\_drops} counts every frame received between the image load and the console's start.
+There is no cable model, so the capture has no cable rows, and the daemon's \texttt{wire} rows are the record of the fibre.
+
+\file{tests/hw/console\_soak.py} serves the console in hw mode and checks it over a run.
+\file{docs/evidence/console\_hw\_host\_rules.log} is an hour of it: 558 orders, 557 fills and 558 commits with unique tokens and no throttle breach, 98\,932 book comparisons with no mismatch, and no frame dropped at the card after the start.
+The runtime kicks the card's \qty{500}{ms} watchdog between steps, so a step that stalls that long disarms every rule; the console logs any step past a quarter of it, with where the time went.
+Heavy jobs on the machine were running during the one stall seen, so keep them off during a soak.
 
 \subsection{One owner thread}
 
@@ -1514,6 +1560,13 @@ A poisoned fire keeps its flow's SEQ for the next, so only committed fires are j
         self._waiting = still
 \end{lstlisting}
 
+With the host executor the trigger is the card model running on the host, so the log's cycle figures are its predictions, not measurements.
+
+The view also times each order the host executor sends, on the exchange's side of the wire.
+The daemon stamps the feed packet leaving the partner NIC and the order arriving back on it with the kernel's clock, matched by the packet's MoldUDP64 sequence number and the order's token.
+The host stamps the two points between with the same clock, which splits the total into three legs: feed to host, the host's decision, and the order back to the wire.
+These are software timestamps, taken where the kernel sees the frame, not on the fibre.
+
 \subsection{The capture view}
 
 \file{capture.py} decodes every frame the runtime sees, from up to three sources.
@@ -1706,7 +1759,7 @@ Exchange & lab, userspace stack & daemon on kernel sockets & the daemon on the X
 Cable & \module{Cable}, in process & \module{Cable} with a TAP & SFP cable \\
 Clock & model time, 1 ms steps & wall clock & wall clock \\
 Needs root & no & yes, for the namespace & yes, for the namespace \\
-Timing numbers & modelled & the cable's, on the wall clock & the wire capture's (no trigger in the bitstream yet) \\
+Timing numbers & modelled & the cable's, on the wall clock & the daemon's kernel timestamps (no trigger in the bitstream yet) \\
 \bottomrule
 \end{tabularx}
 \end{table}

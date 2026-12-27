@@ -46,10 +46,12 @@ def process(text: str) -> str:
     lines = []
     for ln in text.splitlines():
         if ln.startswith("@@LST|"):
-            lines.append(listing(ln))
+            lines.append(fix_us(listing(ln)))
+        elif ln.startswith("@@RAW|"):
+            lines.append(ln.removeprefix("@@RAW|"))  # no break points added to its names
         else:
-            lines.append(ln)
-    return fix_us("\n".join(lines) + "\n")
+            lines.append(fix_us(ln))
+    return "\n".join(lines) + "\n"
 
 
 for f in (here / "figsrc").glob("*.tex"):

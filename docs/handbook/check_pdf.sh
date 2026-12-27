@@ -3,8 +3,10 @@
 # book and compares the text of each page, ./check_pdf.sh --update copies the fresh build over it.
 # Text is compared, not bytes: two builds of the same sources differ in their timestamps and IDs.
 # BUILD=0 skips the build and compares an existing build/main.pdf (CI builds it in its own step).
+# Either way, check_generated.sh first checks the generated chapters against their generators.
 set -euo pipefail
 cd "$(dirname "$0")"
+./check_generated.sh
 if [[ "${BUILD:-1}" != 0 ]]; then
     ./build.sh
 fi

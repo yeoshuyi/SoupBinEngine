@@ -1,12 +1,13 @@
-# Rebuilds the handbook when it changes and checks that the committed main.pdf matches the build.
-# The fresh PDF is uploaded either way, so a stale copy can be replaced with it.
+# Rebuilds the handbook when it or a source it is generated from changes, and checks that the
+# generated chapters and the committed main.pdf are current. The fresh PDF is uploaded either way,
+# so a stale copy can be replaced with it.
 name: handbook
 on:
   pull_request:
-    paths: ["docs/handbook/**", ".github/workflows/handbook.yml"]
+    paths: ["docs/handbook/**", "csr/**", "rtl/**", "sw/proto/**", ".github/workflows/handbook.yml"]
   push:
     branches: [main]
-    paths: ["docs/handbook/**", ".github/workflows/handbook.yml"]
+    paths: ["docs/handbook/**", "csr/**", "rtl/**", "sw/proto/**", ".github/workflows/handbook.yml"]
 permissions:
   contents: read
 concurrency:
@@ -30,7 +31,7 @@ jobs:
         working-directory: docs/handbook
         run: |
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends poppler-utils >/dev/null
+          apt-get install -y -qq --no-install-recommends poppler-utils python3-yaml >/dev/null
           if [ ! -f main.pdf ]; then
             echo "main.pdf is not committed yet; nothing to compare"
             exit 0

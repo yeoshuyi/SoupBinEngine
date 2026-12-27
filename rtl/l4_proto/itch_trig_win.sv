@@ -28,9 +28,10 @@
 //              add to these figures.
 // Order      : compares come one a cycle at most, in message order. With p and q the frame offsets
 //              of two neighbouring messages' type bytes, a message's compare comes q//8 - p//8
-//              cycles, at least 1, after the one before it: exactly that without gaps behind a
-//              later A, E, C, D or O, one more behind a packet's first message where that one
-//              was compared early (an O, or any on lane 4), fewer behind a P (its ID is far in).
+//              cycles, at least 1, after the one before it. Without gaps it is exactly that
+//              between two of A, E, C, D and O; more when the later one is a P (its ID is far
+//              in) or the earlier one is a packet's first message compared early (an O, or any
+//              on lane 4); fewer when the earlier one is a P, which compares late.
 //              With gaps it is still at least 1. A short O's compare can so be one cycle before
 //              the next message's; obid_cam's match pulses one cycle after each compare, so
 //              the O's match can share a cycle with the next message's compare.

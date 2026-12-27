@@ -59,4 +59,4 @@ async def the_card_recovers_what_the_model_recovers(dut: Any) -> None:
 
 
 def test_top_t2t_retx() -> None:
-    simulate("top_t2t", __file__, {"FLOWS": 2})
+    simulate("top_t2t", __file__, {"FLOWS": 2}, tag="retx")  # apart from the orders test's build

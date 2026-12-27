@@ -59,9 +59,9 @@ A field tap can therefore latch a field by its offset in the message, at any ali
 extra cycle.
 
 **Lengths that land close together.** Even an empty record takes `LEN_W` bytes for its length.
-The framer can therefore announce up to `ceil(8/LEN_W)` records per 8-byte beat (four for MoldUDP64),
-including one whose length began in the previous beat. Only a record that runs past the payload
-sets `error`. Framing stops and `error` stays high for the rest of that frame.
+The framer can therefore announce up to `ceil(8/LEN_W)` records per 8-byte beat (four for
+MoldUDP64), including one whose length began in the previous beat. Only a record that runs past
+the payload sets `error`. Framing stops and `error` stays high for the rest of that frame.
 
 **Timing.** The framer tracks the next length and the payload end relative to the next beat,
 along with the next record index and the index and byte offset of any message still in progress.

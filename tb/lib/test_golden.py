@@ -226,12 +226,22 @@ def check_bookkeeping(result: golden.Result) -> None:
     assert len(result.records) == len(result.decisions) + len(result.events)
 
 
+def check_slacks(result: golden.Result) -> None:
+    """Each slack agrees with the reason: a wrong slack would mislead the RTL comparison."""
+    for d in result.decisions:
+        if d.busy_slack is not None:
+            assert (d.reason is Reason.BUSY) == (d.busy_slack <= 0), d
+        if d.deadline_slack is not None and d.reason is not Reason.BUSY:
+            assert (d.reason is Reason.DEADLINE) == (d.deadline_slack < 0), d
+
+
 @pytest.mark.parametrize("name", list(SPECS))
 def test_scenario(name: str) -> None:
     scenario, result = scenario_run(name)
     check_expectations(scenario, result)
     check_orders(scenario.image, result)
     check_bookkeeping(result)
+    check_slacks(result)
 
 
 def test_an_unknown_expectation_is_not_silently_passed() -> None:

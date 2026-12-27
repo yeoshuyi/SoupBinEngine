@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 from collections import Counter
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -23,9 +24,13 @@ from tb.lib import golden
 from tb.lib.csum import checksum
 from tb.lib.golden import Decision, Outcome, TableImage
 from tb.lib.golden_scenarios import NoCapture, Scenario, build, frame, message, specs
+from tools.synth_titan_feed import feed as synth
 
 SPECS = {s["name"]: s for s in specs()}
-TAKES_NO_SEQUENCE = {Outcome.POISON, Outcome.SUPPRESS}
+EXPECTATIONS = {
+    "reasons", "msgs", "events", "credits", "host_frames_bad", "at_most_credits", "rule_split",
+    "packed", "disarmed_from_disruption",
+}  # fmt: skip
 
 
 @cache
@@ -54,7 +59,8 @@ def check_orders(image: TableImage, result: golden.Result) -> None:
         rule = image.rules.rules[d.entry]
         flow = state[rule.flow]
         assert d.order is not None
-        assert d.fcs_bad == (d.outcome is Outcome.POISON)
+        # the wire's FCS and the log's reason agree
+        assert (d.outcome is Outcome.COMMIT) == (d.reason is Reason.COMMITTED)
         assert checksum(d.order[14:34]) == 0
         segment = parse_segment(d.order)  # checks the TCP checksum
         profile = image.profile()
@@ -89,15 +95,16 @@ def _after_host_frame(state: dict[int, list[int]], sent: golden.HostFrame) -> No
     state[flow][1] += 1
 
 
-def add_orders(scenario: Scenario) -> tuple[list[tuple[int, bytes]], int | None]:
+def add_orders(scenario: Scenario) -> tuple[list[tuple[int, bytes]], int | None, int]:
     """From the synthetic feed alone: the Add Orders on the first rule's book that the card sees
-    for the first time, and the sequence number from which a lost, repeated or late packet
-    leaves it disarmed (None for a clean feed)."""
+    for the first time, the sequence number from which a lost, repeated or late packet leaves it
+    disarmed (None for a clean feed), and how many messages it sees again."""
     assert scenario.feed is not None
     book = scenario.image.rules.rules[0].order_book_id
     seen: list[tuple[int, bytes]] = []
     expected: int | None = None
     disrupted: int | None = None
+    replayed = 0
     for _, packet in scenario.feed.sent:
         if not packet.messages:
             continue
@@ -108,12 +115,14 @@ def add_orders(scenario: Scenario) -> tuple[list[tuple[int, bytes]], int | None]
                 if m[:1] == b"A" and itch.decode(m).number("order_book_id") == book:
                     seen.append((packet.sequence + i, m))
             expected = packet.next_sequence
-    return seen, disrupted
+        else:
+            replayed += len(packet.messages)
+    return seen, disrupted, replayed
 
 
 def check_synthetic(scenario: Scenario, result: golden.Result) -> None:
     expect = scenario.expect
-    seen, disrupted = add_orders(scenario)
+    seen, disrupted, _ = add_orders(scenario)
     decided = {d.msg[0]: d.reason for d in result.decisions if d.msg}
     assert len(result.decisions) == len(seen) > 10
     if "rule_split" in expect:
@@ -134,42 +143,65 @@ def check_synthetic(scenario: Scenario, result: golden.Result) -> None:
 
 
 def check_packed(scenario: Scenario, result: golden.Result, seen: list[tuple[int, bytes]]) -> None:
-    """Back to back and as packed: DEADLINE is for a message whose frame goes on, after its Order
-    Book ID, for about as long as an order takes to send or longer."""
+    """Every outcome of the packed feed from the timing table of docs/t2t.md alone: frames back to
+    back, fire 3 cycles after the Order Book ID's last byte, the order's last beat and the FCS
+    verdict counted from the frame's first."""
     assert scenario.feed is not None
-    order = next(d.order for d in result.decisions if d.order is not None)
-    tails: dict[int, int] = {}  # by sequence: bytes of the packet after the Order Book ID
-    opening = 0  # the first sequence number after the opening states' packet
+    margin = scenario.image.rules.globals.deadline_margin
+    length = next(len(d.order) for d in result.decisions if d.order is not None)
+    triggers = dict(seen)
+    want: dict[int, Reason] = {}
+    armed = False
+    sof, busy_until = 0, -1
     for _, packet in scenario.feed.sent:
-        data = packet.encode()
+        size = len(frame(packet, scenario.image.feed).data)
+        verdict = (size + 4 - 1) // 8 + 2
+        at = 14 + 20 + 8 + 20  # the first message block
         for i, m in enumerate(packet.messages):
-            end = data.index(m) + 17  # an Add Order's Order Book ID ends 17 bytes in
-            tails[packet.sequence + i] = len(data) - end
-            if m[:1] == b"O":
-                opening = packet.next_sequence
-    decided = {d.msg[0]: d.reason for d in result.decisions if d.msg}
-    assert set(decided) == {seq for seq, _ in seen}
-    for seq, reason in decided.items():
-        if seq < opening:
-            assert reason is Reason.NO_CREDIT
-        elif reason is Reason.DEADLINE:
-            assert tails[seq] > len(order) - 24, seq
-        elif reason is Reason.COMMITTED:
-            assert tails[seq] < len(order) + 24, seq
-        else:
-            assert reason is Reason.BUSY, seq
-    after = {r for s, r in decided.items() if s >= opening}
-    assert after == {Reason.COMMITTED, Reason.BUSY, Reason.DEADLINE}
+            seq = packet.sequence + i
+            fire = (at + 2 + 17 - 1) // 8 + 3
+            order_end = fire + 1 + (8 + length + 4 - 1) // 8
+            at += 2 + len(m)
+            if seq not in triggers:
+                continue
+            if not armed:
+                want[seq] = Reason.NO_CREDIT
+            elif sof + fire <= busy_until:
+                want[seq] = Reason.BUSY
+            elif verdict + margin > order_end:
+                want[seq] = Reason.DEADLINE
+            else:
+                want[seq], busy_until = Reason.COMMITTED, sof + order_end
+        armed = armed or any(m[:1] == b"O" for m in packet.messages)
+        sof += -(-(size + 8 + 4 + 12) // 8)  # preamble, FCS and the gap between frames
+    assert {d.msg[0]: d.reason for d in result.decisions if d.msg} == want
+    assert set(want.values()) == {
+        Reason.NO_CREDIT,
+        Reason.COMMITTED,
+        Reason.BUSY,
+        Reason.DEADLINE,
+    }
+
+
+def check_events(scenario: Scenario, result: golden.Result) -> None:
+    """The disarm records by reason; `replayed` stands for the synthetic feed's messages seen
+    again."""
+    want = dict(scenario.expect["events"])
+    for reason, count in want.items():
+        if count == "replayed":
+            want[reason] = add_orders(scenario)[2]
+    assert Counter(e.reason.name for e in result.events) == want
 
 
 def check_expectations(scenario: Scenario, result: golden.Result) -> None:
     expect = scenario.expect
+    assert set(expect) <= EXPECTATIONS
     if "reasons" in expect:
         assert [d.reason.name for d in result.decisions] == expect["reasons"]
     if "msgs" in expect:
         assert [list(d.msg) if d.msg else None for d in result.decisions] == expect["msgs"]
     if "events" in expect:
-        assert list(dict.fromkeys(e.reason.name for e in result.events)) == expect["events"]
+        check_events(scenario, result)
     if "credits" in expect:
         assert result.credits == expect["credits"]
     if "host_frames_bad" in expect:
@@ -200,6 +232,35 @@ def test_scenario(name: str) -> None:
     check_expectations(scenario, result)
     check_orders(scenario.image, result)
     check_bookkeeping(result)
+
+
+def test_an_unknown_expectation_is_not_silently_passed() -> None:
+    scenario, result = scenario_run("kill_switch")
+    with pytest.raises(AssertionError):
+        check_expectations(replace(scenario, expect={"reason": []}), result)
+
+
+def test_a_capture_scenario_runs_on_a_capture(tmp_path: Path) -> None:
+    built = synth.build(synth.Config(seed=5, events=3000, instruments=4))
+    records = [
+        pcap.Record(i * 1000, frame(p, golden.FeedImage()).data)
+        for i, p in enumerate(built.packets)
+    ]
+    pcap.write(tmp_path / "day.pcap", records)
+    scenario = build(SPECS["capture_day"], tmp_path)
+    result = golden.run(scenario.image, scenario.stream)
+    check_expectations(scenario, result)
+    check_orders(scenario.image, result)
+    check_bookkeeping(result)
+    assert {d.entry for d in result.decisions if d.outcome is Outcome.COMMIT} == {0, 1}
+
+
+def test_a_capture_scenario_without_a_capture_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TESTDATA_DIR", str(tmp_path))
+    with pytest.raises(pytest.skip.Exception):
+        scenario_run.__wrapped__("capture_day")
 
 
 def test_every_scenario_names_its_tier_and_is_listed_once() -> None:
@@ -253,6 +314,7 @@ def test_an_image_loads_from_yaml_and_reaches_the_card(tmp_path: Path) -> None:
         {"flows": [{"flow": 0, "sequence": 1}]},
         {"flows": [{"flow": "0"}]},
         {"feed": {"port": 0, "group": 1}},
+        {"preempt": "false"},
     ],
 )
 def test_a_misspelt_image_is_refused(bad: dict[str, Any]) -> None:
@@ -279,6 +341,46 @@ def test_decisions_name_their_message_and_carry_the_frame_sent() -> None:
     assert committed.order is not None and fired.order is not None
     assert parse_segment(fired.order).seq == 5 + len(parse_segment(committed.order).payload)
     check_orders(image, result)
+
+
+def test_decisions_give_their_distance_from_the_timing_boundaries() -> None:
+    image = TableImage.from_dict(IMAGE)  # confirmed, deadline_margin 3
+    add = message("add", {})
+    one = frame(Packet("S", 1, (add, add)), image.feed)
+    result = golden.run(image, [one, golden.Wait(100), golden.Fire(0)])
+    busy, committed, fired = result.decisions
+    assert committed.order is not None
+    send = 1 + (8 + len(committed.order) + 4 - 1) // 8  # fire to the order's last beat
+    verdict = (len(one.data) + 4 - 1) // 8 + 2
+    price_at = 14 + 20 + 8 + 20 + 2 + 30 + 4 - 1  # the last byte of the first price
+    first, second = (price_at // 8 + 3, (price_at + 2 + len(add)) // 8 + 3)
+    assert (committed.busy_slack, committed.deadline_slack) == (None, first + send - verdict - 3)
+    assert busy.reason is Reason.BUSY
+    assert (busy.busy_slack, busy.deadline_slack) == (
+        second - (first + send),
+        second + send - verdict - 3,
+    )
+    line = -(-(len(one.data) + 24) // 8)
+    assert (fired.busy_slack, fired.deadline_slack) == (line + 100 - (first + send), None)
+
+
+def test_a_stop_before_the_line_gates_has_no_distance() -> None:
+    result = golden.run(TableImage.from_dict(IMAGE), [golden.Kill(), golden.Fire(0)])
+    (stopped,) = result.decisions
+    assert (stopped.busy_slack, stopped.deadline_slack) == (None, None)
+
+
+def test_a_host_frame_is_cut_only_when_the_image_allows_it() -> None:
+    with pytest.raises(golden.GoldenError, match="preempt"):
+        golden.run(TableImage.from_dict(IMAGE), [golden.HostSend(0, cut=True)])
+
+
+def test_a_hot_frame_missed_on_the_wire_is_caught() -> None:
+    session = golden._Run(TableImage.from_dict(IMAGE))
+    session.step(golden.Fire(0))
+    session.hot.clear()
+    with pytest.raises(AssertionError, match="missed"):
+        session.finish()
 
 
 def test_records_outlast_the_log_ring() -> None:

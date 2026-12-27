@@ -79,12 +79,15 @@ class TableImage:
         unknown = set(data) - {"flows", "rules", "globals", "feed", "preempt"}
         if unknown:
             raise GoldenError(f"image: unknown keys {', '.join(sorted(unknown))}")
+        preempt = data.get("preempt", False)
+        if type(preempt) is not bool:
+            raise GoldenError(f"image: preempt must be true or false, not {preempt!r}")
         rules = {k: data[k] for k in ("rules", "globals") if k in data}
         return cls(
             flows=tuple(_strict(FlowImage, f) for f in data.get("flows", ())),
             rules=RuleSet.from_dict(rules),
             feed=_strict(FeedImage, data.get("feed", {})),
-            preempt=bool(data.get("preempt", False)),
+            preempt=preempt,
         )
 
     def profile(self) -> Profile:
@@ -254,6 +257,11 @@ class Decision:
     outcome: Outcome
     reason: Reason
     order: bytes | None  # the frame on the wire, without the FCS; None when suppressed
+    # Cycles to the two timing boundaries, for a trigger that got as far as them (else None).
+    # From the previous hot order's last beat to this fire: BUSY at 0 or below.
+    busy_slack: int | None = None
+    # From the last cycle the FCS verdict may come in to the one it does: DEADLINE below 0.
+    deadline_slack: int | None = None
 
     @property
     def fcs_bad(self) -> bool:
@@ -285,10 +293,18 @@ class _Run:
         self.nic = Nic(self.card)
         self.hot: list[SentFrame] = []
         self.host: list[HostFrame] = []
-        self.log: list[tuple[LogRecord, int | None]] = []
+        # each record, the hot frame it is the outcome of, and the hot frames sent before it
+        self.log: list[tuple[LogRecord, int | None, int]] = []
+        self.ends: list[int] = []  # each hot frame's last beat, by send number
         self.first_seq: dict[int, int] = {}  # by a feed frame's start cycle: its packet's sequence
         assert self.card.t2t is not None
-        self.card.t2t.observer = lambda record, sent: self.log.append((record, sent))
+        self.block = self.card.t2t
+        self.block.observer = self._observe
+
+    def _observe(self, record: LogRecord, sent: int | None) -> None:
+        # a stop is logged as it happens; a sent order's record comes on its last beat
+        before = self.block.sends if sent is None else sent
+        self.log.append((record, sent, before))
 
     def step(self, event: Event) -> None:
         match event:
@@ -339,30 +355,49 @@ class _Run:
         )  # fmt: skip
 
     def _host_send(self, event: HostSend) -> None:
+        if event.cut and not self.image.preempt:
+            raise GoldenError("a host frame can only be cut with preempt set in the image")
         frame = _to_exchange(self.image.profile(), event.flow, PSH | ACK, HOST_PAYLOAD)
         self.card.cut_host = lambda _: event.cut
         self.nic.send(ORDER_PORT, [frame], tags=[FlowTag(event.flow, False)])
         sent = self.card.wire[ORDER_PORT].pop()
         self.host.append(HostFrame(sent.data, sent.poison, len(self.hot)))
 
-    def _decision(self, record: LogRecord, sent: int | None) -> Decision:
+    def _slacks(
+        self, record: LogRecord, sent: int | None, before: int
+    ) -> tuple[int | None, int | None]:
+        if sent is None and record.reason not in (Reason.BUSY, Reason.DEADLINE):
+            return None, None
+        fire = record.sof + record.fire
+        busy = fire - self.ends[before - 1] if before else None
+        if not record.msg_type:  # a host fire has no deadline
+            return busy, None
+        margin = self.image.rules.globals.deadline_margin
+        return busy, record.order_end - record.verdict - margin
+
+    def _decision(self, record: LogRecord, sent: int | None, before: int) -> Decision:
         msg = None
         if record.msg_type:  # a host fire has none
             msg = (record.sequence, record.sequence - self.first_seq[record.sof])
-        if sent is None:
-            return Decision(msg, record.entry, Outcome.SUPPRESS, record.reason, None)
-        outcome = Outcome.POISON if self.hot[sent].poison else Outcome.COMMIT
-        return Decision(msg, record.entry, outcome, record.reason, self.hot[sent].data)
+        outcome, order = Outcome.SUPPRESS, None
+        if sent is not None:
+            outcome = Outcome.POISON if self.hot[sent].poison else Outcome.COMMIT
+            order = self.hot[sent].data
+        slacks = self._slacks(record, sent, before)
+        return Decision(msg, record.entry, outcome, record.reason, order, *slacks)
 
     def finish(self) -> Result:
         self.card.cycles += SETTLE
         counters = self.t2t.counters()  # the read brings the last orders to their last beats
+        assert len(self.hot) == self.block.sends, "a hot frame was missed on the wire"
+        sends = sorted((sent, r.sof + r.order_end) for r, sent, _ in self.log if sent is not None)
+        self.ends = [end for _, end in sends]
         credits = [self.t2t.credit(i) for i in range(len(self.image.rules.rules))]
         # only a trigger or a host fire has an order's last beat; a disarm event has none
         return Result(
-            decisions=[self._decision(r, sent) for r, sent in self.log if r.order_end],
-            records=[r for r, _ in self.log],
-            events=[r for r, _ in self.log if not r.order_end],
+            decisions=[self._decision(*entry) for entry in self.log if entry[0].order_end],
+            records=[r for r, _, _ in self.log],
+            events=[r for r, _, _ in self.log if not r.order_end],
             counters=counters,
             credits=credits,
             host_frames=self.host,

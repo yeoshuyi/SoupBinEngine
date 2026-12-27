@@ -109,11 +109,42 @@ scenarios:
       reasons: [POISON_FCS, COMMITTED]
       credits: [4]
 
-  # A verdict that must beat the last beat by 200 cycles never does: speculative and confirmed
-  # alike stop before sending.
-  - name: deadline
+  # The deadline at its boundary, from the timing table of docs/t2t.md. One Add Order makes a
+  # 109-byte frame: the verdict comes at beat(109 + 4 - 1) + 2 = 16. Its Order Book ID ends at byte
+  # 80 (fire at beat(80) + 3 = 13) and its price at byte 97 (confirmed: fire at 15). The 171-byte
+  # order's last beat is fire + 1 + beat(8 + 171 + 4 - 1) = fire + 23. So speculative mode has 20
+  # cycles to spare and confirmed mode 22: that margin is met, and one more cycle is not.
+  - name: deadline_in_time
     tier: T0
-    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 200}, rules: [*book7]}
+    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 20}, rules: [*book7]}
+    stream:
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED]
+  - name: deadline_one_cycle_late
+    tier: T0
+    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 21}, rules: [*book7]}
+    stream:
+      - {add: {}}
+    expect:
+      reasons: [DEADLINE]
+      credits: [5]
+  - name: deadline_confirmed_in_time
+    tier: T0
+    image:
+      flows: [*flow0]
+      globals: {arm_all: true, deadline_margin: 22}
+      rules: [{<<: *book7, mode: confirmed}]
+    stream:
+      - {add: {}}
+    expect:
+      reasons: [COMMITTED]
+  - name: deadline_confirmed_one_cycle_late
+    tier: T0
+    image:
+      flows: [*flow0]
+      globals: {arm_all: true, deadline_margin: 23}
+      rules: [{<<: *book7, mode: confirmed}]
     stream:
       - {add: {}}
     expect:
@@ -148,7 +179,7 @@ scenarios:
       - {add: {}}
     expect:
       reasons: [COMMITTED, NO_CREDIT, NO_CREDIT, COMMITTED]
-      events: [MOLD_GAP]
+      events: {MOLD_GAP: 1}
 
   # A heartbeat ahead of the expected number is a gap too.
   - name: disarm_heartbeat_gap
@@ -160,7 +191,7 @@ scenarios:
       - {add: {}}
     expect:
       reasons: [COMMITTED, NO_CREDIT]
-      events: [MOLD_GAP]
+      events: {MOLD_GAP: 1}
 
   # A replayed message is not a trigger, and it disarms.
   - name: disarm_mold_duplicate
@@ -173,7 +204,7 @@ scenarios:
     expect:
       reasons: [COMMITTED, NO_CREDIT]
       msgs: [[1, 0], [2, 0]]
-      events: [MOLD_DUPLICATE]
+      events: {MOLD_DUPLICATE: 1}
 
   # An Order Book State message for book 7 disarms book 7's entry only.
   - name: disarm_order_book_state
@@ -187,7 +218,7 @@ scenarios:
       - {add: {order_book_id: 8}}
     expect:
       reasons: [COMMITTED, COMMITTED, NO_CREDIT, COMMITTED]
-      events: [DISARM_STATE]
+      events: {DISARM_STATE: 1}
       credits: [0, 3]
 
   # The exchange ends flow 0's session, three ways: flow 0's entry disarms, flow 1's does not.
@@ -200,7 +231,7 @@ scenarios:
       - {add: {order_book_id: 8}}
     expect: &flow0_disarmed
       reasons: [NO_CREDIT, COMMITTED]
-      events: [DISARM_SESSION]
+      events: {DISARM_SESSION: 1}
       credits: [0, 4]
   - name: disarm_session_fin
     tier: T0
@@ -235,7 +266,7 @@ scenarios:
       - {add: {}}
     expect:
       reasons: [COMMITTED, WATCHDOG, WATCHDOG, COMMITTED]
-      events: [WATCHDOG]
+      events: {WATCHDOG: 1}
 
   # The feed port is the port whose lock is lost, so the frame sent meanwhile is never seen (it
   # carries an old number, so that its loss is not also a gap). Disarmed until armed again.
@@ -252,7 +283,7 @@ scenarios:
       - {add: {}}
     expect:
       reasons: [COMMITTED, NO_CREDIT, COMMITTED]
-      events: [DISARM_LINK]
+      events: {DISARM_LINK: 1}
 
   # Three credits, five triggers.
   - name: credits_run_out
@@ -376,6 +407,30 @@ scenarios:
       reasons: [BUSY, COMMITTED]
       msgs: [null, null]
 
+  # BUSY at its boundary. A host fire's order has its last beat 23 cycles after the write (as
+  # above): a fire in that cycle is BUSY, logged after the commit of that beat, and a fire one
+  # cycle later goes.
+  - name: host_fire_on_the_last_beat
+    tier: T0
+    image: *one_book
+    stream:
+      - {fire: 0}
+      - {wait: 23}
+      - {fire: 0}
+    expect:
+      reasons: [COMMITTED, BUSY]
+      credits: [4]
+  - name: host_fire_after_the_last_beat
+    tier: T0
+    image: *one_book
+    stream:
+      - {fire: 0}
+      - {wait: 24}
+      - {fire: 0}
+    expect:
+      reasons: [COMMITTED, COMMITTED]
+      credits: [3]
+
   # Synthetic market, one message a frame, 100 idle cycles apart, armed once the session's
   # opening states are past. Each Add Order on the book commits if it is a sell, and otherwise
   # is poisoned (speculative) or not sent (confirmed).
@@ -404,7 +459,7 @@ scenarios:
             spacing: 100}
     expect:
       rule_split: POISON_RULE
-      events: [DISARM_STATE]
+      events: {DISARM_STATE: 1}
 
   # Packets as the feed packs them, back to back. The opening packet's Add Orders come before the
   # arm (NO_CREDIT). After it, one that meets an order still going out is BUSY, one with more of
@@ -429,7 +484,7 @@ scenarios:
     synth: {seed: 3, events: 600, instruments: 2, gaps: 1, one_per_frame: true, spacing: 100}
     expect:
       disarmed_from_disruption: true
-      events: [DISARM_STATE, MOLD_GAP]
+      events: {DISARM_STATE: 1, MOLD_GAP: 1}
   - name: synth_duplicate
     tier: T0
     image: *any_side
@@ -437,7 +492,7 @@ scenarios:
             spacing: 100}
     expect:
       disarmed_from_disruption: true
-      events: [DISARM_STATE, MOLD_DUPLICATE]
+      events: {DISARM_STATE: 1, MOLD_DUPLICATE: replayed}  # one record a message seen again
   - name: synth_reorder
     tier: T0
     image: *any_side
@@ -445,7 +500,8 @@ scenarios:
             spacing: 100}
     expect:
       disarmed_from_disruption: true
-      events: [DISARM_STATE, MOLD_GAP, MOLD_DUPLICATE]  # the early packet, then the late one
+      # the early packet is a gap; each message of the late one is then a duplicate
+      events: {DISARM_STATE: 1, MOLD_GAP: 1, MOLD_DUPLICATE: replayed}
 
   # A captured day from TESTDATA_DIR (skipped without one): the two busiest books its directory
   # lists, three credits each, armed after the first `arm_after` frames. Only what must hold for

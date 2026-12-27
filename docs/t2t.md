@@ -419,12 +419,33 @@ them: a stop at once, an order's commit or poison on its last beat.
 | `outcome` | `COMMIT`, `POISON` (sent with a bad FCS) or `SUPPRESS` (nothing sent) |
 | `reason` | the `Reason` of the log record |
 | `order` | the frame on the wire, stamped, without FCS; `None` when suppressed |
+| `busy_slack` | cycles from the previous order's last beat to this fire: `BUSY` at 0 or below |
+| `deadline_slack` | the order's last beat, less `deadline_margin`, less the verdict: `DEADLINE` below 0 |
+
+The slacks are set for a trigger that got as far as the `BUSY` gate (`None` otherwise). A host
+fire has no `deadline_slack`, and there is no `busy_slack` before the first order.
 
 `Result` also has the log `records` (all of them, even those a full ring drops), the disarm
 `events` among them, the `counters` as with a host that never reads the ring, the `credits` left,
-and the `host_frames` as sent. Times are the model's, so compare a card with it by outcome and
-bytes, not by cycle. The model does not place a pre-emption's cut: the stream says which host
-frame is cut.
+and the `host_frames` as sent.
+
+Times are the model's. Order bytes compare directly, but whether a trigger near a boundary is
+`BUSY` or `DEADLINE` depends on the card's own timing, which may differ by a few cycles (see "A
+host fire" above). Treat a decision whose `busy_slack` or `deadline_slack` is within a few cycles
+of its boundary as timing-sensitive, and accept either side of that gate. A different outcome
+there changes what follows (the flow's SEQ and token, credits, later `BUSY`), so keep a stream
+that must match exactly clear of the boundaries.
+
+### Replaying on RTL
+
+- The model does not place a pre-emption's cut: the stream says which host frame is cut. In
+  `preempted_host_frame` the test must put that host frame on the line so that it is still going
+  out when the following trigger fires.
+- A host write takes effect at once in the model. On the card it crosses a clock domain, so between
+  back-to-back feed frames the test must see each write land before it sends the next frame.
+- A scenario runs in the mode its rules give. A full-path test covers both by setting `mode` on
+  every rule, and compares with `golden.run` of that image: the scenario's `expect` holds only for
+  the mode it was written for.
 
 ### Adding a scenario
 
@@ -441,7 +462,7 @@ needs a `name`, a `tier` and an `image`, one source of frames, and `expect`:
   Book Directory, and each order is one round lot. It is skipped without a capture.
 
 Write the expectation from what the scenario is built to show, with the reasoning in a comment
-(`reasons`, `msgs`, `events`, `credits`, `host_frames_bad`, or a property of a synthetic feed such
+(`reasons`, `msgs`, `events` as records per reason, `credits`, `host_frames_bad`, or a property of a synthetic feed such
 as `rule_split`), not from a run's output. Every scenario's orders are also checked: checksums,
 SEQ, IP ID, token and fields.
 

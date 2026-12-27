@@ -3,7 +3,8 @@
 # ./build.sh ch05 for one chapter on its own (build/ch05/ch05.pdf).
 set -euo pipefail
 cd "$(dirname "$0")"
-image=texlive/texlive:latest
+# Pinned, so a local build and the CI check (.github/workflows/handbook.yml) give the same book.
+image=texlive/texlive@sha256:24face11dc1c64a6e650356a90ea8624d28ebabd83c2d5d7e4f611816d204b68
 run() { docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/doc" -w /doc "$image" "$@"; }
 if [[ $# -eq 0 ]]; then
     run latexmk

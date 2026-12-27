@@ -1,0 +1,38 @@
+# Rebuilds the handbook when it changes and checks that the committed main.pdf matches the build.
+# The fresh PDF is uploaded either way, so a stale copy can be replaced with it.
+name: handbook
+on:
+  pull_request:
+    paths: ["docs/handbook/**", ".github/workflows/handbook.yml"]
+  push:
+    branches: [main]
+    paths: ["docs/handbook/**", ".github/workflows/handbook.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: handbook-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  pdf:
+    runs-on: ubuntu-latest
+    # The same image as docs/handbook/build.sh.
+    container: texlive/texlive@sha256:24face11dc1c64a6e650356a90ea8624d28ebabd83c2d5d7e4f611816d204b68
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        working-directory: docs/handbook
+        run: latexmk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: handbook
+          path: docs/handbook/build/main.pdf
+      - name: Committed PDF matches the build
+        working-directory: docs/handbook
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends poppler-utils >/dev/null
+          if [ ! -f main.pdf ]; then
+            echo "main.pdf is not committed yet; nothing to compare"
+            exit 0
+          fi
+          BUILD=0 ./check_pdf.sh

@@ -949,9 +949,9 @@ That matters in one case: a Cancel that went out before the order it cancels is 
 The session carries on.
 \item A loss that cannot be repaired makes \texttt{poll()} raise \texttt{TcpError}: frames overwritten in the ring and not acknowledged within \sig{rto}, a damaged frame in the ring, host frames behind a hole that cannot be told apart, or a card reset.
 Call \texttt{take\_back()}, then \texttt{login()} with a new \module{TcpClient}; the replay tells which orders reached the exchange.
-In every case but the first, \texttt{take\_back()} raises too and closes the session, so that until the next login it refuses orders and sends no heartbeat.
-Until that take-back the client refuses new orders as well, since none it sent could be checked.
 One that never did gets no reply and stays \texttt{SENT}, so an order still \texttt{SENT} once the replay is in is unconfirmed.
+In every case but the first, \texttt{take\_back()} raises too and closes the session, so that until the next login it refuses orders and sends no heartbeat.
+After a damaged frame or host frames that cannot be told apart, the client also refuses new orders until that take-back, since none it sent could be checked.
 \item A card reset also takes the card's token count, and the trigger may have used any of the hand-off's tokens.
 So \texttt{next\_token} goes past all of them: later orders take host tokens, and the session refuses another hand-off.
 \end{itemize}

@@ -29,23 +29,23 @@ alike. `server_silent` turns true after 15 s without hearing from the server.
 
 ## Tokens
 
-Tokens are 14 decimal digits right after the OUCH message type. Give each partition a distinct
-range of 10^12 tokens by setting `token_base` on each `OrderSession`. The default is 1 for
-every instance. The console assigns the ranges in `sw/apps/console/runtime.py`. Within a
-range:
+Tokens are 14 decimal digits right after the OUCH message type. Each `OrderSession` defaults
+to `token_base=1`. If you create sessions for multiple partitions, choose distinct bases and
+allow room for both counters. The [console](../sw/apps/console/runtime.py) budgets 10^12
+tokens per partition. The session does not stop `host_token` at the next partition's base.
+
 - **The lower half** is counted by `next_token`: the host's orders on the host, and the card's
   counter while it owns the connection, which only the card's trigger uses.
 - **The upper half** (`host_token`, from `token_base + HOST_TOKENS`) is for host orders sent
   while the card owns the connection. They carry their token, and the card sends them without
   stamping one.
 
-So every token's owner is known when it is used. The trigger may fire at any moment, even
-between a host order and its frame going out, and it changes nothing for the host's tokens.
+A host order keeps its token even if the trigger fires before the frame goes out.
+Only a committed trigger order advances the card's token counter.
 
 - On the card, an order takes its token only once it is sent: a send that fails never reached
   the card, so the token is used again.
-- On the card, a host frame can be cut short on the line when a hot frame takes it. It is sent
-  again, so the order still reaches the exchange (see [Recovering from loss](#recovering-from-loss)).
+- If a hot frame cuts a host frame short, the client [retries it up to three times](#recovering-from-loss).
 - On the host, a send that raises is still queued and retransmitted by TCP, so the order is
   filed all the same.
 

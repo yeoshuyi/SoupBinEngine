@@ -642,14 +642,15 @@ The session reads them and updates its order table (\cref{ch:software}).
 \item \textbf{ACKs.}
 For every segment from the exchange the host writes the new ACK into the flow (the one write the table accepts from the host), then sends its pure ACK through the card's stamp, because only the card knows SEQ.
 \item \textbf{Host orders.}
-\cmd{send\_order} builds a frame with the stamp tag and the token bytes zeroed.
+By default, \cmd{send\_order} zeroes the token bytes for the card to stamp.
+The order session passes \texttt{with\_token=False} to preserve its own token and leave the card's counter alone.
 It refuses a message whose frame would be over 248 bytes, since the ring would keep no copy to resend.
 \item \textbf{Recovery.}
 Every \cmd{poll} reads the ring's new frames of the flow and resends what was lost or cut (\cref{sec:t2t-recovery}).
 \end{itemize}
 
 The token ranges separate the sources of orders so that each token's owner is known.
-The console assigns each partition a distinct range of $10^{12}$ tokens.
+The console budgets $10^{12}$ tokens per partition. The host counter has no check against the next partition's base.
 The lower half is counted by \texttt{next\_token}: the host's own orders while it owns the connection, and the card's counter while the card owns it, which only the block's own orders use.
 The card's counter starts where the host's count stopped, and \cmd{take\_back} reads it back, so the two never overlap.
 The upper half starts $5\times10^{11}$ tokens above the partition base and belongs to host orders sent while the card owns the connection.

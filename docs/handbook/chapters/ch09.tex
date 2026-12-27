@@ -923,7 +923,7 @@ The card writes the token with a counter in its stamper (\cref{ch:t2t}), and the
 The session partitions the token space so that every token's owner is known when it is used.
 
 \begin{itemize}
-\item The console gives each partition a separate range of $10^{12}$ tokens. Callers that create their own sessions must set \texttt{token\_base} for each one. The default is 1.
+\item The console budgets $10^{12}$ tokens per partition. Each session defaults to \texttt{token\_base=1}. Callers that create several sessions must space the bases far enough apart for both counters. The session does not stop \texttt{host\_token} at the next partition's base.
 \item Within a range, the lower half is counted by \texttt{next\_token}: the host's orders on the host, and the card's counter while it owns the connection, which only the card's trigger uses.
 \item The upper half (\texttt{host\_token}, from \texttt{token\_base} + \texttt{HOST\_TOKENS}, with \texttt{HOST\_TOKENS} = $5\times 10^{11}$) is for host orders sent while the card owns the connection.
 They carry their token and the card sends them without stamping one.
@@ -932,7 +932,7 @@ They carry their token and the card sends them without stamping one.
 The trigger may fire at any moment, even between a host order and its frame going out, and it changes nothing for the host's tokens.
 On the card, an order takes its token only once it is sent: a send that fails never reached the card, so the token is used again.
 On the card, a host frame can be cut short on the line when a hot frame takes the port.
-The client sends it again, so the order still reaches the exchange.
+The client retries the cut frame up to three times (\cref{sec:sw-session-loss}).
 On the host, a send that raises is still queued and retransmitted by TCP, so the order is filed all the same.
 
 \subsection{Recovering from loss}\label{sec:sw-session-loss}

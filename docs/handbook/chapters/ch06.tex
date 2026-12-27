@@ -395,7 +395,8 @@ Register & Offset & Value & Meaning \\
 \subsection{The demultiplexer}
 
 \module{line\_\allowbreak{}demux} puts the pieces together.
-It owns one \module{line\_\allowbreak{}hdr\_\allowbreak{}fields}, one \module{line\_\allowbreak{}match\_\allowbreak{}entry} per table entry, and two FIFOs.
+Its classifier, \module{line\_\allowbreak{}classify}, owns one \module{line\_\allowbreak{}hdr\_\allowbreak{}fields} and one \module{line\_\allowbreak{}match\_\allowbreak{}entry} per table entry; the trigger reads the same classifier's answer from each port's receive taps.
+\module{line\_\allowbreak{}demux} adds the FIFOs.
 The decision for a frame is made after beat 4, but the frame's first beat has already passed.
 So the first stage holds the beats back until the decision is known.
 
@@ -405,16 +406,15 @@ The route is the entry's sink set, plus the host sink if the mirror bit is set.
 If no entry hits, the default is the host sink alone.
 An entry that matches with no sinks and no mirror drops the frame, which is how software blocks a kind of traffic.
 
-\begin{lstlisting}[language=SystemVerilog,caption={[The priority choice in line\_demux]The priority choice in \module{line\_\allowbreak{}demux} (\file{rtl/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}demux.sv})},label=lst:nic-demuxroute]
-    logic [SINKS-1:0] route;
-    logic [CW-1:0]    route_class;
+\begin{lstlisting}[language=SystemVerilog,caption={[The priority choice in line\_classify]The priority choice in \module{line\_\allowbreak{}classify} (\file{rtl/\allowbreak{}l1\_\allowbreak{}line/\allowbreak{}line\_\allowbreak{}classify.sv})},label=lst:nic-demuxroute]
     always_comb begin
-        route       = SINKS'(1) << HOST_SINK;
-        route_class = CW'(ENTRIES);
+        class_route = SINKS'(1) << HOST_SINK;
+        class_entry = CW'(ENTRIES);
         for (int e = ENTRIES - 1; e >= 0; e--) begin
             if (hit[e]) begin
-                route       = entries[e].sinks[SINKS-1:0] | (SINKS'(entries[e].mirror) << HOST_SINK);
-                route_class = CW'(e);
+                class_route = entries[e].sinks[SINKS-1:0]
+                            | (SINKS'(entries[e].mirror) << HOST_SINK);
+                class_entry = CW'(e);
             end
         end
     end

@@ -378,9 +378,7 @@ class _Run:
         margin = self.image.rules.globals.deadline_margin
         return busy, poison_at(record.fire, length) - record.verdict - margin
 
-    def _decision(
-        self, record: LogRecord, sent: int | None, before: int, length: int
-    ) -> Decision:
+    def _decision(self, record: LogRecord, sent: int | None, before: int, length: int) -> Decision:
         msg = None
         if record.msg_type:  # a host fire has none
             msg = (record.sequence, record.sequence - self.first_seq[record.sof])
@@ -395,7 +393,9 @@ class _Run:
         self.card.cycles += SETTLE
         counters = self.t2t.counters()  # the read brings the last orders to their last beats
         assert len(self.hot) == self.block.sends, "a hot frame was missed on the wire"
-        sends = sorted((sent, r.sof + r.order_end) for r, sent, _, _ in self.log if sent is not None)
+        sends = sorted(
+            (sent, r.sof + r.order_end) for r, sent, _, _ in self.log if sent is not None
+        )
         self.ends = [end for _, end in sends]
         credits = [self.t2t.credit(i) for i in range(len(self.image.rules.rules))]
         # only a trigger or a host fire has an order's last beat; a disarm event has none

@@ -24,6 +24,8 @@ installation lives elsewhere. Set `JTAG_SERIAL` there to select the board's cabl
 ## Handbook
 
 Run `docs/handbook/build.sh` with Docker to build `docs/handbook/build/main.pdf` in
-the TeX Live container. To refresh the [published handbook](handbook/main.pdf), check the
-build log and copy the finished PDF to `docs/handbook/main.pdf`. The [chapter 11 scripts](handbook/scripts/ch11/README.md)
-explain how to regenerate the tables if you have the original lab capture.
+the TeX Live container. `docs/handbook/check_pdf.sh` builds the book and checks that the
+[published handbook](handbook/main.pdf) matches it, as CI does on every handbook change; run it
+with `--update` to replace the published copy. The
+[chapter 11 scripts](handbook/scripts/ch11/README.md) explain how to regenerate the tables if you
+have the original lab capture.

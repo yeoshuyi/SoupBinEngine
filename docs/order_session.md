@@ -42,13 +42,38 @@ between a host order and its frame going out, and it changes nothing for the hos
 
 - On the card, an order takes its token only once it is sent: a send that fails never reached
   the card, so the token is used again.
-- On the card, a host frame can be cut short on the line when a hot frame takes it; the order
-  never reaches the exchange. The exchange answers Enter Orders in the order of the stream, so
-  a reply to a later host order on the card marks the earlier unanswered ones `UNSENT`, across
-  hand-offs too (a login replays what was missed before anything new). The last one stays
-  `SENT` until another host order on the card is answered.
+- On the card, a host frame can be cut short on the line when a hot frame takes it. It is sent
+  again, so the order still reaches the exchange (see [Recovering from loss](#recovering-from-loss)).
 - On the host, a send that raises is still queued and retransmitted by TCP, so the order is
   filed all the same.
+
+## Recovering from loss
+
+The session does no resending of its own: its `TcpClient` does (see
+[flow.md](flow.md#the-hosts-tcp-client)). While the card owns the connection:
+- **Lost after it went out.** A frame the card sent, whether the trigger's order or a host order,
+  Cancel or heartbeat it stamped, is resent from the card's retransmit ring: the copy as it went
+  out, with the current ACK number. It keeps its SEQ and token, so the exchange takes it once.
+- **Cut short on the line.** A host frame a hot frame cut never took a SEQ and is not in the ring.
+  The client sends it again through the card's stamp, so it now follows whatever was sent after
+  it. The one case where that matters is a Cancel that went out before the order it cancels: the
+  exchange ignores it, so the session sends the Cancel again behind the resent Enter Order.
+  Replace, once the session sends it, needs the same rule.
+- **Cut every time.** After three resends the client gives the frame up, and the order is
+  `UNSENT`: it never reached the exchange. The session carries on.
+- **Lost for good.** A frame overwritten in the ring before the host read it, and not
+  acknowledged, cannot be rebuilt, and a reset card has lost the flow: `poll()` raises `TcpError`
+  and the connection is finished. So it is when frames were overwritten while host frames were
+  unaccounted for and it cannot be told which of them went out: resending one that did would send
+  the order twice. Call `take_back()` (which then raises `TcpError` too), then `login()` with a
+  new `TcpClient`. A `take_back()` that fails like this closes the session: until that login it
+  refuses orders and sends no heartbeat, since nothing says where the stream stands. The replay
+  tells which orders reached the exchange. One that never did gets no reply and stays `SENT`:
+  after such an error, treat an order still `SENT` once the replay is in as unconfirmed. Until
+  that take-back the client refuses new orders too, since none sent could be checked.
+- **A card reset** also takes the card's token count. The trigger may have used any of the
+  hand-off's tokens, so `next_token` goes past all of them: later orders take host tokens, and the
+  session refuses another hand-off.
 
 ## Order state
 
@@ -82,4 +107,22 @@ lab exchange (see [exchange_sim.md](exchange_sim.md)). `sw/apps/t2tsession/test_
 - heartbeats on the host and on the card;
 - a cancel on the card, take-back, and a new login from the same port replaying the stream;
 - every order state;
-- a refused login.
+- a refused login;
+- a cut order sent again, and its Cancel.
+
+`sw/apps/t2tsession/test_retransmit.py` loses and cuts chosen frames between a card with its
+tick-to-trade block and the exchange: orders from the trigger and the host, heartbeats, replies
+and acknowledgements, a take-back with a loss outstanding, a ring overrun, and 10 % random loss on
+the order connections. `tb/lib/t2t_retx.py` is a shorter run of the same kind that any card can
+be put through.
+
+`sw/apps/t2tsession/test_retransmit_netns.py` runs the recovery against the exchange daemon's
+kernel TCP instead, with the card model cabled to it through a TAP: a lost fired order, host order
+and reply, a cut order, and a take-back with a loss outstanding. It is skipped without
+`SOUPBIN_NETNS=1`, which needs `sudo -n`. Each test starts a daemon in a network namespace named
+after the test process, so an exchange already running on the machine is not touched:
+
+```
+SOUPBIN_NETNS=1 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider \
+    sw/apps/t2tsession/test_retransmit_netns.py
+```

@@ -14,6 +14,8 @@ from sw.apps.t2tsession.session import (
     token_text,
 )
 from sw.flow.tcp import Endpoint, TcpClient, TcpError
+from sw.pktio.cable import Direction
+from sw.pktio.loss import Drop, Drops, tcp_payload_has
 from tools.mock_titan.bots import MarketMaker, Players
 from tools.mock_titan.engine import IOC, CancelReason, InstrumentSpec
 from tools.mock_titan.exchange import Account, Exchange
@@ -232,36 +234,77 @@ def test_a_bad_password_is_refused() -> None:
         s.enter(9, "B", 1, 1)
 
 
-def test_a_host_order_cut_short_on_the_card_is_found_by_the_next_reply() -> None:
+def cut_once(lab: Lab, token: str) -> None:
+    """A hot frame cuts the first copy of the Enter Order with `token`."""
+    enter = Drop(Direction.FROM_CARD, tcp_payload_has(b"UO" + token.encode()))
+    lab.nic.set_preempt(True)
+    lab.card.cut_host = lambda frame: Drops([enter])(Direction.FROM_CARD, frame)
+
+
+def test_a_host_order_cut_short_on_the_card_is_sent_again() -> None:
     lab, _ = lab_with_market_maker()
     s = session(lab, 0)
     s.login()
     s.hand_off(lab.nic.flows(), 0)
-    real = s.client.send_order
-    s.client.send_order = lambda payload, with_token=True: None  # type: ignore[method-assign]
-    lost = s.enter(7, "B", 1, 900)  # a hot frame cut it short: it never went out
-    s.client.send_order = real  # type: ignore[method-assign]
+    cut_once(lab, host_token(0))
+    cut = s.enter(7, "B", 1, 900)
     later = s.enter(7, "B", 1, 901)
     settle(lab, [s])
-    assert (lost.token, lost.status) == (host_token(0), OrderStatus.UNSENT)
+    assert (cut.token, cut.status) == (host_token(0), OrderStatus.LIVE)
     assert (later.token, later.status) == (host_token(0, 1), OrderStatus.LIVE)
-    assert [o.token for o in s.live()] == [later.token]
+    assert s.client.cut_resends == 1 and lab.nic.counters(0).preemptions == 1
+    assert [r.text("order_token") for r in s.replies] == [later.token, cut.token]
 
 
-def test_a_cut_order_left_last_is_found_after_the_next_hand_off() -> None:
+def test_a_cut_order_left_last_is_sent_from_the_host_at_the_take_back() -> None:
     lab, _ = lab_with_market_maker()
     s = session(lab, 0)
     s.login()
     s.hand_off(lab.nic.flows(), 0)
-    real = s.client.send_order
-    s.client.send_order = lambda payload, with_token=True: None  # type: ignore[method-assign]
-    lost = s.enter(7, "B", 1, 900)
-    s.client.send_order = real  # type: ignore[method-assign]
-    settle(lab, [s])
+    cut_once(lab, host_token(0))
+    cut = s.enter(7, "B", 1, 900)
     s.take_back()
-    assert lost.status is OrderStatus.SENT  # nothing has told yet
+    assert s.client.cut_resends == 1 and lab.nic.counters(0).preemptions == 1
+    settle(lab, [s])
+    assert cut.status is OrderStatus.LIVE and s.client.cut_resends == 1
     s.hand_off(lab.nic.flows(), 0)
     later = s.enter(7, "B", 1, 901)
     settle(lab, [s])
-    assert (lost.status, later.status) == (OrderStatus.UNSENT, OrderStatus.LIVE)
-    assert [o.token for o in s.live()] == [later.token]
+    assert later.status is OrderStatus.LIVE and lab.exchange.stats.duplicate_tokens == 0
+
+
+def test_a_cancel_behind_an_order_found_cut_at_the_take_back_is_sent_again() -> None:
+    lab, _ = lab_with_market_maker()
+    s = session(lab, 0)
+    s.login()
+    s.hand_off(lab.nic.flows(), 0)
+    cut_once(lab, host_token(0))
+    cut = s.enter(7, "B", 1, 900)
+    s.cancel(cut.token)  # it commits; the order it is for did not
+    s.take_back()
+    settle(lab, [s])
+    assert (cut.status, cut.cancel_reason) == (OrderStatus.DONE, CancelReason.USER)
+
+
+def test_a_cancel_owed_to_a_resent_order_survives_a_full_transmit_ring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lab, _ = lab_with_market_maker()
+    s = session(lab, 0)
+    s.login()
+    s.hand_off(lab.nic.flows(), 0)
+    cut_once(lab, host_token(0))
+    cut = s.enter(7, "B", 1, 900)
+    s.cancel(cut.token)
+    send = lab.nic.send
+
+    def refuse(port: int, frames: list[bytes], **kwargs: object) -> int:
+        cancel = b"UX" + cut.token.encode() in frames[0]
+        return 0 if cancel else send(port, frames, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(lab.nic, "send", refuse)
+    with pytest.raises(TcpError, match="stayed full"):
+        settle(lab, [s], 2.0)
+    monkeypatch.undo()
+    settle(lab, [s])
+    assert (cut.status, cut.cancel_reason) == (OrderStatus.DONE, CancelReason.USER)

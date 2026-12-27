@@ -30,8 +30,9 @@ class Bench:
         Clock(dut.clk, 6.2, unit="ns").start()
         for name in PULSES:
             getattr(dut, name).value = 0
-        for name in (*FIELDS, "price", "quantity"):
+        for name in (*FIELDS, "price", "quantity", "late_credit"):
             getattr(dut, f"dec_{name}").value = 0
+        dut.now_credit.value = 0
         dut.rst.value = 1
         await ClockCycles(dut.clk, 3)
         await FallingEdge(dut.clk)
@@ -103,6 +104,37 @@ async def the_orders_fields_are_taken_at_go_and_filled_once(dut: Any) -> None:
     await bench.cycle(go=1, have=1, price=7, quantity=8, **FIELDS)
     await bench.cycle(stop=1, have=1, price=51, quantity=52, obid=3)
     assert bench.fields("ord", ORDER) == order and bench.filled("ord") == (7, 8)
+
+
+@cocotb.test()
+async def a_late_credit_is_that_of_the_cycle_after_the_stop(dut: Any) -> None:
+    bench = Bench(dut)
+    await bench.start()
+
+    async def next_cycle(now_credit: int, **inputs: int) -> tuple[int, int]:
+        """trec_valid and trec_credit in one cycle with these inputs."""
+        dut.now_credit.value = now_credit
+        for name in PULSES:
+            getattr(dut, name).value = inputs.pop(name, 0)
+        for name, value in inputs.items():
+            getattr(dut, f"dec_{name}").value = value
+        await ReadOnly()
+        got = int(dut.trec_valid.value), int(dut.trec_credit.value)
+        await FallingEdge(dut.clk)
+        return got
+
+    # the record in the cycle after the stop, and one that waits for its fill
+    await next_cycle(9, stop=1, have=1, late_credit=1, **FIELDS)
+    assert await next_cycle(4) == (1, 4)
+    assert (await next_cycle(3))[1] == 4, "held"
+    await next_cycle(9, stop=1, late_credit=1, **FIELDS)
+    assert (await next_cycle(5))[1] == 5
+    await next_cycle(6, fill=1)
+    assert await next_cycle(7) == (1, 5)
+    # a stop in the cycle after: each record has its own credit
+    await next_cycle(9, stop=1, have=1, late_credit=1, **FIELDS)
+    assert await next_cycle(2, stop=1, have=1, late_credit=0, credit=8) == (1, 2)
+    assert await next_cycle(1) == (1, 8)
 
 
 @cocotb.test()

@@ -8,12 +8,16 @@
 // that was cut short has no record and is logged with 0. next says another message takes the
 // trigger's attention, so no later fill is the order's.
 //
-// trec_* is one stopped trigger, valid for the trec_valid cycle. ord_* is the sent order's, complete
-// from the cycle after the later of go and fill, and unchanged until the next go.
+// A stop with dec_late_credit is recorded with now_credit, the trec_entry entry's credit, as it is
+// in the cycle after the stop, in place of dec_credit.
+//
+// trec_* is one stopped trigger, valid for the trec_valid cycle. ord_* is the sent order's,
+// complete from the cycle after the later of go and fill, and unchanged until the next go.
 // Parameters : FIRE_W (bits of a cycle counted from the frame's sof)
 // Latency    : trec_valid 1 cycle after the later of stop and fill (or flush); ord_* 1 cycle after
 //              go, its price and quantity 1 cycle after the later of go and fill
-// Back-press.: none; go and stop are at least 2 cycles apart
+// Back-press.: none; a stop can come in the cycle after another if that one has its price and
+//              quantity
 // Resources  : about 650 flip-flops
 
 `default_nettype none
@@ -32,6 +36,8 @@ module t2t_trig_record #(
     input  wire  [5:0]        dec_entry,
     input  wire  [3:0]        dec_flow,
     input  wire  [7:0]        dec_credit,
+    input  wire               dec_late_credit,
+    input  wire  [7:0]        now_credit,
     input  wire               dec_confirmed,
     input  wire  [7:0]        dec_type,
     input  wire  [31:0]       dec_obid,
@@ -75,18 +81,25 @@ module t2t_trig_record #(
     output logic [63:0]       ord_quantity
 );
 
-    logic stop_waits, ord_waits;  // for the price and quantity
+    logic       stop_waits, ord_waits;  // for the price and quantity
+    logic       recredit;               // the cycle after a stop with dec_late_credit
+    logic [7:0] credit_q;
+
+    // trec_valid can be in the very cycle the late credit is read
+    assign trec_credit = recredit ? now_credit : credit_q;
 
     wire stop_filled = stop_waits && (fill || flush);
 
     always_ff @(posedge clk) begin
         trec_valid <= (stop && have) || stop_filled;
+        recredit   <= stop && dec_late_credit;
+        if (recredit) credit_q <= now_credit;
         if (stop) begin
             stop_waits     <= !have;
             trec_reason    <= dec_reason;
             trec_entry     <= dec_entry;
             trec_flow      <= dec_flow;
-            trec_credit    <= dec_credit;
+            credit_q       <= dec_credit;
             trec_confirmed <= dec_confirmed;
             trec_type      <= dec_type;
             trec_obid      <= dec_obid;

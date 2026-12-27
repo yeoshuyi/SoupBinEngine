@@ -31,9 +31,13 @@
 // mold_valid and state_valid must reach disarm_events in the same cycle as here: the guards are
 // as long as that path, no longer. pkt_ts is used from the cycle before a decision on.
 //
+// A flow's mode is that of the cycle before its match. A stop by RULE_MISS, BUSY or DEADLINE is
+// recorded with the entry's credit of the cycle after it, a commit in the stop's cycle counted, as
+// the model counts it; every other stop with the credit of its own cycle.
+//
 // Assumes, as the front end and the CAM give it: one message's match at a time, the next tapped
-// message's match no earlier than the field record of the one before; a match 2 or more cycles
-// after a confirmed decision, or in its cycle (then the second is decided a cycle later); pkt_seq,
+// message's match at least 1 cycle after the field record of the one before (2 on lane 0), so at
+// the earliest in the cycle of a confirmed decision (it is then decided a cycle later); pkt_seq,
 // pkt_ts and ip_total_len stable while their packet's messages are decided; every frame's verdict
 // before the next frame's messages; live_flow, hit_flow and the tables unchanged from a match to
 // its decision.
@@ -46,9 +50,9 @@
 //              hit that waits); trec_valid 1 cycle after the later of stop
 //              and rec_valid; ord_* 1 cycle after the later of go and rec_valid
 // Back-press.: none
-// Resources  : 2.4k LUTs and 1.6k FFs at N 64, F 16 (OOC)
-// Timing     : OOC at 161.13 MHz: WNS 0.82 ns (match to the stop record). match to go 2.36 ns of
-//              data path; rule_row to the rules' flops 1.62 ns, which follows the CAM's match and
+// Resources  : 2.5k LUTs and 1.6k FFs at N 64, F 16 (OOC)
+// Timing     : OOC at 161.13 MHz: WNS 0.84 ns (match to the stop record). match to go 2.93 ns of
+//              data path; rule_row to the rules' flops 1.50 ns, which follows the CAM's match and
 //              the rule RAM's read once t2t_tables is in front.
 
 `default_nettype none
@@ -173,8 +177,7 @@ module t2t_trigger #(
         if (rst) d_valid <= 1'b0;
     end
 
-    wire hit_now  = d_valid && !d_state && match != '0;
-    wire conf_hit = flow_confirmed[hit_flow];
+    wire hit_now = d_valid && !d_state && match != '0;
 
     assign state_valid = d_valid && d_state;
     assign state_obid  = d_obid;
@@ -239,6 +242,8 @@ module t2t_trigger #(
 
     // match & -match keeps the lowest set bit
     wire [N-1:0] lowest = match & (~match + 1'b1);
+    // from the flop the go path takes, so a mode write cannot give the two different answers
+    wire conf_hit = (lowest & conf_entry) != '0;
 
     // ------------------------------------------------------------------ the hit held
     logic [N-1:0]     held_one;
@@ -356,16 +361,22 @@ module t2t_trigger #(
     // ------------------------------------------------------------------ the records
     // the message decided in this cycle: the held one if due, else this cycle's
     wire dec_have = due ? have || rec_late : rec_mine;
+    // a held message's price and quantity are the held ones unless they come now: the record of
+    // the next message's hit can be in this cycle too
+    wire dec_held = due && !rec_late;
+    // stopped by RULE_MISS, BUSY or DEADLINE
+    wire line_stop = !cleared && risk == NONE;
 
     t2t_trig_record #(.FIRE_W(FIRE_W)) u_record (
         .clk, .rst, .go, .stop, .have(dec_have),
         .dec_reason(stop_reason), .dec_entry(entry), .dec_flow(flow),
-        .dec_credit(cleared ? 8'd0 : credits[IW'(entry)]), .dec_confirmed(due && due_conf),
+        .dec_credit(cleared ? 8'd0 : credits[IW'(entry)]), .dec_late_credit(line_stop),
+        .now_credit(credits[IW'(trec_entry)]), .dec_confirmed(due && due_conf),
         .dec_type(due ? held_type : d_type), .dec_obid(due ? held_obid : d_obid),
         .dec_seq(due ? held_seq : state_seq), .dec_sof(pkt_ts), .dec_fire(fire_q),
         .dec_order_end(order_end[flow]), .dec_verdict(verdict),
-        .dec_price(rec_mine ? rec_price : held_price),
-        .dec_quantity(rec_mine ? rec_quantity : held_quantity),
+        .dec_price(dec_held ? held_price : rec_price),
+        .dec_quantity(dec_held ? held_quantity : rec_quantity),
         .fill(rec_late), .flush(fcs_valid), .next(hit_now),
         .trec_valid, .trec_reason, .trec_entry, .trec_flow, .trec_credit, .trec_confirmed,
         .trec_type, .trec_obid, .trec_seq, .trec_sof, .trec_fire, .trec_order_end,

@@ -201,6 +201,7 @@ class Bench:
         self.levels: dict[int, dict[str, int]] = {}
         self.frames: list[Frame] = []
         self.cleared: dict[int, int] = {}  # entry: the cycle of its disarm event
+        self.commits: list[tuple[int, int]] = []  # cycle, entry
         self.gos: dict[int, dict[str, int]] = {}
         self.stops: dict[int, tuple[Reason, int, int]] = {}
         self.decides: list[int] = []
@@ -233,6 +234,7 @@ class Bench:
         self.levels.clear()
         self.frames.clear()
         self.cleared.clear()
+        self.commits.clear()
         for log in (self.gos, self.stops, self.trecs, self.ords):
             log.clear()
         for items in (self.decides, self.rules_fails, self.ends, self.host_fires, self.states):
@@ -302,6 +304,7 @@ class Bench:
         for e in range(ENTRIES):
             reason = self.cfg.risk.get(e, 0)
             credit = 0 if reason == Reason.NO_CREDIT else 3
+            credit -= sum(1 for at, entry in self.commits if entry == e and self.now > at)
             since = self.cleared.get(e)
             if since is not None and self.now > since:
                 credit = 0
@@ -356,6 +359,8 @@ class Bench:
             trec = ("reason", "entry", "flow", "credit", "sof", *RECORD)
             self.trecs[now] = {n: out(f"trec_{n}") for n in trec}
         self.ords[now] = {n: out(f"ord_{n}") for n in RECORD}
+        if out("commit"):
+            self.commits.append((now, out("end_entry")))
         if out("commit") or out("poison"):
             self.ends.append((now, Reason(out("end_reason")), out("end_entry")))
         if out("host_fire"):
@@ -592,6 +597,73 @@ async def busy_stops_to_the_models_last_cycle(dut: Any) -> None:
 
 
 @cocotb.test()
+async def a_stop_at_the_committing_cycle_records_the_credit_the_model_does(dut: Any) -> None:
+    """A second trigger on the entry of the order in flight, decided around the cycle of its
+    commit (hot_tx_end, E). MockT2t takes the commit of cycle E before it logs a RULE_MISS or
+    BUSY stop at E, and after it stops at a risk gate there. The record follows the stop (D) or
+    waits for the field record (A)."""
+    bench = Bench(dut)
+    await bench.start()
+    length, rules = MAX_FRAME, {5: Rule(side_mask=1)}
+    cases = (
+        (0, None, Reason.BUSY),
+        (1, None, Reason.RULE_MISS),
+        (0, Reason.BUCKET, Reason.BUCKET),
+        (1, Reason.BUCKET, Reason.BUCKET),
+    )
+    for confirmed, risk, reason in cases:
+        for kind in "AD":
+            for after in (-1, 0, 1, 2):
+                await bench.restart(confirmed=confirmed << 5, lengths=[length] * 16, rules=rules)
+                first = Msg(kind)
+                second = Msg(kind, side="S" if reason == Reason.RULE_MISS else "B")
+                f1 = bench.frame([first])
+                go = f1.fire(first, bool(confirmed))
+                end = f1.sof + hot_tx_end(go - f1.sof, length, False)
+                probe = Frame(0, [second], 0, 0, False)
+                sof2 = end + after - probe.fire(second, bool(confirmed))
+                assert sof2 > f1.fcs_at
+                f2 = bench.frame([second], sof=sof2)
+                now = f2.fire(second, bool(confirmed))
+                await bench.to(go + 1)
+                bench.cfg.risk = {5: risk} if risk else {}
+                await bench.finish()
+                why = (reason, kind, after)
+                assert bench.commits[0] == (end, 5), why
+                # the line is free 2 cycles after E
+                if reason == Reason.BUSY and after > 1:
+                    assert list(bench.gos) == [go, now], why
+                    continue
+                assert bench.stops == {now: (reason, 5, 5)}, why
+                counted = after >= (1 if risk else 0)  # the commit is in the model's credit
+                assert [t["credit"] for t in bench.trecs.values()] == [3 - counted], why
+
+
+@cocotb.test()
+async def a_mode_write_at_the_match_gives_one_decision(dut: Any) -> None:
+    """flow_mode written in the match cycle, both ways. MockT2t takes a frame's settings as the
+    frame arrives, so the order is decided as the old mode has it, once."""
+    bench = Bench(dut)
+    await bench.start()
+    rule = Rule(price_min=101)  # fails: the two modes end differently
+    for old in (0, 1):
+        await bench.restart(confirmed=old << 5, rules={5: rule})
+        m = Msg("A")
+        f = bench.frame([m])
+        now = f.fire(m, bool(old))
+        bench.at(f.cam(m) + 1, flow_confirmed=(old ^ 1) << 5)
+        await bench.finish()
+        assert bench.decides == [now], old
+        if old:
+            assert bench.stops == {now: (Reason.RULE_MISS, 5, 5)} and not bench.gos
+            assert not bench.rules_fails and not bench.ends
+        else:
+            assert list(bench.gos) == [now] and not bench.stops
+            assert bench.rules_fails == [f.rec(m) + 1]
+            assert [r for _, r, _ in bench.ends] == [Reason.POISON_RULE]
+
+
+@cocotb.test()
 async def a_mold_event_stops_every_entry_until_the_gate_shows_it(dut: Any) -> None:
     """A gap or duplicate at cycle c: a hit at c or c + 1 stops here as NO_CREDIT, a later one by
     the gate. A hard stop still ranks first. A hit before it goes."""
@@ -775,19 +847,31 @@ async def a_speculative_hit_on_a_confirmed_decision_waits_a_cycle(dut: Any) -> N
             assert list(bench.gos) == [fire + 1] and bench.gos[fire + 1]["entry"] == 6
             assert bench.trecs[fire + 1]["price"] == first.price
             assert [r for _, r, _ in bench.ends] == [Reason.COMMITTED]
-    # its field record in its match cycle: the miss reaches its own order, after its go
-    await bench.restart(
-        books={5: 0x1000, 6: 0x2000},
-        confirmed=1 << 5,
-        rules={5: Rule(price_min=101), 6: Rule(side_mask=1)},
-    )
-    first, second = Msg("A"), Msg("D", at=100, book=0x2000, side="S")
-    fire = Frame(bench.now + 1, [first, second], 0, 0, False).fire(first, True)
-    second.cam_at, second.rec_at = fire - 1, fire
-    bench.frame([first, second])
-    await bench.finish()
-    assert list(bench.gos) == [fire + 1] and bench.rules_fails == [fire + 2]
-    assert [(r, e) for _, r, e in bench.ends] == [(Reason.POISON_RULE, 6)]
+    # its field record in its match cycle: the miss reaches its own order, after its go, and the
+    # first message's record, stopped or sent, keeps its own price and quantity
+    for first_goes in (False, True):
+        await bench.restart(
+            books={5: 0x1000, 6: 0x2000},
+            confirmed=1 << 5,
+            rules={5: Rule() if first_goes else Rule(price_min=101), 6: Rule(side_mask=1)},
+        )
+        first = Msg("A")
+        second = Msg("D", at=100, book=0x2000, side="S")
+        fire = Frame(bench.now + 1, [first, second], 0, 0, False).fire(first, True)
+        second.cam_at, second.rec_at = fire - 1, fire
+        f = bench.frame([first, second])
+        await bench.finish()
+        want = record(bench.cfg, f, first, fire)
+        assert (want["price"], want["quantity"]) == (first.price, first.quantity)
+        if first_goes:
+            assert list(bench.gos) == [fire] and not bench.rules_fails
+            assert bench.ords[bench.now - 1] == want
+            assert bench.stops == {fire + 1: (Reason.BUSY, 6, 6)}
+        else:
+            stopped = dict(reason=Reason.RULE_MISS, entry=5, flow=5, credit=3, sof=f.sof)
+            assert bench.trecs[fire + 1] == stopped | want
+            assert list(bench.gos) == [fire + 1] and bench.rules_fails == [fire + 2]
+            assert [(r, e) for _, r, e in bench.ends] == [(Reason.POISON_RULE, 6)]
 
 
 @cocotb.test()

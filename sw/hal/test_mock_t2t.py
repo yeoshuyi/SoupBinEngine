@@ -492,3 +492,16 @@ def test_write_cam_loads_every_row_and_refuses_an_entry_that_could_never_fire() 
     assert CamEntry.from_words(t.read_row(Table.CAM, 1)).order_book_id == 5  # nothing written
     with pytest.raises(T2tError, match="64 rows"):
         t.write_cam([None] * 65, [0] * 65)
+
+
+def test_the_observer_sees_every_record_with_the_frame_it_sent() -> None:
+    card = Card(credits=1)
+    assert card.model.t2t is not None
+    seen: list[tuple[Reason, int | None]] = []
+    card.model.t2t.observer = lambda record, sent: seen.append((record.reason, sent))
+    card.model.t2t.log_head = 128  # the ring is full: the records are dropped, still observed
+    card.feed(add(), bad=True)  # poisoned: frame 0
+    card.feed(add())  # committed: frame 1
+    card.feed(add())  # out of credit: nothing sent
+    assert seen == [(Reason.POISON_FCS, 0), (Reason.COMMITTED, 1), (Reason.NO_CREDIT, None)]
+    assert card.t2t.counters()[Reason.LOG_DROP] == 3

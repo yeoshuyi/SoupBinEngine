@@ -222,6 +222,10 @@ class MockT2t:
         self.counts = [0] * COUNTERS
         self.log: list[list[int]] = [[0] * ROW_WORDS[Table.LOG] for _ in range(LOG_SIZE)]
         self.log_head = 0
+        self.sends = 0  # hot frames sent so far
+        # Sees every record as it is written, even one the full ring drops, with the number of the
+        # hot frame it is the outcome of (0 the first sent; None if nothing was sent).
+        self.observer: Callable[[LogRecord, int | None], None] | None = None
         self.mold_next = 0  # 0: take the first sequence number seen
         self.busy_until = -1  # card cycle of the last beat of the order port's last hot frame
         self.cursor = 0  # the table port's cursor, laid out as tbl_addr
@@ -358,7 +362,9 @@ class MockT2t:
     def _count(self, reason: Reason) -> None:
         self.counts[reason] = (self.counts[reason] + 1) & 0xFFFFFFFF
 
-    def _log(self, record: LogRecord) -> None:
+    def _log(self, record: LogRecord, sent: int | None = None) -> None:
+        if self.observer is not None:
+            self.observer(record, sent)
         if (self.log_head - self._reg("log_tail")) % (2 * LOG_SIZE) < LOG_SIZE:
             self.log[self.log_head % LOG_SIZE] = record.words()
             self.log_head = (self.log_head + 1) % (2 * LOG_SIZE)
@@ -523,14 +529,15 @@ class MockT2t:
         # the line's gates (rules, busy, deadline) are checked at fire.
         self._catch_up(now - 1)
 
-        def outcome(reason: Reason, tcp_seq: int = 0) -> None:
+        def outcome(reason: Reason, tcp_seq: int = 0, sent: int | None = None) -> None:
             self._count(reason)
             self._log(
                 LogRecord(
                     reason, entry, cam.flow, order.confirmed, order.msg_type, order.obid,
                     order.sequence, sof, fire, order_end, order.verdict, order.price,
                     order.quantity, tcp_seq, self.credits[entry],
-                )
+                ),
+                sent,
             )  # fmt: skip
 
         bucket_period, poison_period = self._reg("bucket_period"), self._reg("poison_period")
@@ -575,6 +582,8 @@ class MockT2t:
         frame = unpack_bytes(header[:12]) + template[: length - HEADER_BYTES]
         poisoned, tcp_seq = self._send(cam.flow, frame, not order.passes or order.bad_fcs)
         self._count(Reason.FIRED)
+        sent = self.sends
+        self.sends += 1
         self.busy_until = sof + order_end
         bucket.take(bucket_period)
 
@@ -582,7 +591,7 @@ class MockT2t:
             # Never below 0: a disarm in an earlier or the same cycle wins, as on the card.
             self.credits[entry] = max(0, self.credits[entry] - 1)
             self.outstanding[cam.flow] = min(self.outstanding[cam.flow] + 1, 0xFF)
-            outcome(Reason.COMMITTED, tcp_seq)
+            outcome(Reason.COMMITTED, tcp_seq, sent)
 
         def poison() -> None:
             self.poisons.refill(
@@ -592,11 +601,11 @@ class MockT2t:
             if poison_period and self.poisons.level == 0:
                 self.poison_limited = True
             if not order.passes:
-                outcome(Reason.POISON_RULE, tcp_seq)
+                outcome(Reason.POISON_RULE, tcp_seq, sent)
             elif order.bad_fcs:
-                outcome(Reason.POISON_FCS, tcp_seq)
+                outcome(Reason.POISON_FCS, tcp_seq, sent)
             else:
-                outcome(Reason.BAD_TEMPLATE, tcp_seq)
+                outcome(Reason.BAD_TEMPLATE, tcp_seq, sent)
 
         self.pending.append((sof + order_end, poison if poisoned else commit))
         self.pending.sort(key=lambda p: p[0])

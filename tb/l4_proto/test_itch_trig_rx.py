@@ -349,6 +349,29 @@ async def the_first_message_of_every_type(dut: Any) -> None:
 
 
 @cocotb.test()
+async def zero_length_messages(dut: Any) -> None:
+    """A message of length 0 takes a sequence number and gives nothing, wherever it is and at any
+    alignment: the messages around it are found all the same. Each packet comes a second time, so
+    all of it is duplicates, and a third time ahead, so it is a gap. No two are in a row: the
+    front end does not take that (docs/t2t.md)."""
+    rng = random.Random(563)
+    frames: list[Frame] = []
+    seq = 1
+    for pad in range(8):
+        first = b"T" + bytes(3 + pad)
+        a, e = (k.encode() + rng.randbytes(feed.NEED[k] - 1) for k in "AE")
+        for msgs in ([b"", a, e], [first, b"", a, b"", e], [first, a, b""], [b""]):
+            for lane in (0, 4):
+                for start in (seq, seq, seq + len(msgs) + 1):
+                    data = feed.frame(feed.payload(start, len(msgs), msgs))
+                    frames.append(Frame(data, lane))
+                seq += 2 * len(msgs) + 1
+    bench, _ = await run_frames(dut, frames, 9, gaps=0.0)
+    assert Counter(chr(i[3]) for i in bench.ids) == Counter({"A": 96, "E": 64})  # no duplicates
+    assert frames[-1].mold_next == seq
+
+
+@cocotb.test()
 async def gap_duplicate_and_heartbeat_timing(dut: Any) -> None:
     """The first event of a packet is at t0 + 9 on lane 0 and t0 + 10 on lane 4, before the
     first message's match (t0 + 11 for an A E C D ID in block 10)."""

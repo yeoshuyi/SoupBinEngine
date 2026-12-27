@@ -188,7 +188,8 @@ early view of the frame, and differs from the model in these cases:
 | the time of an `O` message's compare | with its message | up to 1 cycle later on lane 0 and 2 on lane 4. It only disarms, but the next message's compare can then be a single cycle behind it |
 | duplicates framed faster than one a cycle (messages under 7 bytes) | one record each | the events come one a cycle; those left when the next frame starts are lost. The entries are disarmed all the same |
 
-A message of length 0 has no type byte: the model does not handle it, and the card passes over it.
+A message of length 0 has no type byte: the model and the card count it like any other message and
+pass over it. Two of them in a row fall under the first row above.
 
 
 - **KILL** is sticky. A write of 0, or `clear` without the key, leaves it set.

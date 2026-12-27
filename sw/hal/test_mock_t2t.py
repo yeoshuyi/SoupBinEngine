@@ -559,6 +559,28 @@ def test_the_gates_see_a_commit_two_cycles_after_the_ports_report(credits: int) 
     assert end + 1 == busy_end(0, length, host=True)
 
 
+@pytest.mark.parametrize(
+    "messages",
+    [(b"", add()), (add(), b"", add()), (add(), b""), (b"",)],
+    ids=["first", "middle", "last", "alone"],
+)
+def test_a_zero_length_message_is_counted_and_passed_over(messages: tuple[bytes, ...]) -> None:
+    """It has no type byte, so it makes no record, but it takes a sequence number."""
+    card = Card(credits=5)
+    card.feed(*messages, sequence=1)
+    adds = [1 + i for i, m in enumerate(messages) if m]
+    assert sorted(r.sequence for r in card.t2t.read_log()) == adds  # logged by outcome
+    assert len(card.sent()) == min(len(adds), 1)  # a second add finds the first one's frame busy
+    assert card.t2t.mold_next() == 1 + len(messages)
+
+
+def test_a_zero_length_message_can_be_a_duplicate() -> None:
+    card = Card()
+    card.feed(b"", sequence=1)
+    card.feed(b"", sequence=1)
+    assert card.t2t.counters()[Reason.MOLD_DUPLICATE] == 1 and card.t2t.credit(0) == 0
+
+
 def test_a_heartbeat_first_sets_the_sequence_without_a_gap() -> None:
     card = Card()
     card.feed(sequence=5)

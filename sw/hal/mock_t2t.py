@@ -504,7 +504,8 @@ class MockT2t:
             if self.mold_next and m.seq > self.mold_next:
                 self._disarm(Reason.MOLD_GAP, sof, sequence=m.seq)
             self.mold_next = m.seq + 1
-            self._message(frame[: m.end], m.at, m.seq, sof, verdict, bad_fcs)
+            if m.at < m.end:  # length 0: a sequence number, but no type byte to act on
+                self._message(frame[: m.end], m.at, m.seq, sof, verdict, bad_fcs)
         if packet.count == 0 and packet.sequence > self.mold_next:  # a heartbeat: where the feed is
             if self.mold_next:
                 self._disarm(Reason.MOLD_GAP, sof, sequence=packet.sequence)

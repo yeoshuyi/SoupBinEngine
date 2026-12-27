@@ -881,6 +881,36 @@ async def a_gate_stop_in_the_cycles_of_an_orders_end_logs_in_time_order(dut: Any
     await host(dut, 8, body)
 
 
+@cocotb.test()
+async def a_bucket_stop_after_its_own_entrys_end_logs_the_credit_left(dut: Any) -> None:
+    """In the cycle after hot_tx_end the gates still see the entry's credit, so the fire reaches
+    the bucket; its record, read in its own cycle, shows the credit the commit left."""
+
+    def body(h: Host) -> None:
+        bench = h.bench
+        h.image()
+        h.arm()
+        h.regs.write("bucket_period", 1 << 30)
+        h.regs.update("limits", bucket_burst=1)
+        h.t2t.set_credit(0, 1)
+        h.quiet()
+        h.drain_log()
+        bench.gap = 1000
+        h.t2t.fire(0)
+        h.wait(100)
+        bench.end_at = bench.cycle + 3
+        h.t2t.fire(0)
+        h.quiet()
+        records = h.drain_log()
+        assert [(r.reason, r.credit) for r in records] == [
+            (Reason.COMMITTED, 0),
+            (Reason.BUCKET, 0),
+        ]
+        h.check_state()
+
+    await host(dut, 9, body)
+
+
 @pytest.mark.parametrize("flows, feed_port", [(2, 0), (16, 1)])
 def test_t2t_top(flows: int, feed_port: int) -> None:
     run("t2t_top", __file__, parameters={"FLOWS": flows, "FEED_PORT": feed_port})

@@ -41,11 +41,12 @@ tokens per partition. The session does not stop `host_token` at the next partiti
   stamping one.
 
 A host order keeps its token even if the trigger fires before the frame goes out.
-Only a committed trigger order advances the card's token counter.
+Only an order the card commits, fired by its trigger or by the host, advances its token counter.
 
 - On the card, an order takes its token only once it is sent: a send that fails never reached
   the card, so the token is used again.
-- If a hot frame cuts a host frame short, the client [retries it up to three times](#recovering-from-loss).
+- If a hot frame cuts a host frame short, the client
+  [retries it up to three times](#recovering-from-loss).
 - On the host, a send that raises is still queued and retransmitted by TCP, so the order is
   filed all the same.
 

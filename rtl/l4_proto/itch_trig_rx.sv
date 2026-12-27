@@ -9,8 +9,7 @@
 // too short for their type's fields give nothing. Nothing here waits for the FCS verdict: the
 // trigger does.
 //
-// Where it differs from the card model (docs/t2t.md): messages of fewer than 4 bytes are not
-// supported (msg_head drops a third one in a beat); the message list and the MoldUDP64 header end
+// Where it differs from the card model (docs/t2t.md): the message list and the MoldUDP64 header end
 // by the UDP length, the model's by the frame's bytes; an O message is compared late (see
 // itch_trig_win), and so are lane-4 frames' later messages.
 //
@@ -129,8 +128,8 @@ module itch_trig_rx (
     wire [15:0] pay_len = l4.udp_len - 16'(UDP_HEADER);
 
     // ------------------------------------------------------------------ messages
-    logic [1:0]       r_valid;
-    logic [1:0][15:0] r_start, r_len;
+    logic [3:0]       r_valid;
+    logic [3:0][15:0] r_start, r_len;
 
     msg_framer #(
         .HDR_SKIP(MOLD_HEADER),
@@ -147,10 +146,17 @@ module itch_trig_rx (
     logic [1:0][15:0] head_pos, head_len;
     logic [1:0][7:0]  head_byte;
 
+    // Tiny messages count toward sequence numbers but cannot hold any trigger fields.
+    // Skip them before selecting two heads so they cannot crowd out a following Add.
+    logic [3:0] head_candidates;
+    for (genvar i = 0; i < 4; i++) begin : g_candidate
+        assign head_candidates[i] = r_valid[i] && r_len[i] >= 16'd4;
+    end
+
     msg_head u_head (
         .clk, .rst, .s_axis_tdata(trig_rx_tdata), .s_axis_tkeep(trig_rx_tkeep),
         .s_axis_tvalid(trig_rx_tvalid), .s_axis_tlast(trig_rx_tlast),
-        .rec_valid(r_valid), .rec_start(r_start), .rec_len(r_len),
+        .rec_valid(head_candidates), .rec_start(r_start), .rec_len(r_len),
         .beat_at, .head_valid, .head_pos, .head_len, .head_byte, .lost()
     );
 
@@ -167,7 +173,7 @@ module itch_trig_rx (
         hq_len   <= head_len;
         hq_byte  <= head_byte;
         if (trig_rx_tvalid) begin
-            msgs <= (beat_at == '0 ? 16'd0 : msgs) + 16'(r_valid[0]) + 16'(r_valid[1]);
+            msgs <= (beat_at == '0 ? 16'd0 : msgs) + 16'($countones(r_valid));
         end
         if (rst) begin
             hq_valid <= '0;

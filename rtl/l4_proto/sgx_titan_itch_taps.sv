@@ -76,8 +76,8 @@ module sgx_titan_itch_taps
     end
 
     // ------------------------------------------------------------------ messages and type bytes
-    logic [1:0]       rec_valid;
-    logic [1:0][15:0] rec_start, rec_len;
+    logic [3:0]       rec_valid;
+    logic [3:0][15:0] rec_start, rec_len;
 
     msg_framer #(
         .HDR_SKIP(moldudp64_pkg::DOWNSTREAM_HEADER_LEN),

@@ -182,14 +182,14 @@ early view of the frame, and differs from the model in these cases:
 
 | Case | Model | Card |
 |---|---|---|
-| messages of fewer than 4 bytes | counted like any other | not supported: the framing can stop, or a message behind them in the same beat can be lost |
 | a UDP length that disagrees with the frame's bytes | the message list ends with the frame | it ends with the UDP length, and a payload under the 20-byte MoldUDP64 header is no packet |
 | the time of an Order Book ID compare | the beat with the ID's last byte | the same on lane-0 frames; up to one cycle later for a lane-4 frame's messages after its first |
 | the time of an `O` message's compare | with its message | up to 1 cycle later on lane 0 and 2 on lane 4. It only disarms, but the next message's compare can then be a single cycle behind it |
 | duplicates framed faster than one a cycle (messages under 7 bytes) | one record each | the events come one a cycle; those left when the next frame starts are lost. The entries are disarmed all the same |
 
-A message of length 0 has no type byte: the model and the card count it like any other message and
-pass over it. Two of them in a row fall under the first row above.
+The model and the card count every message, including consecutive messages shorter than
+4 bytes. Empty messages have no type byte. The card skips all messages under 4 bytes before
+`msg_head` selects the trigger heads, so a following message in the same beat can still trigger.
 
 
 - **KILL** is sticky. A write of 0, or `clear` without the key, leaves it set.

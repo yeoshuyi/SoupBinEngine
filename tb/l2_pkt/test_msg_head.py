@@ -1,7 +1,7 @@
 """cocotb tests for msg_head: each record's first byte, offset and length in the beat that
 carries it, as msg_framer announces the records.
 
-The bench plays the framer: frames of length-prefixed records (2-byte lengths, at most two
+The bench plays the framer: frames of length-prefixed records (2-byte lengths, at most four
 completing in one beat, as the framer allows) at random places, with gaps between beats. Each
 record is announced in the beat where its length completes. The heads must come in that beat, or
 in the next one for a record whose length ends in lane 7, first two in stream order; a third in
@@ -24,20 +24,13 @@ Head = tuple[int, int, int]  # (frame offset, length, first byte)
 
 
 def records(rng: random.Random, size: int) -> list[tuple[int, int]]:
-    """(length field's offset, record length) of records laid end to end from a random start;
-    no more than two lengths complete in one beat."""
+    """(length field's offset, record length) of records laid end to end from a random start."""
     out: list[tuple[int, int]] = []
     at = rng.randrange(16, 40)
     while True:
         length = rng.choice([0, 1, 2, 3, 5, 7, 12, rng.randrange(1, 60)])
         if at + 2 + length > size:
             return out
-        ends = [(p + 1) // 8 for p, _ in out[-2:]] + [(at + 1) // 8]
-        if len(ends) == 3 and len(set(ends)) == 1:  # a third length in the beat: the framer's
-            prev_at, prev_len = out.pop()  # limit, so make the last record longer
-            out.append((prev_at, prev_len + 8))
-            at += 8
-            continue
         out.append((at, length))
         at += 2 + length
 

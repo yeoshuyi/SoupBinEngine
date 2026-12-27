@@ -23,9 +23,10 @@
 // stamped with hot_tx_stamp. Each port reports its hot frames' ends (hot_tx_end,
 // hot_tx_poisoned); port 0 reports the flows the card owns and the sessions that end
 // (flow_owned, flow_end_*) and the SEQ stamped into its hot frames (hot_tx_seq_valid,
-// hot_tx_seq). The retransmit ring is read across into clk, its RAM's clock (axil_cdc); while clk
-// is stopped a read of its window is answered SLVERR, except while the host rings are in reset
-// (status.ring_reset), when the driver must not read it.
+// hot_tx_seq). Each port's trig_* are its receive taps for a trigger (see nic_port). The
+// retransmit ring is read across into clk, its RAM's clock (axil_cdc); while clk is stopped a read
+// of its window is answered SLVERR, except while the host rings are in reset (status.ring_reset),
+// when the driver must not read it.
 // Parameters : SYNC_STAGES (receive clock crossing), FLOWS (port 0's flows: 0, or 1..16),
 //              T2T (1: the tick-to-trade window is exported as m_t2t_axil_*; 0: it answers DECERR)
 // Latency    : see nic_port
@@ -77,6 +78,24 @@ module nic_core
     output logic                flow_end_valid,
     output logic [3:0]          flow_end_flow,
     output logic [63:0]         flow_end_ts,
+
+    // each port's receive taps for a trigger (nic_port's trig_*)
+    output logic [1:0]          trig_early_valid,
+    output logic [1:0][63:0]    trig_early_bytes,
+    output logic [1:0][63:0]    trig_early_prev,
+    output logic [1:0][11:0]    trig_early_blk,
+    output logic [1:0]          trig_early_shift,
+    output logic [1:0]          trig_early_last,
+    output logic [1:0][2:0]     trig_early_n,
+    output logic [1:0][63:0]    trig_rx_tdata,
+    output logic [1:0][7:0]     trig_rx_tkeep,
+    output logic [1:0]          trig_rx_tvalid,
+    output logic [1:0]          trig_rx_tlast,
+    output logic [1:0]          trig_fcs_valid,
+    output logic [1:0]          trig_fcs_bad,
+    output logic [1:0]          trig_sof,
+    output logic [1:0]          trig_class_valid,
+    output logic [1:0]          trig_class_hot,
 
     // ------------------------------------------------------------------ host side (host_clk)
     input  wire                 host_clk,
@@ -470,6 +489,14 @@ module nic_core
             .hot_rx_tdata(hot_rx_tdata[p]), .hot_rx_tkeep(hot_rx_tkeep[p]),
             .hot_rx_tvalid(hot_rx_tvalid[p]), .hot_rx_tlast(hot_rx_tlast[p]),
             .hot_rx_tuser(hot_rx_tuser[p]), .hot_rx_ts(hot_rx_ts[p]),
+            .trig_early_valid(trig_early_valid[p]), .trig_early_bytes(trig_early_bytes[p]),
+            .trig_early_prev(trig_early_prev[p]), .trig_early_blk(trig_early_blk[p]),
+            .trig_early_shift(trig_early_shift[p]), .trig_early_last(trig_early_last[p]),
+            .trig_early_n(trig_early_n[p]), .trig_rx_tdata(trig_rx_tdata[p]),
+            .trig_rx_tkeep(trig_rx_tkeep[p]), .trig_rx_tvalid(trig_rx_tvalid[p]),
+            .trig_rx_tlast(trig_rx_tlast[p]), .trig_fcs_valid(trig_fcs_valid[p]),
+            .trig_fcs_bad(trig_fcs_bad[p]), .trig_sof(trig_sof[p]),
+            .trig_class_valid(trig_class_valid[p]), .trig_class_hot(trig_class_hot[p]),
             .hot_tx_tdata(hot_tx_tdata[p]), .hot_tx_tkeep(hot_tx_tkeep[p]),
             .hot_tx_tvalid(hot_tx_tvalid[p]), .hot_tx_tready(hot_tx_tready[p]),
             .hot_tx_tlast(hot_tx_tlast[p]), .hot_tx_tuser(hot_tx_tuser[p]),

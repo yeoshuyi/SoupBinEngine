@@ -9,7 +9,8 @@
 // axil_reset_answer, between the two, answers SLVERR for an access that rst takes from the block
 // (it may or may not have taken effect) and holds new ones back while rst lasts, so the host's
 // access completes without a host reset. The block's clock (now) is a ts_counter of its own on
-// rst, so it counts as nic_core's does and compares with the flow ends' stamps.
+// rst, so it counts as nic_core's does and compares with the flow ends' stamps. Port FEED_PORT's
+// trigger taps (nic_port's trig_*) stop here for now: nothing uses them yet.
 // Parameters : SYNC_STAGES, FLOWS (port 0's flows, 1..16), FEED_PORT (0 or 1),
 //              S (MoldUDP64 sessions)
 // Latency    : receive: nic_port's path to hot_rx, then feed_rx. A host fire: axil_cdc's request,
@@ -17,6 +18,9 @@
 // Back-press.: as nic_core; none on the decode
 // Resources  : nic_core, feed_rx, t2t_top, axil_cdc, axil_reset_answer, ring_reset_bridge,
 //              ts_counter
+// Timing     : out of context on the XCKU3P at 161.13 MHz, before any feed trigger (the unused
+//              taps are trimmed): WNS clk 0.046, host_clk 1.449, rx_clk[0] 2.494, rx_clk[1]
+//              2.568 ns, TNS 0; 60.3k LUTs, 48.9k flip-flops, 126.5 block RAMs, 1 URAM
 
 `default_nettype none
 
@@ -130,6 +134,24 @@ module top_t2t
     logic [1:0][7:0]  hot_rx_tkeep;
     logic [1:0]       hot_rx_tvalid, hot_rx_tlast, hot_rx_tuser;
 
+    // both ports' receive taps for a trigger
+    logic [1:0]       trig_early_valid;
+    logic [1:0][63:0] trig_early_bytes;
+    logic [1:0][63:0] trig_early_prev;
+    logic [1:0][11:0] trig_early_blk;
+    logic [1:0]       trig_early_shift;
+    logic [1:0]       trig_early_last;
+    logic [1:0][2:0]  trig_early_n;
+    logic [1:0][63:0] trig_rx_tdata;
+    logic [1:0][7:0]  trig_rx_tkeep;
+    logic [1:0]       trig_rx_tvalid;
+    logic [1:0]       trig_rx_tlast;
+    logic [1:0]       trig_fcs_valid;
+    logic [1:0]       trig_fcs_bad;
+    logic [1:0]       trig_sof;
+    logic [1:0]       trig_class_valid;
+    logic [1:0]       trig_class_hot;
+
     // the block's order stream, into port 0
     logic [63:0] tx_tdata;
     logic [7:0]  tx_tkeep;
@@ -175,7 +197,11 @@ module top_t2t
         .s_axil_rresp, .s_axil_rvalid, .s_axil_rready, .gt_reset, .sfp0_loopback, .sfp1_loopback,
         .tx_polarity, .rx_polarity, .qpll0_lock, .tx_done, .rx_done, .power_good, .mod_abs, .los,
         .tx_fault, .drp_en, .drp_we, .drp_addr, .drp_di, .drp_do, .drp_rdy,
-        .hot_rx_tdata, .hot_rx_tkeep, .hot_rx_tvalid, .hot_rx_tlast, .hot_rx_tuser, .hot_rx_ts
+        .hot_rx_tdata, .hot_rx_tkeep, .hot_rx_tvalid, .hot_rx_tlast, .hot_rx_tuser, .hot_rx_ts,
+        .trig_early_valid, .trig_early_bytes, .trig_early_prev, .trig_early_blk, .trig_early_shift,
+        .trig_early_last, .trig_early_n, .trig_rx_tdata, .trig_rx_tkeep, .trig_rx_tvalid,
+        .trig_rx_tlast, .trig_fcs_valid, .trig_fcs_bad, .trig_sof, .trig_class_valid,
+        .trig_class_hot
     );
 
     // ------------------------------------------------------------------ the feed decode
@@ -190,6 +216,25 @@ module top_t2t
         .h_wr, .h_idx, .h_name, .h_expected, .h_valid, .h_learn,
         .h_rd_idx, .h_rd_expected, .h_rd_valid, .h_rd_learn
     );
+
+    // ------------------------------------------------------------------ the feed port's taps
+    // Selected here, not yet used: the block doesn't trigger from the feed yet.
+    wire        feed_trig_early_valid     = trig_early_valid[FEED_PORT];
+    wire [63:0] feed_trig_early_bytes     = trig_early_bytes[FEED_PORT];
+    wire [63:0] feed_trig_early_prev      = trig_early_prev[FEED_PORT];
+    wire [11:0] feed_trig_early_blk       = trig_early_blk[FEED_PORT];
+    wire        feed_trig_early_shift     = trig_early_shift[FEED_PORT];
+    wire        feed_trig_early_last      = trig_early_last[FEED_PORT];
+    wire [2:0]  feed_trig_early_n         = trig_early_n[FEED_PORT];
+    wire [63:0] feed_trig_rx_tdata        = trig_rx_tdata[FEED_PORT];
+    wire [7:0]  feed_trig_rx_tkeep        = trig_rx_tkeep[FEED_PORT];
+    wire        feed_trig_rx_tvalid       = trig_rx_tvalid[FEED_PORT];
+    wire        feed_trig_rx_tlast        = trig_rx_tlast[FEED_PORT];
+    wire        feed_trig_fcs_valid       = trig_fcs_valid[FEED_PORT];
+    wire        feed_trig_fcs_bad         = trig_fcs_bad[FEED_PORT];
+    wire        feed_trig_sof             = trig_sof[FEED_PORT];
+    wire        feed_trig_class_valid     = trig_class_valid[FEED_PORT];
+    wire        feed_trig_class_hot       = trig_class_hot[FEED_PORT];
 
     // ------------------------------------------------------------------ the trading block
     logic host_ring_rst, line_ring_rst;
@@ -272,7 +317,12 @@ module top_t2t
     );
 
     // the other port's streams and feedback, the timestamps, and the window's upper address bits
-    wire unused_ok = &{1'b0, hot_rx_ts, hot_rx_tdata, hot_rx_tkeep, hot_rx_tvalid, hot_rx_tlast,
+    wire unused_ok = &{1'b0, feed_trig_early_valid, feed_trig_early_bytes, feed_trig_early_prev,
+                       feed_trig_early_blk, feed_trig_early_shift, feed_trig_early_last,
+                       feed_trig_early_n, feed_trig_rx_tdata, feed_trig_rx_tkeep,
+                       feed_trig_rx_tvalid, feed_trig_rx_tlast, feed_trig_fcs_valid,
+                       feed_trig_fcs_bad, feed_trig_sof, feed_trig_class_valid, feed_trig_class_hot,
+                       hot_rx_ts, hot_rx_tdata, hot_rx_tkeep, hot_rx_tvalid, hot_rx_tlast,
                        hot_rx_tuser, tx_tready[1], tx_started[1], tx_end[1], tx_poisoned[1],
                        w_awaddr[16:T2T_AW], w_araddr[16:T2T_AW], 1'b0};
 

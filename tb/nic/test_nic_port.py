@@ -2,7 +2,8 @@
 
 Without flows, traffic from the host ring and the hot input loops back. With flows (an order port),
 hot frames are stamped as host frames are, their SEQs and ends are reported, and the session ends of
-card-owned flows are seen on the looped-back stream.
+card-owned flows are seen on the looped-back stream. The trigger taps show each received frame as
+it arrives.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from scapy.layers.l2 import Ether
 
 from sw.hal.flows import CtrFormat, Field, Op, ctr_cfg
 from sw.hal.match import Entry, Fields, Key, pack_table, route
+from tb.lib.eth import with_fcs
 from tb.lib.frames import FEED_GROUP, FEED_PORT, beats, feed_frame, mixed
 from tb.lib.serdes import serial_loopback
 from tb.runner import run
@@ -272,6 +274,68 @@ class Log:
     rx_ends: list[int] = field(default_factory=list)  # last beats out of the FCS strip
     session_ends: list[tuple[int, int, int]] = field(default_factory=list)  # (cycle, flow, ts)
     flow_outputs: set[tuple[int, int, int, int]] = field(default_factory=set)
+
+
+# ---------------------------------------------------------------------- the trigger taps
+# The early window's block holding the first Order Book ID byte of a feed frame.
+ID_BLOCK = 9
+
+
+@dataclass
+class Taps:
+    """One received frame as the taps show it."""
+
+    early: bytearray = field(default_factory=lambda: bytearray(SLOT_WORDS * 8 + 16))
+    block_at: dict[int, int] = field(default_factory=dict)  # early_blk -> clk cycle
+    stream: bytes = b""
+    classes: list[tuple[int, int]] = field(default_factory=list)  # (cycle, hot)
+
+
+async def _tap_watch(dut: Any, frames: list[Taps], verdicts: list[tuple[int, int]]) -> None:
+    cycle = 0
+    while True:
+        await FallingEdge(dut.clk)
+        cycle += 1
+        if int(dut.trig_sof.value):
+            frames.append(Taps())
+        if int(dut.trig_early_valid.value):
+            blk, shift = int(dut.trig_early_blk.value), int(dut.trig_early_shift.value)
+            frames[-1].block_at[blk] = cycle
+            for i, b in enumerate(int(dut.trig_early_bytes.value).to_bytes(8, "little")):
+                if (at := 8 * blk + i - 4 * shift) >= 0:
+                    frames[-1].early[at] = b
+        if int(dut.trig_rx_tvalid.value):
+            keep = int(dut.trig_rx_tkeep.value)
+            raw = int(dut.trig_rx_tdata.value).to_bytes(8, "little")
+            frames[-1].stream += bytes(b for i, b in enumerate(raw) if keep >> i & 1)
+        if int(dut.trig_class_valid.value):
+            frames[-1].classes.append((cycle, int(dut.trig_class_hot.value)))
+        if int(dut.trig_fcs_valid.value):
+            verdicts.append((cycle, int(dut.trig_fcs_bad.value)))
+
+
+@cocotb.test()
+async def the_trigger_taps_show_each_frame_and_its_class_early(dut: Any) -> None:
+    await _start(dut, preempt=False)
+    rng = random.Random(17)
+    sent = [feed_frame(rng, rng.randrange(60, 200)) for _ in range(6)]
+    sent += [f for f in (mixed(rng) for _ in range(30)) if 60 <= len(f) <= SLOT_WORDS * 8]
+    rng.shuffle(sent)
+    frames: list[Taps] = []
+    verdicts: list[tuple[int, int]] = []
+    cocotb.start_soon(_tap_watch(dut, frames, verdicts))
+    received: list[tuple[bytes, int, int, int]] = []
+    receiver = cocotb.start_soon(_host_receive(dut, len(sent), received))
+    await _host_send(dut, sent)
+    await receiver
+    assert [f.stream for f in frames] == [with_fcs(f) for f in sent]
+    assert [bytes(t.early[: len(f)]) for t, f in zip(frames, sent, strict=True)] == sent
+    assert [bad for _, bad in verdicts] == [0] * len(sent)
+    hot = [route(TABLE, f, 0)[0] >> 1 & 1 for f in sent]
+    assert [[h for _, h in t.classes] for t in frames] == [[h] for h in hot]
+    assert set(hot) == {0, 1}
+    late = [t.classes[0][0] - t.block_at[ID_BLOCK] for t in frames if ID_BLOCK in t.block_at]
+    assert late and max(late) < 0, "decided before an Order Book ID can show"
 
 
 async def _port_watch(dut: Any, log: Log) -> None:

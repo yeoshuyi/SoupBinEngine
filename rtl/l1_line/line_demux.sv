@@ -1,10 +1,10 @@
 // Receive classifier: routes each frame to the sinks its header matches in a table.
 //
-// line_hdr_fields captures the header fields as the frame arrives; every table entry
-// (line_match_entry) compares them, and the lowest-numbered matching entry decides. The frame goes
-// to that entry's sinks, plus the host sink if its mirror bit is set; with no match it goes to the
-// host sink alone. An entry with no sinks and no mirror drops what it matches. Frames are held in
-// a small buffer until their decision is made (after byte 37), then sent in order.
+// line_classify decides as the frame arrives: the lowest-numbered table entry that matches its
+// header sends it to that entry's sinks, plus the host sink if its mirror bit is set; with no match
+// it goes to the host sink alone. An entry with no sinks and no mirror drops what it matches.
+// Frames are held in a small buffer until their decision is made (after byte 37), then sent in
+// order.
 // Input: frames aligned to lane 0 with no back-pressure (eth_rx_strip_fcs's output: no FCS, tuser
 // on the last beat for a bad frame), with per-frame metadata on s_meta (for example its start
 // time) valid with the first beat. Output: one shared stream, with a tvalid per sink, and the
@@ -16,7 +16,7 @@
 // Latency    : first beat out 2 cycles after the beat holding byte 37 (6 cycles after the first
 //              beat with no input gaps), then one beat per cycle; not on the hot path
 // Back-press.: none
-// Resources  : ENTRIES x line_match_entry, DEPTH x (75 + SINKS + 4 + META_W) + 4 x META_W LUTRAM
+// Resources  : line_classify, DEPTH x (75 + SINKS + 4 + META_W) + 4 x META_W LUTRAM
 //              bits, about 200 + META_W flip-flops
 
 `default_nettype none
@@ -59,35 +59,17 @@ module line_demux
     localparam int unsigned CW = $clog2(ENTRIES + 1);
 
     // ------------------------------------------------------------------ decision
-    hdr_fields_t fields;
-    logic        is_ipv4, has_port, decided;
-
-    line_hdr_fields hdr_i (
-        .clk(clk), .rst(rst), .tdata(s_axis_tdata), .tkeep(s_axis_tkeep), .tvalid(s_axis_tvalid),
-        .tlast(s_axis_tlast), .fields(fields), .is_ipv4(is_ipv4), .has_port(has_port),
-        .done(decided)
-    );
-
-    logic [ENTRIES-1:0] hit;
-    for (genvar e = 0; e < ENTRIES; e++) begin : g_entry
-        line_match_entry match_i (
-            .key(entries[e].key), .fields(fields), .is_ipv4(is_ipv4), .has_port(has_port),
-            .match(hit[e])
-        );
-    end
-
+    logic             decided;
     logic [SINKS-1:0] route;
     logic [CW-1:0]    route_class;
-    always_comb begin
-        route       = SINKS'(1) << HOST_SINK;
-        route_class = CW'(ENTRIES);
-        for (int e = ENTRIES - 1; e >= 0; e--) begin
-            if (hit[e]) begin
-                route       = entries[e].sinks[SINKS-1:0] | (SINKS'(entries[e].mirror) << HOST_SINK);
-                route_class = CW'(e);
-            end
-        end
-    end
+
+    line_classify #(
+        .ENTRIES(ENTRIES), .SINKS(SINKS), .HOST_SINK(HOST_SINK), .HOT_SINK(HOST_SINK)
+    ) classify_i (
+        .clk(clk), .rst(rst), .entries(entries),
+        .tdata(s_axis_tdata), .tkeep(s_axis_tkeep), .tvalid(s_axis_tvalid), .tlast(s_axis_tlast),
+        .class_valid(decided), .class_hot(), .class_route(route), .class_entry(route_class)
+    );
 
     // Each frame's metadata, queued at its first beat and paired with its decision (a decision can
     // come after the next frame has started: a runt is decided 2 cycles after its last beat).

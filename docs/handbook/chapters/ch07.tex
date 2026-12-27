@@ -785,7 +785,7 @@ The whole block runs in the line clock, so the window crosses into it through on
 \toprule
 Module & Role & Latency and size \\
 \midrule
-\module{t2t\_tables} & the table port: CAM, rules (\module{t2t\_rule\_tbl}), templates, header rows (\module{t2t\_hdr\_regs}), log read & a command takes 1 to 22 cycles (CAM and rules at most 3, templates the longest); a swap also waits for the frame in flight \\
+\module{t2t\_tables} & the table port: CAM, rules (\module{t2t\_rule\_tbl}), templates, header rows (\module{t2t\_hdr\_regs}), log read & a command takes 1 to 22 cycles (address and data commands at the CAM and rules take at most 3); a swap also waits for the frame in flight \\
 \module{t2t\_rule\_tbl} & the rules in two banks of distributed RAM; the matched entry's whole row, and every entry's type and side masks in flip-flops & the row in the same cycle as the entry it is given; 1.0k LUTRAM, 0.9k flip-flops at 64 entries \\
 \module{t2t\_risk} & KILL, watchdog, buckets, poison limiter, outstanding counts, credits, auto-disarm, risk gate & decision from the cycle before; 2.2k flip-flops, 6.4k LUTs at 64 entries and 16 flows \\
 \module{t2t\_fire} & the host fire: gates, \texttt{BUSY}, commit or poison & \sig{go} 1 cycle after the write; about 110 flip-flops \\

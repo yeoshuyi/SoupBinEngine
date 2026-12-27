@@ -13,17 +13,28 @@ from tools.mock_titan.lab import Lab
 CYCLES_PER_US = 161  # 161.13 MHz, near enough for timers that do not run in this test
 
 
-def model_run() -> Observed:
+def model_lab() -> Lab:
+    """The lab on the NIC model, its ports cabled and the exchange behind port 1."""
     card = MockNic(flows=2, t2t=True)
     card.cable = {0: 1, 1: 0}
     nic = Nic(card)
     lab = Lab(exchange(), nic=nic, cable=lambda s, now, sinks: PortCable(nic, 1, s, now, sinks))
 
-    def clock(_: int) -> None:  # the card's clock runs with the lab's, as a real card's does
+    run_card_clock(lab, card)
+    return lab
+
+
+def run_card_clock(lab: Lab, card: MockNic) -> None:
+    """The card's clock runs with the lab's, as a real card's does."""
+
+    def clock(_: int) -> None:
         card.cycles += lab.step_ns * CYCLES_PER_US // 1000
 
     lab.before_step.append(clock)
-    return run(lab)
+
+
+def model_run() -> Observed:
+    return run(model_lab())
 
 
 def test_each_risk_gate_stops_a_host_fire_and_the_rest_trade() -> None:

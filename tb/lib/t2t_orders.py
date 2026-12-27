@@ -124,7 +124,10 @@ class Script:
             session.hand_off(self.lab.nic.flows(), flow)
             self.sessions.append(session)
 
-    def load(self) -> None:
+    def load(
+        self, period: int = BIG_PERIOD, outstanding: int = 2, credits: tuple[int, ...] = (3, 2, 1)
+    ) -> None:
+        """The templates and entries, and limits tight enough that `run` reaches every gate."""
         t = self.t2t
         frames = [
             self.sessions[0].client.stamped_frame(enter_order(BOOKS[0], 100), TOKEN),
@@ -142,11 +145,11 @@ class Script:
             t.write_row(Table.TEMPLATES, slot, pack_bytes(tail, ROW_WORDS[Table.TEMPLATES]))
             t.write_row(Table.CAM, entry, CamEntry(BOOKS[flow], flow, slot).words())
         t.swap()
-        t.regs.write("bucket_period", BIG_PERIOD)
-        t.regs.update("limits", bucket_burst=3, poison_burst=1, max_outstanding=2)
+        t.regs.write("bucket_period", period)
+        t.regs.update("limits", bucket_burst=3, poison_burst=1, max_outstanding=outstanding)
         t.regs.update("ctrl", arm_all=1)
-        for entry, credits in enumerate((3, 2, 1)):
-            t.set_credit(entry, credits)
+        for entry, n in enumerate(credits):
+            t.set_credit(entry, n)
 
     def wait(self, done: Callable[[], bool], what: str) -> None:
         for _ in range(STEPS):

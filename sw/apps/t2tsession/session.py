@@ -11,6 +11,10 @@ From then on:
 
 `take_back` returns the connection to the host, which carries on from the card's counter.
 
+The client recovers what is lost on the way (sw.flow.tcp). An order cut short on the line is sent
+again with a new SEQ, so it can follow frames sent after it: a Cancel already sent for it is sent
+again behind it.
+
 Tokens are decimal, 14 digits, right after the OUCH type byte. Each partition draws from its own
 range (`token_base`); host orders sent while the card owns the connection use its upper half, so
 every token's owner is known.
@@ -25,7 +29,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 
-from sw.flow.tcp import Counter, State, TcpClient
+from sw.flow.tcp import Counter, State, TcpClient, TcpError
 from sw.hal.flows import CtrFormat, Flows
 from sw.proto import ouch, soupbintcp
 from sw.proto.codec import Decoded
@@ -56,7 +60,7 @@ class OrderStatus(Enum):
     LIVE = "live"  # accepted and on the book
     DONE = "done"  # accepted, then filled or canceled, or never rested
     REJECTED = "rejected"
-    UNSENT = "unsent"  # sent through the card but cut short on the line: never reached it
+    UNSENT = "unsent"  # cut short on the line every time it was sent: never reached it
 
 
 @dataclass
@@ -88,6 +92,15 @@ def token_text(value: int) -> str:
     return f"{value:0{TOKEN_DIGITS}d}"
 
 
+def _entered_token(payload: bytes) -> str:
+    """The token of the Enter Order in a SoupBinTCP packet; empty for any other packet."""
+    packet = soupbintcp.decode(payload)
+    if packet.name != "unsequenced_data":
+        return ""
+    message = ouch.decode(packet.payload)
+    return message.text("order_token") if message.name == "enter_order" else ""
+
+
 @dataclass
 class OrderSession:
     client: TcpClient
@@ -110,6 +123,7 @@ class OrderSession:
     _card_tokens: list[list[int]] = field(default_factory=list)  # [first, end) per hand-off
     host_token: int = 0  # the next token of a host order while the card owns the connection
     _matches: set[tuple[str, int]] = field(default_factory=set)  # executions already filed
+    _cancel_sent: set[str] = field(default_factory=set)  # tokens a Cancel was sent for
 
     def __post_init__(self) -> None:
         if not self.next_token:
@@ -164,6 +178,7 @@ class OrderSession:
         """Read replies, and send a heartbeat after a second without sending."""
         self.client.poll()
         self._read(self.client.take())
+        self._follow_cuts()
         if self.state is SessionState.OPEN and self.now() - self._last_sent >= HEARTBEAT_S:
             self.heartbeats_sent += 1
             self._send(soupbintcp.encode("client_heartbeat"))
@@ -178,15 +193,31 @@ class OrderSession:
     def hand_off(self, flows: Flows, flow: int) -> None:
         """Give the connection to card flow `flow`; it stamps tokens from `next_token` on."""
         self._need_open()
+        if self.next_token >= self.token_base + HOST_TOKENS:
+            raise SessionError("the card's tokens are used up: a card reset lost its count")
         self.client.flush()
         self.client.give_to_fpga(flows, flow, TOKEN, self.next_token)
         self._card_tokens.append([self.next_token, -1])  # open until the take-back
 
     def take_back(self) -> None:
         """Take the connection back; the card's counter is the next token. Only the card's
-        trigger moved it: host orders on the card carry tokens of their own."""
-        self.next_token = self.client.take_back()
+        trigger moved it: host orders on the card carry tokens of their own.
+
+        A take-back that fails because the connection is lost still ends the hand-off's tokens.
+        After a card reset the count is gone and the trigger may have used any of them, so
+        `next_token` goes past all the card's: orders then take host tokens, and there is no
+        further hand-off with this partition's range."""
+        was_on_card = self.on_card
+        try:
+            self.next_token = self.client.take_back()
+        except TcpError:
+            if was_on_card and not self.on_card:  # the flow is the host's again, or gone
+                end = self.client.card_end
+                self.next_token = self.token_base + HOST_TOKENS if end is None else end
+                self._card_tokens[-1][1] = self.next_token
+            raise
         self._card_tokens[-1][1] = self.next_token
+        self._follow_cuts()
 
     # Orders
 
@@ -199,7 +230,8 @@ class OrderSession:
         half of the partition's range instead, and the card sends it with the token as it is."""
         self._need_open()
         on_card = self.on_card
-        token = token_text(self.host_token if on_card else self.next_token)
+        host_half = on_card or self.next_token >= self.token_base + HOST_TOKENS
+        token = token_text(self.host_token if host_half else self.next_token)
         values: dict[str, Value] = {
             "order_token": token,
             "order_book_id": order_book_id,
@@ -224,14 +256,17 @@ class OrderSession:
             self.host_token += 1
         self.orders[token] = order
         if not on_card:
-            self.next_token += 1
+            if host_half:
+                self.host_token += 1
+            else:
+                self.next_token += 1
             self._send(packet)  # on the host even a send that raises is queued and retransmitted
         return order
 
     def cancel(self, token: str) -> None:
         self._need_open()
-        payload = ouch.encode("cancel_order", {"order_token": token})
-        self._send(soupbintcp.encode("unsequenced_data", payload=payload))
+        self._send_cancel(token)
+        self._cancel_sent.add(token)
 
     def live(self) -> list[Order]:
         return [o for o in self.orders.values() if o.status in (OrderStatus.SENT, OrderStatus.LIVE)]
@@ -246,19 +281,21 @@ class OrderSession:
         live = self.client.card_token() if self.on_card else -1
         return any(first <= value < (end if end >= 0 else live) for first, end in self._card_tokens)
 
-    def _lost_before(self, token: int) -> None:
-        """The exchange answers Enter Orders in the order of the stream, and a login replays
-        what was missed before anything new, so host orders sent on the card before this one
-        and still unanswered were cut short on the line (a hot frame took it) and never went
-        out. Host tokens on the card rise across hand-offs, so this holds across them too."""
-        for o in self.orders.values():
-            if (
-                o.by_card
-                and not o.by_trigger
-                and o.status is OrderStatus.SENT
-                and int(o.token) < token
-            ):
-                o.status = OrderStatus.UNSENT
+    def _send_cancel(self, token: str) -> None:
+        payload = ouch.encode("cancel_order", {"order_token": token})
+        self._send(soupbintcp.encode("unsequenced_data", payload=payload))
+
+    def _follow_cuts(self) -> None:
+        """Act on the frames the client found cut. An Enter Order sent again follows a Cancel
+        sent after it, which the exchange then ignored: cancel again. One given up is UNSENT."""
+        for payload in self.client.take_abandoned():
+            order = self.orders.get(_entered_token(payload))
+            if order is not None and order.status is OrderStatus.SENT:
+                order.status = OrderStatus.UNSENT
+        for payload in self.client.take_cut_resends():
+            token = _entered_token(payload)
+            if token in self._cancel_sent and self.state is SessionState.OPEN:
+                self._send_cancel(token)
 
     def _file_card_token(self, m: Decoded) -> Order | None:
         """The trigger's order behind the first reply for a token the card's counter gave.
@@ -324,12 +361,6 @@ class OrderSession:
             order = self._file_card_token(m)
         if order is None:
             return  # an order from an earlier run of this account, replayed
-        if (
-            m.name in ("order_accepted", "order_rejected")
-            and order.by_card
-            and not order.by_trigger
-        ):
-            self._lost_before(int(order.token))
         if m.name == "order_accepted":
             order.order_id = m.number("order_id")
             order.status = OrderStatus.LIVE if m.number("order_state") == 1 else OrderStatus.DONE

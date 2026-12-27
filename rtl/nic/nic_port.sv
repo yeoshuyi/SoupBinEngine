@@ -16,7 +16,10 @@
 // Feedback on the port's own hot frames, tracked or not: hot_tx_end pulses when the MAC has taken
 // a hot frame's last beat, with hot_tx_poisoned if that beat had tuser (the frame goes out bad,
 // poisoned by its source or by the stamper). A frame the MAC aborted because its source left a gap,
-// against line_mux's contract, is not flagged.
+// against line_mux's contract, is not flagged. With FLOWS > 0 hot_tx_seq_valid pulses with
+// hot_tx_seq for each hot frame the stamper stamps (hot_tx_stamp, on a flow the card owns): the
+// SEQ written into it, at its first beat, so before its hot_tx_end. Host frames never pulse it: the
+// mux's tag says which input a frame came from. With FLOWS = 0 both stay 0.
 // With FLOWS > 0 a flow_watch looks for the end of a card-owned session on the stripped receive
 // stream: flow_end_valid, flow_end_flow and flow_end_ts (the frame's start time). flow_owned marks
 // the flows the card owns. With FLOWS = 0 these four stay 0.
@@ -36,7 +39,8 @@
 //              (each host ring), SYNC_STAGES (receive clock crossing), FLOWS (0, or 1..16)
 // Latency    : not on the hot path except hot_tx (one register stage, see line_mux);
 //              hot_tx_end and hot_tx_poisoned 1 cycle after the last-beat handshake at the MAC's
-//              transmit input; flow_end_valid 3 cycles after the frame's last beat leaves the FCS
+//              transmit input; hot_tx_seq_valid and hot_tx_seq 1 cycle after the first-beat
+//              handshake there; flow_end_valid 3 cycles after the frame's last beat leaves the FCS
 //              strip (see flow_watch); flow_owned 0 from the flow table
 // Back-press.: hot_tx_tready; none on receive
 // Resources  : the MAC/PCS, line_demux, line_mux, two host rings, port_stats and its crossing;
@@ -91,6 +95,8 @@ module nic_port
     input  wire                        hot_tx_stamp,
     output logic                       hot_tx_end,
     output logic                       hot_tx_poisoned,
+    output logic                       hot_tx_seq_valid,
+    output logic [31:0]                hot_tx_seq,
 
     output logic [15:0]                flow_owned,
     output logic                       flow_end_valid,
@@ -347,6 +353,7 @@ module nic_port
             .m_axis_tdata(tx_tdata), .m_axis_tkeep(tx_tkeep), .m_axis_tvalid(tx_tvalid),
             .m_axis_tready(tx_tready), .m_axis_tlast(tx_tlast), .m_axis_tuser(tx_tuser),
             .m_axis_tstart(tx_tstart), .m_hot(tx_from0), .m_aborted(tx_aborted),
+            .m_seq_valid(hot_tx_seq_valid), .m_seq(hot_tx_seq),
             .st_flow(st_flow), .st(st), .st_ctr(st_ctr),
             .frm_begin(frm_begin), .frm_begin_flow(begin_flow), .frm_end(frm_end),
             .frm_end_flow(end_flow), .frm_commit(commit), .frm_seq_adv(seq_adv),
@@ -395,6 +402,8 @@ module nic_port
         assign flow_rd_value  = '0;
         assign flow_lost      = '0;
         assign tx_from0       = mux_tag[7];
+        assign hot_tx_seq_valid = 1'b0;
+        assign hot_tx_seq       = '0;
         assign flow_owned     = '0;
         assign flow_end_valid = 1'b0;
         assign flow_end_flow  = '0;

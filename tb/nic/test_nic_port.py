@@ -1,7 +1,7 @@
 """cocotb tests for nic_port: host ring -> MAC -> line looped back -> classifier -> host ring.
 
 Without flows, traffic from the host ring and the hot input loops back. With flows (an order port),
-hot frames are stamped as host frames are, their ends are reported, and the session ends of
+hot frames are stamped as host frames are, their SEQs and ends are reported, and the session ends of
 card-owned flows are seen on the looped-back stream.
 """
 
@@ -25,7 +25,7 @@ from tb.runner import run
 
 SLOTS, SLOT_WORDS, ENTRIES, PORT = 8, 32, 4, 1
 FLOWS = 4
-END_LATENCY, SESSION_LATENCY = 1, 3
+END_LATENCY, SEQ_LATENCY, SESSION_LATENCY = 1, 1, 3
 STAMP, CTR = 1 << 25, 1 << 24  # ring header bits; the flow number is at bits 23:20
 FEED_IP = int.from_bytes(bytes(map(int, FEED_GROUP.split("."))), "big")
 TABLE = [
@@ -215,6 +215,7 @@ async def host_frames_loop_back_through_the_rings(dut: Any) -> None:
     assert len(log.hot_ends) == len(hot_frames), "one end per hot frame, without flows too"
     assert [poisoned for _, poisoned in log.hot_ends] == [0] * len(hot_frames)
     assert log.flow_outputs == {(0, 0, 0, 0)}, "no flows: the flow outputs stay 0"
+    assert log.seqs == [], "no flows: nothing is stamped"
     host_order = [g[0] for g in got]
     assert sorted(host_order) == sorted(frames + hot_frames), "every frame reached the host ring"
     assert [f for f in host_order if f not in hot_frames] == frames, "host frames in order"
@@ -265,6 +266,8 @@ class Log:
 
     cycle: int = 0
     sent: list[tuple[int, bytes, int]] = field(default_factory=list)  # into the MAC
+    starts: list[int] = field(default_factory=list)  # first beats into the MAC
+    seqs: list[tuple[int, int]] = field(default_factory=list)  # (cycle, hot_tx_seq)
     hot_ends: list[tuple[int, int]] = field(default_factory=list)  # (cycle, poisoned)
     rx_ends: list[int] = field(default_factory=list)  # last beats out of the FCS strip
     session_ends: list[tuple[int, int, int]] = field(default_factory=list)  # (cycle, flow, ts)
@@ -279,10 +282,14 @@ async def _port_watch(dut: Any, log: Log) -> None:
         if int(dut.tx_tvalid.value) and int(dut.tx_tready.value):
             keep = int(dut.tx_tkeep.value)
             raw = int(dut.tx_tdata.value).to_bytes(8, "little")
+            if not current:
+                log.starts.append(log.cycle)
             current += bytes(b for i, b in enumerate(raw) if keep >> i & 1)
             if int(dut.tx_tlast.value):
                 log.sent.append((log.cycle, current, int(dut.tx_tuser.value)))
                 current = b""
+        if int(dut.hot_tx_seq_valid.value):
+            log.seqs.append((log.cycle, int(dut.hot_tx_seq.value)))
         if int(dut.hot_tx_end.value):
             log.hot_ends.append((log.cycle, int(dut.hot_tx_poisoned.value)))
         else:
@@ -427,11 +434,35 @@ async def each_hot_frame_end_is_reported_once(dut: Any) -> None:
     await _hot(dut, ready, flow=2, stamp=False)  # a flow the card does not own
     await _hot(dut, ready, flow=0, stamp=False, poison=True)
     await _hot(dut, template, flow=0, stamp=True, poison=True)
-    assert len(log.sent) == 7
-    hot = [log.sent[i] for i in (1, 3, 4, 5, 6)]
+    await _hot(dut, template, flow=2, stamp=True)  # asking, but not the card's flow
+    assert len(log.sent) == 8
+    hot = [log.sent[i] for i in (1, 3, 4, 5, 6, 7)]
     assert hot[0][1] == ready and hot[2][1] == ready
-    assert [bad for *_, bad in hot] == [0, 0, 0, 1, 1]
+    assert [bad for *_, bad in hot] == [0, 0, 0, 1, 1, 0]
     assert log.hot_ends == [(cycle + END_LATENCY, bad) for cycle, _, bad in hot]
+    # Only the hot frames stamped on the card's flow report a SEQ: the one on the wire.
+    assert log.seqs == [
+        (log.starts[i] + SEQ_LATENCY, Ether(log.sent[i][1])[TCP].seq) for i in (3, 6)
+    ]
+
+
+@cocotb.test()
+async def a_cut_host_frame_reports_no_seq(dut: Any) -> None:
+    await _start(dut, preempt=True)
+    log = Log()
+    cocotb.start_soon(_port_watch(dut, log))
+    await _set_up(dut, 0)
+    await _own(dut, 0, True)
+    long = _order(b"U" * TOKEN_AT + bytes(TOKEN_DIGITS) + bytes(160))
+    template = _order(b"U" * TOKEN_AT + bytes(TOKEN_DIGITS))
+    host = cocotb.start_soon(_host_send(dut, [long], STAMP | CTR))
+    while not log.starts:
+        await FallingEdge(dut.clk)
+    await _hot(dut, template, flow=0, stamp=True)
+    await host
+    await Timer(2, unit="us")
+    assert [bad for *_, bad in log.sent] == [1, 0], "the host frame was cut"
+    assert log.seqs == [(log.starts[1] + SEQ_LATENCY, SEQ)]
 
 
 @cocotb.test()
@@ -457,7 +488,7 @@ async def session_ends_of_card_owned_flows_are_reported(dut: Any) -> None:
 
 
 PARAMETERS = {"PORT": PORT, "ENTRIES": ENTRIES, "SLOTS": SLOTS, "SLOT_WORDS": SLOT_WORDS}
-ORDER_TESTS = "asking_is_stamped|end_is_reported|session_ends"
+ORDER_TESTS = "asking_is_stamped|end_is_reported|reports_no_seq|session_ends"
 
 
 def test_nic_port() -> None:

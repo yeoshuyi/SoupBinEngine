@@ -3,8 +3,9 @@
 The tick-to-trade block watches the feed on the feed port. When a tapped message is for an armed
 order book, it sends a pre-built order on the order port, through a flow the card owns. This
 note describes its register and table map (`csr/t2t.yaml`) and the model of it that runs today
-(`sw/hal/mock_t2t.py`). The trigger RTL is still to come; its tests are to check it against
-this model.
+(`sw/hal/mock_t2t.py`). In RTL, `t2t_top` (`rtl/l5_t2t`) holds the registers, the tables, the
+risk controls, the host fire, the order emitter and the log, and its test checks it against this
+model through the driver. The feed trigger RTL is still to come.
 
 ## Where it sits
 
@@ -63,7 +64,8 @@ Credits, counters and the log are live, not banked.
 
 In RTL each banked table is a `lut_banked` (`rtl/l3_infra`): one `ram_sdp` per bank, both in the
 datapath clock, so a table may sit in UltraRAM, which has a single clock. Host commands (write a
-shadow word, read either bank, swap) cross from the host clock one at a time through `cdc_cmd`.
+shadow word, read either bank, swap) reach it one at a time through `cdc_cmd`; the whole block
+runs in the line clock, behind one AXI-Lite crossing (`axil_cdc`) from the host clock.
 Writes land in the shadow bank's own RAM, so they never take a cycle from the hot path. A host
 read of the active bank waits for a cycle in which the hot path does not read, and a swap waits
 for `swap_ok`, which the trigger raises between feed frames. Each hot read carries the bank it was
@@ -316,6 +318,9 @@ The card can then trade on its own flows, risk-gated, before the trigger is buil
 - A record's `tcp_seq` is the SEQ the flow stamper wrote into the order, which the NIC reports
   on `hot_tx_seq_valid` and `hot_tx_seq` as the frame's first beat leaves.
 - A header row's length above 240 is sent as 240 bytes, the whole template slot.
+- A fire in the cycle after an order's `hot_tx_end` still sees the gates from before its commit,
+  since the risk gate answers from registered state; the card has logged the commit already, so
+  if a gate stops the fire, its record comes after the commit's.
 - The card's log reads a commit's `credit` a cycle after the commit, so a host write of that
   entry's credit in the commit's own cycle shows in the record; the model applies the write after.
 

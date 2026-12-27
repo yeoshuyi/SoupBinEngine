@@ -4,6 +4,19 @@ Two sources of line data:
 - the clause 49 reference models (encoder, scrambler, serialiser) at every kind of bit offset;
 - the unmodified BSP transmitter: `capture_bsp_tx` runs on bsp_eth_mac_pcs and records its raw
   words, which the eth_rx_ll tests then replay.
+
+The FCS verdict's place against the frame is measured too (verdict_against_the_last_byte): it is
+what the card model's VERDICT_DELAY stands for. eth_rx_fcs sits after the clock crossing, so from
+the early block of a frame's last byte the stages are: the deframer's m_axis register (1), then
+eth_rx_fcs's two, so fcs_valid is high 3 cycles after the terminate block (4 after a lane-4 frame
+that ends in lanes 5..7, whose last beat goes a cycle later). The terminate block is the last
+byte's block or the next one. From the early block of byte 0, t0, fcs_valid comes 3 or 4 cycles
+(lane 0) or 4 cycles (lane 4) after beat (len - 1) // 8, len being the frame with its FCS, not
+counting cycles the receive gearbox leaves empty. The model counts from 2 cycles before t0 (the
+FIFO write and the synchroniser), so the registered verdict is first high 2 + 4 = 6 cycles after
+the last byte's beat, for the slowest alignment. The trigger's poison is registered too, so that
+no combinational path runs from the verdict into the transmit path; VERDICT_DELAY is therefore 7,
+the first cycle that register can have used it.
 """
 
 from __future__ import annotations
@@ -11,6 +24,8 @@ from __future__ import annotations
 import json
 import os
 import random
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -20,12 +35,15 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 from cocotbext.axi import AxiStreamBus, AxiStreamFrame, AxiStreamSource
 
+from sw.hal.mock_t2t import VERDICT_DELAY
 from tb.lib.baser import Scrambler, bits_of, idle_block, words_of
 from tb.lib.eth import LaneStream, fcs, with_fcs
 from tb.runner import build_dir_for, run
 
 CAPTURE_ENV = "ETH_RX_LL_CAPTURE"
 RX_PS, CLK_PS = 6206, 6144  # recovered clock vs a 1 % faster shared clock
+SOF_BEFORE_EARLY = 2  # cycles the model's count starts before the early view shows block 0
+POISON_REGISTER = 1  # the trigger's registered poison level, after the verdict
 
 
 def _line_words(stream: LaneStream, offset: int, lead_idles: int) -> list[int]:
@@ -35,7 +53,10 @@ def _line_words(stream: LaneStream, offset: int, lead_idles: int) -> list[int]:
 
 
 async def _receive(
-    dut: Any, words: list[int], rx_reset: range = range(0)
+    dut: Any,
+    words: list[int],
+    rx_reset: range = range(0),
+    probe: Callable[[], None] | None = None,
 ) -> tuple[list[tuple[bytes, bool]], list[bool]]:
     """Play raw words into the receiver, holding rx_rst while the word index is in `rx_reset`;
     return (frame bytes, tuser) per frame and FCS verdicts."""
@@ -54,6 +75,8 @@ async def _receive(
         current = b""
         while True:
             await FallingEdge(dut.clk)
+            if probe is not None:
+                probe()
             if int(dut.fcs_valid.value):
                 verdicts.append(bool(int(dut.fcs_bad.value)))
             if int(dut.m_axis_tvalid.value):
@@ -90,6 +113,67 @@ async def reference_line_at_bit_offsets(dut: Any) -> None:
         assert [f for f, _ in frames] == [p.data for p in stream.frames], f"offset {offset}"
         assert not any(cut for _, cut in frames)
         assert verdicts == [not ok for ok in good]
+
+
+@dataclass
+class _Seen:
+    """The cycles of one frame's early blocks, by block number."""
+
+    shift: int = 0
+    blocks: dict[int, int] = field(default_factory=dict)
+    terminate: int = 0
+
+
+@cocotb.test()
+async def verdict_against_the_last_byte(dut: Any) -> None:
+    """Every length modulo 8 on both start lanes: the cycle of fcs_valid against the early blocks
+    of the frame's last byte, of its end and of byte 0."""
+    lengths = [n for _ in range(3) for n in range(64, 72)]  # with the FCS
+    sent = [(n, lane) for n in lengths for lane in (0, 4)]
+    stream = LaneStream()
+    rng = random.Random(55)
+    for n, lane in sent:
+        stream.add(with_fcs(bytes(rng.getrandbits(8) for _ in range(n - 4))), lane, gap=24)
+    frames: list[_Seen] = []
+    verdicts: list[int] = []
+    cycle = 0
+
+    def probe() -> None:
+        nonlocal cycle
+        cycle += 1
+        if int(dut.early_valid.value):
+            blk = int(dut.early_blk.value)
+            if blk == 0:
+                frames.append(_Seen(int(dut.early_shift.value)))
+            frames[-1].blocks[blk] = cycle
+            if int(dut.early_last.value):
+                frames[-1].terminate = cycle
+        if int(dut.fcs_valid.value):
+            assert not int(dut.fcs_bad.value)
+            verdicts.append(cycle)
+
+    await _receive(dut, _line_words(stream, 0, 1200), probe=probe)
+    assert len(frames) == len(verdicts) == len(sent)
+    measured: dict[tuple[int, int], set[int]] = {}  # (lane, len % 8): offsets without a gap
+    for (n, lane), seen, verdict in zip(sent, frames, verdicts, strict=True):
+        assert seen.shift == lane // 4
+        t0 = seen.blocks[0]
+        last_block = (n - 1 + lane) // 8
+        last = seen.blocks[last_block]
+        # the check is a pipeline behind the deframer: the gearbox's gaps cannot move it
+        tail = int(lane == 4 and (n + lane) % 8 > 4)
+        assert verdict == seen.terminate + 3 + tail, (n, lane)
+        # the terminate block holds the last byte, or follows the block that does
+        assert max(seen.blocks) - last_block in (0, 1)
+        if seen.terminate - t0 == max(seen.blocks):  # no gap between the frame's blocks
+            assert verdict - last in (3, 4), (n, lane)
+            measured.setdefault((lane, n % 8), set()).add(verdict - t0 - (n - 1) // 8)
+    assert len(measured) == 16, f"a length class only ever had a gap: {sorted(measured)}"
+    dut._log.info("fcs_valid - t0 - beat(len - 1), by (lane, len %% 8): %s", measured)
+    for (lane, rest), offsets in measured.items():
+        assert offsets == {4 if lane == 4 or rest == 0 else 3}, (lane, rest, offsets)
+    slowest = max(max(o) for o in measured.values())
+    assert SOF_BEFORE_EARLY + slowest + POISON_REGISTER == VERDICT_DELAY
 
 
 @cocotb.test()
@@ -178,5 +262,5 @@ def test_eth_rx_ll(sync_stages: int, monkeypatch: pytest.MonkeyPatch) -> None:
         __file__,
         {"SYNC_STAGES": sync_stages},
         test_filter="reference_line_at_bit_offsets|receive_reset_mid_frame_cuts_the_frame"
-        "|bsp_tx_frames_arrive",
+        "|verdict_against_the_last_byte|bsp_tx_frames_arrive",
     )

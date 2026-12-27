@@ -27,7 +27,7 @@ def expected(rule: Rule, msg: Message) -> tuple[bool, ...]:
     msg_type, side, quantity, price = msg
     tap = TAPS.get(msg_type)
     type_ok = tap is not None and bool(rule.type_mask >> tap.bit & 1)
-    anything = Rule()  # each check on its own: every other one wide open
+    # each check on its own: every other one wide open
     side_ok = Rule(side_mask=rule.side_mask).passes(side, None, None)
     quantity_ok = Rule(quantity_min=rule.quantity_min, quantity_max=rule.quantity_max)
     price_ok = Rule(price_min=rule.price_min, price_max=rule.price_max)
@@ -36,7 +36,7 @@ def expected(rule: Rule, msg: Message) -> tuple[bool, ...]:
         type_ok,
         side_ok,
         price_ok.passes(ord("B"), None, price),
-        anything.passes(ord("B"), None, None) and quantity_ok.passes(ord("B"), quantity, None),
+        quantity_ok.passes(ord("B"), quantity, None),
     )
 
 

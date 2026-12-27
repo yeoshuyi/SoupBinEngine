@@ -344,9 +344,10 @@ The card can then trade on its own flows, risk-gated, before the trigger is buil
   taken (`hot_tx_end`), because the stamper can still poison the frame until then. On a quiet
   line that is 0 or 1 cycles after the model's `order_end` (1 when the length mod 8 is 1 to 4),
   one more for each cycle the transmit gearbox pauses, and later behind a host frame.
-  `tb/top/test_top_t2t.py` checks both this and the start block's time on the real MAC. `BUSY` lasts until
-  the cycle after it, so only one order is ever in flight and no credit is spent twice. A host
-  firing back to back can therefore see `BUSY` on the card where the model already commits.
+  `tb/top/test_top_t2t.py` checks both this and the start block's time on the real MAC. `BUSY`
+  lasts until the cycle after it, so only one order is ever in flight and no credit is spent
+  twice. A host firing back to back can therefore see `BUSY` on the card where the model already
+  commits.
   The model keeps its estimate; comparisons of the card with it go by outcome, not by cycle.
 - A record's `tcp_seq` is the SEQ the flow stamper wrote into the order, which the NIC reports
   on `hot_tx_seq_valid` and `hot_tx_seq` as the frame's first beat leaves.

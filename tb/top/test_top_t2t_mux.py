@@ -3,7 +3,8 @@ between its cages, host frames queued on port 0 and a host fire some way behind 
 without pre-emption.
 
 The order's early start reaches the MAC while it is idle, sending a host frame, in that frame's
-last block or inter-frame gap, or about to start one. Beat 0 has to be there when the MAC takes
+last block or inter-frame gap, or in the cycle it starts one. (Parking a host frame the MAC has
+not started is covered by tb/l1_line/test_line_mux.py.) Beat 0 has to be there when the MAC takes
 the start, or it aborts the frame after the block has committed to sending it. So every order
 must arrive whole (or with a bad FCS, when the stamper poisons it), the flow must advance exactly
 when the log says it committed, and the MAC may abort only the host frames that were cut.

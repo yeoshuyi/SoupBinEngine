@@ -8,8 +8,8 @@
 // go starts a frame only when none is running (busy was low the cycle before); a go during a
 // frame, its last-beat cycle included, is dropped (the fire logic's BUSY gate keeps it from
 // happening). The go cycle already carries beat 0 and tstart, so go, go_flow, go_slot and go_len
-// may be combinational from a fire condition; they must not depend on hot_tx_tready or
-// hot_tx_started. busy is high from the go cycle until the cycle the last beat is taken, and idle
+// may be combinational from a fire condition; they must not depend on hot_tx_tready,
+// hot_tx_started, busy or idle (busy includes go, so that would be a loop). busy is high from the go cycle until the cycle the last beat is taken, and idle
 // is its inverse, for the tables' swap_ok: no swap falls inside a frame, go's cycle included.
 // tstart makes the MAC send the start block while beat 0 is still in line_mux's register, and is
 // held until hot_tx_started, since the MAC may be busy with another frame or its gap. The MAC
@@ -85,7 +85,8 @@ module t2t_emit #(
     wire       start     = go && !running;
     wire [7:0] last_byte = len - 8'd1;
     wire [4:0] last_beat = last_byte[7:3];
-    wire [4:0] at        = running ? beat : 5'd0;  // beat still holds the last frame's in go's cycle
+    // beat still holds the last frame's in go's cycle
+    wire [4:0] at        = running ? beat : 5'd0;
     wire       in_head   = at < HEADER_BEATS;
     wire       take      = hot_tx_tvalid && hot_tx_tready;
     wire       tpl_take  = take && !in_head;

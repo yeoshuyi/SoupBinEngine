@@ -395,7 +395,7 @@ Register & Offset & Value & Meaning \\
 \subsection{The demultiplexer}
 
 \module{line\_\allowbreak{}demux} puts the pieces together.
-Its classifier, \module{line\_\allowbreak{}classify}, owns one \module{line\_\allowbreak{}hdr\_\allowbreak{}fields} and one \module{line\_\allowbreak{}match\_\allowbreak{}entry} per table entry; the trigger reads the same classifier's answer from each port's receive taps.
+Its classifier, \module{line\_\allowbreak{}classify}, owns one \module{line\_\allowbreak{}hdr\_\allowbreak{}fields} and one \module{line\_\allowbreak{}match\_\allowbreak{}entry} per table entry; a second \module{line\_\allowbreak{}classify} on the MAC's stream gives the trigger the same answer earlier.
 \module{line\_\allowbreak{}demux} adds the FIFOs.
 The decision for a frame is made after beat 4, but the frame's first beat has already passed.
 So the first stage holds the beats back until the decision is known.

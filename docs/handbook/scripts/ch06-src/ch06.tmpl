@@ -273,7 +273,7 @@ Register & Offset & Value & Meaning \\
 \subsection{The demultiplexer}
 
 \module{line_demux} puts the pieces together.
-Its classifier, \module{line_classify}, owns one \module{line_hdr_fields} and one \module{line_match_entry} per table entry; the trigger reads the same classifier's answer from each port's receive taps.
+Its classifier, \module{line_classify}, owns one \module{line_hdr_fields} and one \module{line_match_entry} per table entry; a second \module{line_classify} on the MAC's stream gives the trigger the same answer earlier.
 \module{line_demux} adds the FIFOs.
 The decision for a frame is made after beat 4, but the frame's first beat has already passed.
 So the first stage holds the beats back until the decision is known.

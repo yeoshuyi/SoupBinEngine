@@ -47,8 +47,8 @@
 //              and sof as eth_rx_ll's, rx_* 1 cycle after the early block (lane 0), the verdict
 //              from eth_rx_fcs, class_valid 1 cycle after the rx beat holding byte 37
 // Back-press.: hot_tx_tready; none on receive
-// Resources  : the MAC/PCS, line_classify, line_demux, line_mux, two host rings, port_stats and its crossing;
-//              with FLOWS, flow_table, flow_host, flow_stamper, flow_watch and retx_ring
+// Resources  : the MAC/PCS, line_classify, line_demux, line_mux, two host rings, port_stats and
+//              its crossing; with FLOWS, flow_table, flow_host, flow_stamper, flow_watch and retx_ring
 
 `default_nettype none
 

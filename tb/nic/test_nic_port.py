@@ -279,6 +279,11 @@ class Log:
 # ---------------------------------------------------------------------- the trigger taps
 # The early window's block holding the first Order Book ID byte of a feed frame.
 ID_BLOCK = 9
+# The header's tap latencies for a frame starting in lane 0, which is how eth_tx_ll sends: an
+# aligned beat 1 cycle after its early block, the class 1 cycle after the beat with byte 37.
+RX_TAP_LATENCY = 1
+CLASS_BEAT = 37 // 8
+CLASS_LATENCY = 1
 
 
 @dataclass
@@ -288,6 +293,7 @@ class Taps:
     early: bytearray = field(default_factory=lambda: bytearray(SLOT_WORDS * 8 + 16))
     block_at: dict[int, int] = field(default_factory=dict)  # early_blk -> clk cycle
     stream: bytes = b""
+    beat_at: list[int] = field(default_factory=list)  # clk cycle of each aligned beat
     classes: list[tuple[int, int]] = field(default_factory=list)  # (cycle, hot)
 
 
@@ -308,6 +314,7 @@ async def _tap_watch(dut: Any, frames: list[Taps], verdicts: list[tuple[int, int
             keep = int(dut.trig_rx_tkeep.value)
             raw = int(dut.trig_rx_tdata.value).to_bytes(8, "little")
             frames[-1].stream += bytes(b for i, b in enumerate(raw) if keep >> i & 1)
+            frames[-1].beat_at.append(cycle)
         if int(dut.trig_class_valid.value):
             frames[-1].classes.append((cycle, int(dut.trig_class_hot.value)))
         if int(dut.trig_fcs_valid.value):
@@ -334,6 +341,9 @@ async def the_trigger_taps_show_each_frame_and_its_class_early(dut: Any) -> None
     hot = [route(TABLE, f, 0)[0] >> 1 & 1 for f in sent]
     assert [[h for _, h in t.classes] for t in frames] == [[h] for h in hot]
     assert set(hot) == {0, 1}
+    for t in frames:
+        assert t.beat_at == [t.block_at[k] + RX_TAP_LATENCY for k in range(len(t.beat_at))]
+        assert t.classes[0][0] == t.beat_at[CLASS_BEAT] + CLASS_LATENCY
     late = [t.classes[0][0] - t.block_at[ID_BLOCK] for t in frames if ID_BLOCK in t.block_at]
     assert late and max(late) < 0, "decided before an Order Book ID can show"
 

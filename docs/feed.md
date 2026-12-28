@@ -172,8 +172,12 @@ must read the same messages and trigger fields.
   mode and lane, each sending one to three packets. `T2T_RANDOM_PACKETS` sets an exact
   packet count per slice instead. The PRNG seed is `T2T_RANDOM_SEED` (default 5) plus
   the start lane. Nightly logs the UTC date as the base seed. To repeat a run, use its
-  logged value, for example
-  `T2T_RANDOM_SEED=20261228 T2T_RANDOM_PACKETS=5000 uv run pytest -q tb/l5_t2t/test_t2t_top_trigger.py`.
+  logged value, for example:
+
+  ```sh
+  T2T_RANDOM_SEED=20261228 T2T_RANDOM_PACKETS=5000 \
+    uv run pytest -q tb/l5_t2t/test_t2t_top_trigger.py
+  ```
 
 The hosted nightly job uses synthetic inputs only. It uploads the coverage YAML from
 the board and L5 runs and each feed port's `latency.json`.

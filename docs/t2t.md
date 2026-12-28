@@ -434,11 +434,14 @@ Time is in card cycles (8 bytes a cycle), counted from the ingress frame's first
   These are the figures of a quiet line. The card is later by one cycle for each transmit gearbox
   pause, and later behind a host frame. Both are measured on the real MAC
   (`tb/top/test_top_t2t.py`).
-- **Margin.** A receive gearbox pause between the fire and the frame's end delays the verdict by
-  a cycle. The length-based prediction counts none. A transmit pause delays the emitter's last beat, which only
-  helps. A margin of 1 covers one receive pause. A late message in a packed frame can
-  pass the gate after several RX pauses because the fire cycle includes them while the
-  predicted verdict does not. The emitter still requires a good verdict in time.
+- **Margin.** The margin must cover every receive gearbox pause in the ingress frame, about
+  one for each 256 bytes. The fire cycle carries the pauses before it and the frame's end carries
+  the rest, but the length-based prediction counts none. A transmit pause delays the emitter's
+  last beat, which only helps. The default margin of 2 always covers the first message in a
+  packet, which passes the gate only in frames up to about 216 bytes. A later message in a packed
+  frame over about 512 bytes can see 3 or more pauses; with a small slack the card then sends the
+  order poisoned and logs `POISON_FCS`, although the ingress FCS was good. The emitter never
+  commits an order ahead of a good verdict.
 
 In RTL the `DEADLINE` gate is `deadline_check` (`rtl/l5_t2t`), one for each flow in
 `t2t_trigger`. It takes the ingress frame's IPv4 Total Length, the fire cycle (which carries

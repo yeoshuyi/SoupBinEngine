@@ -39,8 +39,9 @@ at 21, 8 and 17 cycles with one flop, and 22, 9.2 and 18 cycles with two.
 ## The feed trigger in RTL
 
 The figures below come from `tb/lib/fabric_probe.py` running on `top_t2t` in
-`tb/top/test_top_t2t_trigger.py`. Both this test and the [golden replay](t2t.md#golden-replay-on-rtl)
-check the fabric depth per trigger, including poisons. The probe also checks that each
+`tb/top/test_top_t2t_trigger.py`. Both this test and the
+[golden replay](t2t.md#golden-replay-on-rtl) check the fabric depth per trigger, including
+poisons. The probe also checks that each
 committed order's last emitter beat follows a good ingress FCS verdict.
 The probe starts on the recovered-clock edge that puts the first data block after the
 start block at the descrambler output. It stops on the port 0

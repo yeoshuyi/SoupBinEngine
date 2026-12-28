@@ -1102,7 +1102,7 @@ The registered poison can first use the verdict 7 cycles after the beat with the
 The poison decision is made on the emitter's last beat, 2 or 3 cycles before the order's last beat on the line.
 The gate \texttt{DEADLINE} suppresses a trigger if the verdict would come later than that beat minus \reg{deadline\_margin} cycles (reset value 2).
 For a 171-byte order in speculative mode and a message first in its packet, ingress frames up to 232 bytes including FCS pass with no margin, and up to 216 bytes with the default margin.
-The gate counts no receive gearbox pause, which can delay the verdict by a cycle, so a margin of at least 1 is wanted near the limit.
+The gate counts no receive gearbox pause, and each one delays the verdict by a cycle. The margin must cover every pause in the ingress frame, about one for each 256 bytes. The default of 2 always covers the first message in a packet. A later message in a packed frame over about 512 bytes can see 3 or more pauses; with a small slack the card then sends the order poisoned and logs \texttt{POISON\_FCS}, although the ingress FCS was good.
 Each cycle saved on the trigger path moves the order's end earlier and shrinks the limit by 8 bytes.
 The harness asserts that frames of up to 237 bytes get their verdict before the last beat is handed to the MAC on its modelled pipeline, 229 bytes once the poison's register is counted, so a change that adds a register fails CI (\file{docs/latency\_budget.md}).
 

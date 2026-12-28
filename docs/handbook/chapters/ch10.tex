@@ -211,7 +211,8 @@ With a lane-0 Add Order on port~0 and the clocks in phase, the speculative path 
 to the word holding the first bit of the order start block.
 The same order takes 15 cycles (\qty{93.090}{ns}) in fabric.
 The test selects the board's one-flop synchroniser explicitly.
-It times every trigger from the first data block at the feed port's descrambler output
+In both this test and the golden replay, \file{tb/lib/fabric\_probe.py}
+times every trigger from the first data block at the feed port's descrambler output
 to the edge that registers the order start block on port~0.
 For speculative IDs ending by byte 80, it checks both the 16-cycle and the
 \qty{100}{ns} limits. The largest observed span was \qty{93.090}{ns}.
@@ -352,7 +353,24 @@ CI is one GitHub Actions workflow (\file{.github/workflows/ci.yml}) with one job
 It runs in the \texttt{verilator/verilator:v5.050} container, installs Python through uv from the locked environment, and runs, in order: \cmd{make lint}, \cmd{make gen-check}, \cmd{make sim} and \cmd{make test-sw}.
 It runs on every pull request and on pushes to \texttt{main}.
 A second workflow (\file{commitlint.yml}) checks the commit-message format.
-A third (\file{nightly.yml}) runs the long replays on a self-hosted runner that holds the licensed captures: the feed decode at a million messages per port, and every capture through the decode.
+\file{nightly.yml} runs on a schedule or by hand. Its hosted job uses only synthetic
+inputs. It saves coverage YAML and the two ports' \file{latency.json} files.
+\begin{itemize}
+\item \texttt{GOLDEN\_SYNTH\_EVENTS} overrides each synthetic feed's 300 or 600 events.
+CI uses 150. The board bench shortens the bucket and poison periods and matching
+waits to 10\,000 cycles. Nightly sets \texttt{GOLDEN\_FULL\_WAITS=1} to restore
+100\,000 and 1\,000\,000 cycles and uses the original event counts.
+It runs the default port and lane (both zero), then \texttt{GOLDEN\_LANE=4},
+then \texttt{GOLDEN\_FEED\_PORT=1} on lane 0.
+\item \texttt{T2T\_EXTRA\_OFFSET=1} adds an RX period of 6175~ps to the three
+in \cref{tab:t2t-fabric} on both ports, making the TX clock about 0.5\,\% slow.
+\item The L5 random test normally draws 150 bursts of one to three packets per slice.
+Nightly sets \texttt{T2T\_RANDOM\_PACKETS=5000} to count individual packets instead
+and logs the UTC date (YYYYMMDD) as \texttt{T2T\_RANDOM\_SEED}. The test adds the
+lane number to that base seed (default 5). Reuse the logged base to reproduce a run.
+\end{itemize}
+The separate self-hosted job runs the feed decode at a million messages per port
+and replays every licensed capture through the decode.
 The captures never leave the runner, the job is skipped unless the repository variable \texttt{NIGHTLY\_RUNNER} is \texttt{true}, and it has no pull request trigger.
 
 CI needs no Vivado and no hardware, so it cannot check timing.

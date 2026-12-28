@@ -1,5 +1,4 @@
-"""The nightly long-replay workflow: it runs only on the self-hosted capture runner, never for a
-pull request, and its steps select tests that exist."""
+"""Nightly synthetic simulation and the separate self-hosted capture replay."""
 
 from __future__ import annotations
 
@@ -39,3 +38,29 @@ def test_it_runs_the_long_feed_and_every_capture() -> None:
     captures = steps["Every capture through the decode"]["run"]
     assert "tools/pcap_replay/test_source.py -k capture_day" in captures
     assert hasattr(test_source, "test_capture_day_into_sim_wrap_feed")
+
+
+def test_hosted_job_is_independent_of_the_capture_runner() -> None:
+    workflow = load()
+    job = workflow["jobs"]["synthetic"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert "if" not in job and "needs" not in job
+    assert "TESTDATA_DIR" not in str(job) and "capture_day" not in str(job)
+    assert job["timeout-minutes"] and workflow["concurrency"]
+    assert job["env"]["GOLDEN_FULL_WAITS"] == "1"
+    assert "GOLDEN_SYNTH_EVENTS" not in str(job)
+    assert job["env"]["T2T_EXTRA_OFFSET"] == "1"
+    assert int(job["env"]["T2T_RANDOM_PACKETS"]) == 5000
+    commands = "\n".join(s.get("run", "") for s in job["steps"])
+    assert "GOLDEN_LANE=4" in commands and "GOLDEN_FEED_PORT=1" in commands
+    assert "T2T_RANDOM_SEED" in commands and "date -u" in commands
+    for path in (
+        "tb/top/test_top_t2t_golden.py",
+        "tb/top/test_top_t2t_trigger.py",
+        "tb/l5_t2t/test_t2t_top_trigger.py",
+    ):
+        assert path in commands and (ROOT / path).is_file()
+    upload = job["steps"][-1]
+    assert upload["uses"].startswith("actions/upload-artifact@")
+    assert "coverage-*.yaml" in upload["with"]["path"]
+    assert "latency.json" in upload["with"]["path"]

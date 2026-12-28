@@ -11,6 +11,7 @@ and the registered message head (docs/t2t.md)."""
 from __future__ import annotations
 
 import logging
+import os
 import random
 from collections import Counter, deque
 from collections.abc import Callable
@@ -51,7 +52,6 @@ from tb.l5_t2t.test_t2t_top import HeldBus, flow_table, frame
 from tb.lib import trig_feed as feed
 from tb.lib.eth import LaneStream, with_fcs
 from tb.lib.t2t_cover import Coverage
-from tb.lib.test_t2t_cover import DirectedImage
 from tb.lib.trig_feed import trigger_message as message
 from tb.runner import ROOT, build_dir_for, run
 
@@ -587,7 +587,7 @@ class Host:
 
     def directed(self) -> None:
         bench = self.bench
-        image = DirectedImage(self.t2t, self.part)
+        image = feed.DirectedImage(self.t2t, self.part, frame)
         cover = Coverage()
         # Calibrate the AXI write latency before placing fires on exact cycles.
         start = bench.cycle + 5
@@ -634,7 +634,7 @@ class Host:
         bench.dut._log.info(f"{frames} frames, coverage in {path}")
         cover.closed(self.part)
 
-    def random_packets(self, count: int) -> None:
+    def random_packets(self, packets: int | None) -> None:
         """Random packets: all outcomes mixed, orders in flight across packets."""
         self.cover = Coverage(LENGTHS, masks={book: mask for book, _, mask in ENTRIES})
         rng = self.rng
@@ -650,7 +650,11 @@ class Host:
                 for _ in range(rng.choice((1, 1, 2, 3, 5)))
             ]
 
-        for i in range(count):
+        # CI keeps its original 150 draws. A packet budget counts individual
+        # frames, including those sent in bursts.
+        sent = 0
+        for i in range(150 if packets is None else packets):
+            burst = 1
             roll = rng.random()
             if roll < 0.24:
                 # the card disarms as it reads the packet, the model at its sof: an order that
@@ -668,6 +672,8 @@ class Host:
                 self.arm()
             else:
                 burst = rng.choice((1, 1, 2, 3))
+                if packets is not None:
+                    burst = min(burst, packets - sent)
                 frames = [
                     (self.packet(*body()), self.lane, rng.random() < 0.1) for _ in range(burst)
                 ]
@@ -679,7 +685,11 @@ class Host:
                 self.t2t.set_credit(rng.randrange(4), rng.choice((0, 1, 2)))
                 for f in range(self.bench.flows):
                     self.t2t.report_done(f, 200)
+            sent += burst
+            if sent == packets:
+                break
         self.check()
+        assert packets is None or sent == packets
 
 
 async def host(
@@ -858,8 +868,12 @@ async def a_swap_lands_between_back_to_back_frames(dut: Any, lane: int) -> None:
 @cocotb.test()
 @cocotb.parametrize(lane=[0, 4], confirmed=[False, True])
 async def random_packets_match_the_model(dut: Any, lane: int, confirmed: bool) -> None:
-    h = await host(dut, 5 + lane, lane, confirmed, lambda h: h.random_packets(150))
+    seed = int(os.environ.get("T2T_RANDOM_SEED", "5")) + lane
+    packets = int(os.environ["T2T_RANDOM_PACKETS"]) if "T2T_RANDOM_PACKETS" in os.environ else None
+    dut._log.info("random seed=%d lane=%d confirmed=%s packets=%s", seed, lane, confirmed, packets)
+    h = await host(dut, seed, lane, confirmed, lambda h: h.random_packets(packets))
     assert h.cover is not None
+    h.cover.dump(h.part, build_dir_for(TOP, PARAMS))
     covered = sum(n > 0 for n in h.cover.hits(h.part)["X1"].values())
     dut._log.info(f"orders {dict(h.bench.sent)}, {covered} X1 cells, {h.reasons}")
     missing = {

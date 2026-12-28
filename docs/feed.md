@@ -162,7 +162,21 @@ must read the same messages and trigger fields.
   token bucket and poison limiter periods and their matching waits to 10,000 cycles in both
   the RTL and the reference model. Set `GOLDEN_FULL_WAITS=1` for nightly runs with the original
   100,000 and 1,000,000 cycles respectively. `tb/lib/test_golden.py` always uses the original
-  scenario values.
+  scenario values. `GOLDEN_LANE` selects start lane 0 or 4 and `GOLDEN_FEED_PORT`
+  selects cage 0 or 1. Both default to 0. The [RTL replay](t2t.md#golden-replay-on-rtl)
+  runs nightly at full size on lane 0, then on lane 4, then on lane 0 with feed port 1.
+- `tb/top/test_top_t2t_trigger.py` checks both ports, both lanes and both modes at RX
+  periods of 6206, 6204 and 6208 ps. `T2T_EXTRA_OFFSET=1` adds 6175 ps, with the TX
+  clock about 0.5% slower than RX.
+- The random test in `tb/l5_t2t/test_t2t_top_trigger.py` normally makes 150 draws per
+  mode and lane, each sending one to three packets. `T2T_RANDOM_PACKETS` sets an exact
+  packet count per slice instead. The PRNG seed is `T2T_RANDOM_SEED` (default 5) plus
+  the start lane. Nightly logs the UTC date as the base seed. To repeat a run, use its
+  logged value, for example
+  `T2T_RANDOM_SEED=20261228 T2T_RANDOM_PACKETS=5000 uv run pytest -q tb/l5_t2t/test_t2t_top_trigger.py`.
+
+The hosted nightly job uses synthetic inputs only. It uploads the coverage YAML from
+the board and L5 runs and each feed port's `latency.json`.
 
 `tb/l4_proto/test_feed_rx.py` drives `feed_rx` alone with gaps between beats and also checks that
 each event comes 4 cycles after the beat holding the MoldUDP64 header's last byte.

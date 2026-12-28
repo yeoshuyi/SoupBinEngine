@@ -38,9 +38,12 @@ at 21, 8 and 17 cycles with one flop, and 22, 9.2 and 18 cycles with two.
 
 ## The feed trigger in RTL
 
-With the full `top_t2t` RTL, `tb/top/test_top_t2t_trigger.py` times every feed order,
-including poisons. The probe starts on the recovered-clock edge that puts the first
-data block after the start block at the descrambler output. It stops on the port 0
+The figures below come from `tb/lib/fabric_probe.py` running on `top_t2t` in
+`tb/top/test_top_t2t_trigger.py`. Both this test and the [golden replay](t2t.md#golden-replay-on-rtl)
+check the fabric depth per trigger, including poisons. The probe also checks that each
+committed order's last emitter beat follows a good ingress FCS verdict.
+The probe starts on the recovered-clock edge that puts the first data block after the
+start block at the descrambler output. It stops on the port 0
 transmit edge that clocks the order's start block into the scrambler. The interval
 includes the CAM, gates, registered `go` and emitter. Host fires have no feed frame.
 
@@ -61,6 +64,8 @@ for its mode from the block containing the deciding byte. With clocks in phase t
 **5 cycles speculative or 6 confirmed**. One receive period takes the block to the FIFO
 write. The pointer crosses at the next transmit edge, then the path takes exactly 3 or 4
 transmit cycles respectively. Timing the actual block accounts for lane shifts and RX pauses.
+For later messages on lane 4, the probe also waits for the registered message head
+if it comes after the deciding byte.
 
 The first speculative Add Order on port 0, lane 0, with clocks in phase took **18 cycles
 (111.708 ns) on the wire** and 15 cycles in fabric. The wire measurement runs from the word

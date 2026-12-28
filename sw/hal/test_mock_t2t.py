@@ -380,6 +380,24 @@ def test_extra_delay_moves_the_decision_across_the_deadline(confirmed: bool, las
     assert block.busy_until == sent.sof + busy_end(sent.fire, len(order_frame()), host=False)
 
 
+def test_delayed_good_verdict_can_poison_without_changing_the_gate() -> None:
+    card = Card(credits=2)
+    block = card.model.t2t
+    assert block is not None
+    fire = 80 // BYTES_PER_CYCLE + FIRE_DELAY
+    margin = 2
+    card.t2t.regs.update("ctrl", deadline_margin=margin)
+    limit = (poison_at(fire, len(order_frame())) - margin - VERDICT_DELAY + 1) * BYTES_PER_CYCLE
+    for delay in (margin, margin + 1):
+        block.verdict_delay = delay
+        card.feed(add(), pad=limit - FCS - 64 - len(add()))
+    good, late = card.t2t.read_log()
+    assert good.verdict == late.verdict == poison_at(fire, len(order_frame())) - margin
+    assert (good.reason, late.reason) == (Reason.COMMITTED, Reason.POISON_FCS)
+    assert [bad for _, bad in card.sent()] == [False, True]
+    assert card.t2t.credit(0) == 1
+
+
 def test_the_fcs_deadline() -> None:
     length = len(order_frame())
     fire = (14 + 20 + 8 + 20 + 2 + 13 + 4 - 1) // BYTES_PER_CYCLE + FIRE_DELAY

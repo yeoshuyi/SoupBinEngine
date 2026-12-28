@@ -20,7 +20,15 @@ from cocotb.triggers import ClockCycles, Event, FallingEdge, RisingEdge, Timer, 
 
 from sw.apps.t2tctl.image import enter_order
 from sw.hal.mock_nic import _PREAMBLE_FCS_GAP
-from sw.hal.mock_t2t import GO_DELAY, TCP_PAYLOAD_AT, busy_end, feed_packet, poison_at
+from sw.hal.mock_t2t import (
+    FCS,
+    GO_DELAY,
+    TCP_PAYLOAD_AT,
+    VERDICT_DELAY,
+    busy_end,
+    feed_packet,
+    poison_at,
+)
 from sw.hal.nic import (
     HEADER_BYTES,
     SLOT_BYTES,
@@ -39,7 +47,7 @@ from tb.lib.fabric_probe import CLK_PS, Probe
 from tb.lib.feed_log import H_PORTS
 from tb.lib.nic_bench import start_nic_core
 from tb.lib.t2t_cover import Coverage
-from tb.lib.trig_feed import Slice, deciding_byte
+from tb.lib.trig_feed import Slice, deciding_byte, lane4_delay
 from tb.runner import build_dir_for, run
 from tb.top.test_latency_harness import decode_tx
 from tb.top.test_top_flow import Model, check_flow
@@ -47,7 +55,10 @@ from tb.top.test_top_t2t_trigger import DATA_WORD, START_BLOCK, encode
 
 CASES = {s["name"]: s for s in golden_scenarios.specs() if s["tier"] == "T0"}
 BLOCKS = 32  # exactly 33 transceiver words
-PARAMS = {"SYNC_STAGES": 1, "FEED_PORT": 0, "FLOWS": 2}
+LANE = int(os.environ.get("GOLDEN_LANE", "0"))
+FEED_PORT = int(os.environ.get("GOLDEN_FEED_PORT", "0"))
+assert LANE in (0, 4) and FEED_PORT in (0, 1)
+PARAMS = {"SYNC_STAGES": 1, "FEED_PORT": FEED_PORT, "FLOWS": 2}
 FULL_WAITS = os.environ.get("GOLDEN_FULL_WAITS") == "1"
 SHORT_PERIOD = 10_000
 # The demux selects before ready, so the later AW/W handshake also reaches axil_cdc.
@@ -77,13 +88,25 @@ LOCK_FALL_CYCLES = 17 + 1 + 2
 LOCK_RISE_CYCLES = 66 + 1 + 2  # 64 good headers in 66 words
 
 
-def pauses(_at: int, last: int) -> int:
+def pauses(block: int) -> int:
     """Every group starts with the extra word needed to assemble 32 blocks."""
-    return (START_BLOCK + 1 + last // 8) // BLOCKS
+    return (START_BLOCK + 1 + block) // BLOCKS
+
+
+def extra_delay(at: int, last: int) -> int:
+    return lane4_delay(at, last, pauses=pauses) if LANE else pauses(last // 8)
+
+
+def placed_frame(frame: golden.FeedFrame, sof: int) -> golden.FeedFrame:
+    # The FCS pipeline follows the terminate block. A partial final beat on
+    # lane 0 saves one cycle against the gate's worst alignment (test_eth_rx_ll).
+    length = len(frame.data) + FCS
+    delay = pauses((length + LANE) // 8) - int(LANE == 0 and length % 8 != 0)
+    return replace(frame, at=sof, verdict_delay=delay)
 
 
 def build_tag(mode: str) -> str:
-    tag = f"golden-{mode}" + os.environ.get("GOLDEN_SYNTH_EVENTS", "")
+    tag = f"golden-lane{LANE}-{mode}" + os.environ.get("GOLDEN_SYNTH_EVENTS", "")
     return tag + "-full" if FULL_WAITS else tag
 
 
@@ -94,7 +117,11 @@ def scenario(name: str, mode: str) -> golden_scenarios.Scenario:
     case = golden_scenarios.build(spec)
     rules = case.image.rules
     rules = replace(rules, rules=tuple(replace(r, mode=mode) for r in rules.rules))
-    return replace(case, image=replace(case.image, rules=rules))
+    # Link loss follows the feed cage. Session traffic stays on port 0.
+    rules = replace(rules, globals=replace(rules.globals, disarm_ports=1 << FEED_PORT))
+    image = replace(case.image, rules=rules, feed=replace(case.image.feed, port=FEED_PORT))
+    stream = [replace(e, port=FEED_PORT) if isinstance(e, golden.Link) else e for e in case.stream]
+    return replace(case, image=image, stream=stream)
 
 
 def scale_waits(case: golden_scenarios.Scenario) -> golden_scenarios.Scenario:
@@ -138,6 +165,7 @@ class Feed:
     def __init__(self, dut: Any) -> None:
         self.dut = dut
         self.pending: golden.FeedFrame | None = None
+        self.session = False
         self.sent = Event()
         self.first = Event()
         self.head = 0
@@ -150,14 +178,20 @@ class Feed:
 
     async def drive(self) -> None:
         rx_clk = self.dut.u_nic.g_port[0].port_i.mac_i.rx_i.rx_clk
-        feed, other = Scrambler(), Scrambler()
+        scramblers = [Scrambler(), Scrambler()]
         idle = [idle_block()] * BLOCKS
         remaining = 0
         while True:
             frame = self.pending
+            port = 0 if self.session else FEED_PORT
+            feed, other = scramblers[port], scramblers[1 - port]
             if frame:
                 stream = LaneStream()
-                stream.add(with_fcs(frame.data, good=not frame.bad), gap=8 * START_BLOCK)
+                stream.add(
+                    with_fcs(frame.data, good=not frame.bad),
+                    0 if self.session else LANE,
+                    gap=8 * START_BLOCK,
+                )
                 blocks = stream.blocks()
                 blocks += idle[: -len(blocks) % BLOCKS]
                 words = encode(blocks, feed)
@@ -172,7 +206,7 @@ class Feed:
                         self.change = int(self.dut.u_t2t.now.value)
                         self.broken.set()
                     if remaining:
-                        if self.break_port == 0:
+                        if self.break_port == port:
                             word = 0
                         else:
                             q = 0
@@ -181,7 +215,7 @@ class Feed:
                         self.change = int(self.dut.u_t2t.now.value)
                         self.restored.set()
                         self.break_port = None
-                self.dut.serdes_rx_data.value = word | q << 64
+                self.dut.serdes_rx_data.value = word << (64 * port) | q << (64 * (1 - port))
                 if frame and not j:
                     self.sof = int(self.dut.u_t2t.now.value) + 1 + DATA_WORD
                     self.first.set()
@@ -219,6 +253,7 @@ class Feed:
         port = self.dut.u_nic.g_port[0].port_i
         core = self.dut.u_t2t
         self.sent.clear()
+        self.session = True
         self.pending = golden.FeedFrame(event.frame(image).ljust(60, b"\0"))
         last = None
         while True:
@@ -235,6 +270,7 @@ class Feed:
                 stamp = int(core.flow_end_ts.value)
                 assert stamp == self.sof + 1 and last == stamp + SESSION_LAST_CYCLES
                 await self.sent.wait()
+                self.session = False
                 return stamp, now
 
     async def host_send(
@@ -286,7 +322,11 @@ class Feed:
         # Back-to-back writes are 12 host clocks apart. Four more span
         # 25 or 26 card cycles in total. Pick the initial phase so the first
         # order avoids a TX pause, then check the actual strobe spacing.
-        phase = {"host_fire_on_the_last_busy_cycle": 5, "host_fire_after_busy": 4}
+        # Programming the other cage changes the phase at the end of setup.
+        phase = {
+            "host_fire_on_the_last_busy_cycle": (5, 11)[FEED_PORT],
+            "host_fire_after_busy": (4, 12)[FEED_PORT],
+        }
         spacing = None
         if case.name in phase:
             await ClockCycles(self.dut.host_clk, phase[case.name])
@@ -316,7 +356,7 @@ class Feed:
                 await self.sent.wait()
                 assert cycle <= self.sof < start
                 placed.append(replace(event, at=start))
-                placed.append(replace(overlap, at=self.sof))
+                placed.append(placed_frame(overlap, self.sof))
                 cycle = self.sof + (len(overlap.data) + _PREAMBLE_FCS_GAP + 7) // 8
             elif isinstance(event, golden.OrderPort):
                 stamp, end = await with_timeout(self.session_end(event, case.image), 5, "us")
@@ -333,7 +373,7 @@ class Feed:
                 self.pending = event
                 await self.sent.wait()
                 assert self.sof >= cycle
-                placed.append(replace(event, at=self.sof))
+                placed.append(placed_frame(event, self.sof))
                 # MockNic advances through preamble, FCS and interframe gap.
                 cycle = self.sof + (len(event.data) + _PREAMBLE_FCS_GAP + 7) // 8
             else:
@@ -494,7 +534,7 @@ class Capture:
             if isinstance(event, golden.Link):
                 lock ^= 1 << event.port
                 assert next(changes) == lock
-            elif isinstance(event, golden.OrderPort) or (
+            elif (isinstance(event, golden.OrderPort) and FEED_PORT == 0) or (
                 isinstance(event, golden.FeedFrame) and lock & (1 << image.feed.port)
             ):
                 frames.append(event)
@@ -505,7 +545,7 @@ class Capture:
         for rule in rules:
             lengths[rule.flow] = TCP_PAYLOAD_AT + len(enter_order(rule.order_book_id, rule))
         margin = image.rules.globals.deadline_margin
-        part = Slice(rules[0].mode == "confirmed", 0)
+        part = Slice(rules[0].mode == "confirmed", LANE)
         COVERAGE.lengths, COVERAGE.margin = lengths, margin
         COVERAGE.masks = {
             r.order_book_id: sum(1 << TAPS[ord(kind)].bit for kind in r.types) for r in rules
@@ -514,10 +554,12 @@ class Capture:
             if isinstance(feed, golden.OrderPort):
                 assert frame.lane == 0 and frame.verdict >= 0 and not frame.bad
                 continue
-            assert frame.sof == feed.at and frame.lane == 0
-            assert frame.verdict >= 0 and frame.bad == feed.bad
+            assert frame.sof == feed.at and frame.lane == LANE
+            predicted = (len(feed.data) + FCS - 1) // 8 + VERDICT_DELAY
+            assert frame.verdict + 1 == frame.sof + predicted + feed.verdict_delay
+            assert frame.bad == feed.bad
             for i, edge in enumerate(frame.blocks):
-                assert edge == frame.blocks[0] + (i + pauses(0, i * 8)) * CLK_PS
+                assert edge == frame.blocks[0] + (i + pauses(i)) * CLK_PS
             packet = feed_packet(feed.data)
             assert packet is not None
             for i, m in enumerate(packet.messages):
@@ -584,6 +626,7 @@ class Capture:
                         next(pulses),
                         r,
                         deciding_byte(r.msg_type, at, r.confirmed),
+                        type_at=at,
                         cut_cycles=CUT_CYCLES if start in cuts else 0,
                     )
                 order = self.wire(start)
@@ -629,7 +672,7 @@ async def feed_scenario(dut: Any, name: str) -> None:
         cocotb.start_soon(capture.capture_slots())
     placed = await feed.play(case, card)
     monitor.cancel()
-    want = golden.run(image, placed, extra_delay=pauses)
+    want = golden.run(image, placed, feed_port=FEED_PORT, extra_delay=extra_delay)
     capture.compare(image, placed, want)
     assert await bridge(card.counters)() == want.counters
     assert [await bridge(card.credit)(i) for i in range(len(image.rules.rules))] == want.credits
@@ -637,14 +680,17 @@ async def feed_scenario(dut: Any, name: str) -> None:
     if case.feed is None:
         assert await bridge(card.read_log)() == want.records
     COVERAGE.dump(
-        Slice(mode == "confirmed", 0), build_dir_for("top_t2t", PARAMS, tag=build_tag(mode))
+        Slice(mode == "confirmed", LANE), build_dir_for("top_t2t", PARAMS, tag=build_tag(mode))
     )
     commits = want.counters[Reason.COMMITTED]
     orders = len(capture.starts)
     dut._log.info(
-        "golden %s %s synth_events=%s waits=%s orders=%d records=%d commits=%d poisons=%d",
+        "golden %s %s lane=%d port=%d synth_events=%s waits=%s "
+        "orders=%d records=%d commits=%d poisons=%d",
         mode,
         name,
+        LANE,
+        FEED_PORT,
         os.environ.get("GOLDEN_SYNTH_EVENTS", "default"),
         "full" if FULL_WAITS else "scaled",
         orders,
@@ -654,14 +700,21 @@ async def feed_scenario(dut: Any, name: str) -> None:
     )
 
 
+def test_lane4_head_registers_advance_during_a_gearbox_pause() -> None:
+    # The type at 707 aligns from block 89. Its head is ready two cycles
+    # later, even though a pause delays block 91. The ID ends in block 90.
+    assert pauses(90) == 2 and pauses(91) == 3
+    assert lane4_delay(707, 723, pauses=pauses) == 3
+
+
 @pytest.mark.parametrize("name", ["token_bucket", "poison_limiter"])
 @pytest.mark.parametrize("mode", ["speculative", "confirmed"])
 def test_scaled_waits_preserve_reasons(name: str, mode: str) -> None:
     full = scenario(name, mode)
     scaled = scale_waits(full)
     assert golden.Wait(SHORT_PERIOD) in scaled.stream
-    before = golden.run(full.image, full.stream, extra_delay=pauses)
-    after = golden.run(scaled.image, scaled.stream, extra_delay=pauses)
+    before = golden.run(full.image, full.stream, feed_port=FEED_PORT, extra_delay=extra_delay)
+    after = golden.run(scaled.image, scaled.stream, feed_port=FEED_PORT, extra_delay=extra_delay)
     assert [r.reason for r in after.records] == [r.reason for r in before.records]
 
 

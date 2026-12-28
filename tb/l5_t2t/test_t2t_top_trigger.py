@@ -3,10 +3,10 @@ programmed with one image, frames go through the receive MAC's deframer and FCS 
 block's trigger taps (lanes 0 and 4), and a stub stands in for the order port on a quiet line: the
 MAC takes a beat a cycle from the fire's, and reports the last one 2 cycles later.
 
-The model is given each frame in the cycle the early view shows its block 0 (its sof is 2 before),
+The model sees each frame at its earliest possible decision and its original sof,
 and each host write in the cycle of the register block's strobe. The log records and the orders
-must then be the model's, cycle for cycle. On a lane-4 frame a message after the first may fire 1
-cycle after the model's (docs/t2t.md)."""
+must then be the model's, cycle for cycle. On lane 4 the bench accounts for the deciding byte
+and the registered message head (docs/t2t.md)."""
 
 from __future__ import annotations
 
@@ -87,6 +87,27 @@ def message(kind: str, book: int, price: int = 500, length: int = 0) -> bytes:
     return bytes(out)
 
 
+def deciding_byte(kind: int, at: int, confirmed: bool) -> int:
+    """Frame offset of the last field needed to decide a tapped message."""
+    tap = TAPS[kind]
+    if not confirmed:
+        return at + tap.order_book_id + 3
+    last = at + tap.side
+    for offset, size in ((tap.quantity, 8), (tap.price, 4)):
+        if offset is not None:
+            last = max(last, at + offset + size - 1)
+    return last
+
+
+def lane4_delay(at: int, last: int) -> int:
+    """Extra cycles on a gapless lane-4 frame, relative to the model's byte position."""
+    # Bytes 4..7 move to the next block. The first head comes from the early window.
+    # Later heads register one cycle after the aligned type beat, itself two cycles behind
+    # the early view (test_itch_trig_rx). Both the head and the field must be ready.
+    head = 0 if at == 64 else beat(at) + 3
+    return max(beat(last + 4), head) - beat(last)
+
+
 @dataclass
 class Frame:
     data: bytes  # without the FCS
@@ -115,7 +136,11 @@ class Bench:
         self.records: list[LogRecord] = []  # the model's
         self.model.observer = lambda record, sent: self.records.append(record)
         self.checked = 0
-        self.lanes: dict[int, int] = {}  # by a frame's sof
+        self.lane4: dict[tuple[int, int], int] = {}  # (sof, sequence) to type byte offset
+        self.pending_frames: deque[tuple[int, Frame]] = deque()
+        self.closed_at = 0
+        self.frame_open = False
+        self.swap_blocked = False
         self.blocks: deque[tuple[int, int]] = deque()
         self.frames: deque[Frame] = deque()  # not yet in the early view
         self.on_block0: Callable[[int], None] | None = None
@@ -220,7 +245,7 @@ class Bench:
                 assert int(dut.s_axil_bresp.value) == 0
                 self.strobes.append((cycle, aw))
                 self.time = cycle
-                self.model.write32(aw, w)
+                self.model.write32(aw, w, wait_for_swap=False)
                 aw, w = None, None
             prev_bvalid = bvalid
             # reads are made with the feed and the order port quiet, so the model's answer is
@@ -238,8 +263,12 @@ class Bench:
                     assert got == expected, f"{where}: card {got}, model {expected}"
             active = int(dut.u_t2t.bank_active.value)
             if active != self.active:
+                assert not self.swap_blocked, f"swap during feed frame at {cycle - 1}"
                 self.active = active
-                self.swaps.append(cycle)
+                self.swaps.append(cycle - 1)  # the edge that changed the bank
+            assert active == self.model.active, f"wrong active bank at cycle {cycle}"
+            self.swap_blocked = self.frame_open or cycle < self.closed_at
+            self.model.advance_swap(cycle, feed_open=self.swap_blocked)
 
     def _watch_feed(self) -> None:
         dut = self.dut
@@ -247,15 +276,30 @@ class Bench:
             f = self.frames.popleft()
             self.started += 1
             sof = self.cycle - EARLY
-            self.lanes[sof] = f.lane
-            self.model.on_frame(f.data, sof, f.bad)
+            self.pending_frames.append((sof, f))
+            packet = feed_packet(f.data)
+            if f.lane == 4 and packet is not None:
+                for m in packet.messages:
+                    self.lane4[sof, m.seq] = m.at
             if self.on_block0 is not None:
                 self.on_block0(self.cycle)
+        if int(dut.trig_early_valid.value) and int(dut.trig_early_blk.value) == 6:
+            self.frame_open = True
+        if self.pending_frames:
+            sof, f = self.pending_frames[0]
+            # The first possible ID ends at byte 80. Let earlier host writes reach the model
+            # before it decides the packet, and give a simultaneous decision priority.
+            if self.cycle == sof + beat(80) + FIRE_DELAY:
+                self.model.on_frame(f.data, sof, f.bad)
+                self.pending_frames.popleft()
         if int(dut.trig_rx_tvalid.value):
             self.aligned_beats += 1
             self.class_due = self.aligned_beats == 5  # the beat with byte 37
             if int(dut.trig_rx_tlast.value):
                 self.aligned_beats = 0
+                self.frame_open = False
+                self.closed_at = self.cycle + 4
+
         self.verdicts += int(dut.trig_fcs_valid.value)
 
     def _watch_trigger(self) -> None:
@@ -374,9 +418,13 @@ class Host:
         bench.checked = len(bench.records)
         assert len(card) == len(model), (card, model)
         for got, want in zip(card, model, strict=True):
-            if got != want and bench.lanes.get(want.sof) == 4 and want.fire:
-                self.late += 1
-                want = replace(want, fire=want.fire + 1, order_end=want.order_end + 1)
+            key = want.sof, want.sequence
+            if want.fire and key in bench.lane4:
+                at = bench.lane4[key]
+                last = deciding_byte(want.msg_type, at, want.confirmed)
+                delay = lane4_delay(at, last)
+                self.late += delay
+                want = replace(want, fire=want.fire + delay, order_end=want.order_end + delay)
             assert got == want
         for name in ("log_head", "mold_next_lo", "mold_next_hi", "bank"):
             self.regs.read(name)
@@ -513,37 +561,59 @@ class Host:
             assert (reasons, sofs) == ([Reason.NO_CREDIT] * 2, [1])
             self.arm()
 
+        if not self.confirmed and self.lane == 0:
+            # The other requester decides one cycle after the last token goes. Only BUSY
+            # is visible then. Two cycles later the bucket gate takes priority.
+            self.regs.write("limits", word("limits", bucket_burst=1, poison_burst=4))
+            self.regs.write("bucket_period", 100_000)
+            for book, entry, after in ((100, 0, -1), (102, 2, 1), (103, 3, 2)):
+                reasons, _ = collide(book, entry, after)
+                stop = Reason.BUCKET if after == 2 else Reason.BUSY
+                assert reasons == [stop, Reason.COMMITTED]
+
+    def trigger_buckets(self) -> None:
+        """Each trigger spends its own flow's token, regardless of the host fire selector."""
+        self.regs.write("limits", word("limits", bucket_burst=1, poison_burst=4))
+        self.regs.write("bucket_period", 100_000)
+        for book in (102, 100):
+            self.feed(message("A", book))
+            assert self.check() == [Reason.COMMITTED]
+            self.feed(message("A", book))
+            assert self.check() == [Reason.BUCKET]
+
     def swap_in_traffic(self) -> None:
-        """Back-to-back frames: a swap lands between two of them, not at the end of the burst."""
+        """An order spans the swap. The next frame uses a different image."""
         bench = self.bench
-        frames = [(self.packet(message("A", 100)), self.lane, False) for _ in range(12)]
-        bench.send(frames, gap=5)
+        # Change the rule and the order bytes. An old order must finish from its own slot.
+        template = frame(2, LENGTHS[2])[HEADER_BYTES:-16] + bytes(16)
+        self.t2t.write_row(Table.TEMPLATES, 2, pack_bytes(template, 48))
+        self.t2t.write_row(Table.RULES, 2, Rule(type_mask=1, price_max=400).words())
+        frames = [(self.packet(message("A", 102)), self.lane, False) for _ in range(80)]
+        bench.send(frames, gap=8)
+        frame_cycles = bench.frames[1].start - bench.frames[0].start
         swapped, sent = len(bench.swaps), len(bench.strobes)
         self.wait(60)
         self.t2t.swap()
         strobe = next(c for c, a in bench.strobes[sent:] if a == BLOCK.register("bank").address(0))
         assert len(bench.swaps) == swapped + 1
-        assert bench.swaps[-1] - strobe < 40, "the swap waited past a frame's boundary"
-        assert bench.blocks, "the burst was still coming in"
-        self.check()
+        assert bench.swaps[-1] - strobe <= frame_cycles + 4
+        assert bench.blocks, "the burst ended before the swap"
+        reasons = self.check()
+        assert Reason.COMMITTED in reasons and Reason.POISON_RULE in reasons
 
     def at_deadline(self, messages: list[bytes]) -> bool:
-        """Whether a message after the packet's first is 1 cycle too late for DEADLINE as the model
-        times it, for some flow's order: fired a cycle later, it would be in time."""
+        """Would a one-cycle shift turn DEADLINE into a fire for any flow?"""
         data = feed.frame(feed.payload(1, len(messages), messages))
         packet = feed_packet(data)
         assert packet is not None
         verdict = beat(14 + int.from_bytes(data[16:18], "big") + FCS - 1) + VERDICT_DELAY
-        for m in packet.messages[1:]:
-            tap = TAPS.get(data[m.at])
-            if tap is None:  # an O message
+        for m in packet.messages:
+            if data[m.at] not in TAPS:
                 continue
-            if self.confirmed:
-                ends = [m.at + tap.side]
-                ends += [m.at + o + n - 1 for o, n in ((tap.quantity, 8), (tap.price, 4)) if o]
-                fire = beat(max(ends)) + CONFIRMED_DELAY
-            else:
-                fire = beat(m.at + tap.order_book_id + 3) + FIRE_DELAY
+            last = deciding_byte(data[m.at], m.at, self.confirmed)
+            if not lane4_delay(m.at, last):
+                continue
+            fire = beat(last) + (CONFIRMED_DELAY if self.confirmed else FIRE_DELAY)
             if any(poison_at(fire, length) == verdict + 2 - 1 for length in LENGTHS):
                 return True
         return False
@@ -553,7 +623,7 @@ class Host:
         rng = self.rng
         books = (100, 100, 100, 101, 102, 103, 999)
 
-        # a lane-4 frame's later messages can be a cycle late, which at a BUSY or DEADLINE
+        # A lane-4 decision can be a cycle late, which at a BUSY or DEADLINE
         # boundary is another outcome: its packets are kept short of the first and off the second
         sizes = (1, 1, 2, 3, 5) if self.lane == 0 else (1, 1, 2, 3)
 
@@ -644,6 +714,11 @@ async def mold_and_state_disarms_match_the_model(dut: Any, lane: int, confirmed:
 @cocotb.parametrize(lane=[0, 4], confirmed=[False, True])
 async def a_host_fire_meets_a_trigger_decision(dut: Any, lane: int, confirmed: bool) -> None:
     await host(dut, 3, lane, confirmed, Host.host_fire_meets_trigger)
+
+
+@cocotb.test()
+async def triggers_spend_their_own_flows_bucket(dut: Any) -> None:
+    await host(dut, 9, 0, False, Host.trigger_buckets)
 
 
 @cocotb.test()

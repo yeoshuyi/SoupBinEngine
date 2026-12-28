@@ -612,7 +612,8 @@ Frames must be at least a cycle apart, which the MAC's inter-frame gap and pream
 The last beat's \sig{tuser} (bad FCS) keeps the session entry where it was.
 The records do not wait for the verdict; whatever acts on them holds them against it.
 \file{rtl/top/top\_feed.sv} is \module{nic\_core} with \module{feed\_rx} on \sig{hot\_rx[FEED\_PORT]} (a build parameter, 0 by default).
-The session table's ports and the events and records are plain ports: the trading block's trigger reads the taps itself and does not use them (\cref{sec:t2t-trigger}).
+The session table's ports and the events and records are plain ports: the trading block's
+trigger reads the taps itself and does not use them (\cref{sec:t2t-trigger}).
 It is a simulation top: no build script targets it.
 The module header gives 16\,013 LUTs and 3\,981 flip-flops for \module{feed\_rx} with four sessions.
 

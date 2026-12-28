@@ -18,8 +18,10 @@
 // read 0). A rule row is 8 words in t2t_rule_tbl. A template slot is 48 words split over
 // two RAMs: word 2k goes to the even one and word 2k+1 to the odd one, both at {slot, k} (32
 // places a slot, 24 used), so beat k of a slot is one read at {slot, k} with word 2k in the low
-// half. The hot path's template read port is tpl_rd_* (it reads the live bank); a host read of the
-// live templates waits for a cycle with rd_en low. rule_row is the live rule row of the CAM's
+// half. The emitter reads the header and template from the bank live at go, selected by
+// emit_shadow. A host read of the same template bank waits for a free cycle. A write to the
+// shadow headers or templates waits while the emitter still uses that bank. The CSR holds
+// tbl_wdata until the next write. rule_row is the live rule row of the CAM's
 // hit_idx, in the same cycle as the hit, and rule_masks every live entry's type and side masks
 // (t2t_rule_tbl). The log RAM is outside: log_rd_data must follow log_rd_en by one cycle.
 //
@@ -33,7 +35,7 @@
 //                swap           13 with the cursor at the CAM, rules, headers or log; 22 at
 //                               templates; 12 outside; plus the wait for swap_ok
 //                after reset    2
-//              (a fetch from the live templates also waits for its free cycle)
+//              plus any wait for a free template read port or a shadow bank still in use
 // Back-press.: busy
 // Resources  : obid_cam, t2t_hdr_regs, t2t_rule_tbl and two lut_banked (W 32): 2 x 64 SLOTS x
 //              32 bits of block RAM
@@ -97,12 +99,16 @@ module t2t_tables #(
     output logic [7:0][31:0]    rule_row,      // of hit_idx
     output logic [N-1:0][6:0]   rule_masks,    // {side mask, type mask} of every entry
 
-    // templates, live bank
+    // the emitter follows its bank across swaps
+    output logic                swap_now,
+    input  wire                 emit_shadow,
+
+    // templates
     input  wire                 tpl_rd_en,
     input  wire  [TAW-1:0]      tpl_rd_addr,   // {slot, beat}
     output logic [63:0]         tpl_rd_data,
 
-    // header rows, live bank (t2t_hdr_regs)
+    // header rows (t2t_hdr_regs)
     output logic [F-1:0][31:0]  hdr_len,
     output logic [F-1:0]        hdr_ok,
     input  wire  [FW-1:0]       hdr_sel,
@@ -164,12 +170,16 @@ module t2t_tables #(
     // ------------------------------------------------------------------ commands
     wire idle     = state == S_IDLE;
     wire swap_req = bank_wr && bank_swap;
-    wire do_write = idle && tbl_wdata_wr && wr_ok;
+    logic write_wait;
+    wire protect_shadow = emit_shadow && (tbl_cursor_table == TBL_HEADERS ||
+                                          tbl_cursor_table == TBL_TEMPLATES);
+    wire write_req = idle && (tbl_wdata_wr || write_wait) && wr_ok;
+    wire do_write = write_req && !protect_shadow;
     wire do_read  = state == S_FETCH && rd_ok;
     wire do_swap  = idle && swap_req;
-    wire swap_now = state == S_SWAP && arm_count == SWAP_ARM && swap_ok;
+    assign swap_now = state == S_SWAP && arm_count == SWAP_ARM && swap_ok;
 
-    assign busy            = !idle || tbl_addr_wr || tbl_wdata_wr || swap_req;
+    assign busy            = !idle || write_wait || tbl_addr_wr || tbl_wdata_wr || swap_req;
     assign range_error_set = (tbl_wdata_wr && !wr_ok) || (tbl_rdata_rd && !rd_ok);
 
     wire at_cam     = tbl_cursor_table == TBL_CAM;
@@ -194,6 +204,7 @@ module t2t_tables #(
     end
 
     always_ff @(posedge clk) begin
+        write_wait <= !rst && write_req && protect_shadow;
         case (state)
             S_IDLE: begin
                 if (tbl_addr_wr) begin
@@ -261,7 +272,8 @@ module t2t_tables #(
         .h_wr(do_write && at_headers), .h_row(tbl_cursor_row[FW-1:0]),
         .h_word(tbl_cursor_word[3:0]), .h_wdata(tbl_wdata), .h_rd(do_read && at_headers),
         .h_rd_live(tbl_cursor_from_active), .h_rdata(hdr_rdata), .swap(swap_now), .live(),
-        .len(hdr_len), .header_ok(hdr_ok), .sel(hdr_sel), .head(hdr_head)
+        .len(hdr_len), .header_ok(hdr_ok), .head_shadow(emit_shadow),
+        .sel(hdr_sel), .head(hdr_head)
     );
 
     wire [1:0] lut_op = do_swap ? OP_SWAP
@@ -280,7 +292,8 @@ module t2t_tables #(
     wire [TAW-1:0] tpl_addr = {tbl_cursor_row[TAW-6:0], tbl_cursor_word[5:1]};
 
     lut_banked #(.W(32), .DEPTH(32 * SLOTS)) u_tpl_even (
-        .clk, .rst, .rd_en(tpl_rd_en), .rd_addr(tpl_rd_addr), .rd_data(tpl_rd_data[31:0]),
+        .clk, .rst, .rd_shadow(emit_shadow),
+        .rd_en(tpl_rd_en), .rd_addr(tpl_rd_addr), .rd_data(tpl_rd_data[31:0]),
         .swap_ok(swap_now), .live(), .swapped(),
         .h_clk(clk), .h_rst(rst), .h_go(do_swap || (lut_go && at_tpl && !at_tpl_odd)),
         .h_op(lut_op), .h_addr(tpl_addr), .h_wdata(tbl_wdata), .h_busy(even_busy),
@@ -288,7 +301,8 @@ module t2t_tables #(
     );
 
     lut_banked #(.W(32), .DEPTH(32 * SLOTS)) u_tpl_odd (
-        .clk, .rst, .rd_en(tpl_rd_en), .rd_addr(tpl_rd_addr), .rd_data(tpl_rd_data[63:32]),
+        .clk, .rst, .rd_shadow(emit_shadow),
+        .rd_en(tpl_rd_en), .rd_addr(tpl_rd_addr), .rd_data(tpl_rd_data[63:32]),
         .swap_ok(swap_now), .live(), .swapped(),
         .h_clk(clk), .h_rst(rst), .h_go(do_swap || (lut_go && at_tpl_odd)),
         .h_op(lut_op), .h_addr(tpl_addr), .h_wdata(tbl_wdata), .h_busy(odd_busy),

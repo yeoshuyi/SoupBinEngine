@@ -64,15 +64,20 @@ The card side is built bottom-up, and the last piece of the hot path is the trig
     Retransmit ring & built & simulation \\
     Feed decode (MoldUDP64, ITCH field taps) & built, in a simulation top & simulation \\
     Trading block: tables, risk controls, host fire, order stream, log & built, in a simulation top & simulation \\
-    Feed trigger (decode to CAM, rules, fire) & built, in the same top & simulation, against the card model \\
+    Feed trigger (decode to CAM, rules, fire) & built, in the same top & simulation, against the
+card model \\
     Host order book, order sessions, strategy, console & built & unit tests \\
     \bottomrule
   \end{tabularx}
 \end{table}
 
-The consequence for this book is that the card-side tick-to-trade path is RTL that has not run on the board as a whole.
-The MAC, the classifier, the mux, the flow stamper, the host rings, the feed decode and the trading block with its feed trigger are RTL.
-The trigger is specified by a Python model (\file{sw/hal/mock\_t2t.py}), which its tests compare it with, and by a cycle-accurate latency harness (\file{tb/top/test\_latency\_harness.py}) that wires the real MAC and PCS to decision stages modelled register by register.
+The consequence for this book is that the card-side tick-to-trade path is RTL that has not run
+on the board as a whole.
+The MAC, the classifier, the mux, the flow stamper, the host rings, the feed decode and the
+trading block with its feed trigger are RTL.
+The trigger is specified by a Python model (\file{sw/hal/mock\_t2t.py}), which its tests compare
+it with, and by a cycle-accurate latency harness (\file{tb/top/test\_latency\_harness.py}) that
+wires the real MAC and PCS to decision stages modelled register by register.
 The board tops tie the hot-path ports off, and the trading block is in \file{rtl/top/top\_t2t.sv} only, so today no frame leaves the board by itself.
 \Cref{ch:t2t} explains that boundary in detail.
 

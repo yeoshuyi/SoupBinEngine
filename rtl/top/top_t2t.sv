@@ -312,14 +312,17 @@ module top_t2t
     );
 
     // the other port's streams and feedback, the timestamps, and the window's upper address bits
+    localparam int unsigned OTHER_PORT = 1 - FEED_PORT;
     wire unused_ok = &{1'b0, hot_rx_ts, hot_rx_tdata, hot_rx_tkeep, hot_rx_tvalid, hot_rx_tlast,
                        hot_rx_tuser, tx_tready[1], tx_started[1], tx_end[1], tx_poisoned[1],
-                       trig_early_valid[1 - FEED_PORT], trig_early_bytes[1 - FEED_PORT], trig_early_prev[1 - FEED_PORT],
-                       trig_early_blk[1 - FEED_PORT], trig_early_shift[1 - FEED_PORT], trig_early_last[1 - FEED_PORT],
-                       trig_early_n[1 - FEED_PORT], trig_rx_tdata[1 - FEED_PORT], trig_rx_tkeep[1 - FEED_PORT],
-                       trig_rx_tvalid[1 - FEED_PORT], trig_rx_tlast[1 - FEED_PORT], trig_fcs_valid[1 - FEED_PORT],
-                       trig_fcs_bad[1 - FEED_PORT], trig_sof[1 - FEED_PORT], trig_class_valid[1 - FEED_PORT],
-                       trig_class_hot[1 - FEED_PORT],
+                       trig_early_valid[OTHER_PORT], trig_early_bytes[OTHER_PORT],
+                       trig_early_prev[OTHER_PORT], trig_early_blk[OTHER_PORT],
+                       trig_early_shift[OTHER_PORT], trig_early_last[OTHER_PORT],
+                       trig_early_n[OTHER_PORT], trig_rx_tdata[OTHER_PORT],
+                       trig_rx_tkeep[OTHER_PORT], trig_rx_tvalid[OTHER_PORT],
+                       trig_rx_tlast[OTHER_PORT], trig_fcs_valid[OTHER_PORT],
+                       trig_fcs_bad[OTHER_PORT], trig_sof[OTHER_PORT], trig_class_valid[OTHER_PORT],
+                       trig_class_hot[OTHER_PORT],
                        w_awaddr[16:T2T_AW], w_araddr[16:T2T_AW], 1'b0};
 
 endmodule

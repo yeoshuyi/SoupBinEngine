@@ -11,7 +11,7 @@
 // Everything is in clk, block_lock, the NIC's feedback and the feed port's taps included. The
 // AXI-Lite slave takes one access at a time (axil_cdc), and busy holds the next one back while the
 // table port works: wire it to axil_cdc's dst_hold. A swap waits for the feed frame the trigger is
-// working on (t2t_feed_open) and for the order being sent, so busy does too.
+// working on (t2t_feed_open) and the host fire handoff. An order keeps its bank across a swap.
 //
 // The order port (nic_port): hot_tx_tstart is held until the MAC reports the frame's start
 // (hot_tx_started). tx_seq_valid is a pulse with the SEQ the stamper put into the card's
@@ -171,7 +171,8 @@ module t2t_top #(
         .tbl_addr_word, .tbl_addr_row, .tbl_addr_table, .tbl_addr_autoinc,
         .tbl_addr_from_active, .tbl_addr_wr, .tbl_wdata, .tbl_wdata_wr, .tbl_rdata,
         .credit_cmd_entry, .credit_cmd_value, .credit_cmd_add, .credit_cmd_wr, .credit_sel,
-        .credit, .log_head, .log_tail, .mold_next_lo(mold_next[31:0]), .mold_next_hi(mold_next[63:32]),
+        .credit, .log_head, .log_tail,
+        .mold_next_lo(mold_next[31:0]), .mold_next_hi(mold_next[63:32]),
         .tbl_cursor_word, .tbl_cursor_row, .tbl_cursor_table, .tbl_cursor_autoinc,
         .tbl_cursor_from_active, .tbl_status_range_error(),
         .tbl_status_range_error_set(range_error_set),
@@ -261,7 +262,7 @@ module t2t_top #(
     logic [LW-1:0]               log_rd_row;
     logic [3:0]                  log_rd_word;
     logic [31:0]                 log_rd_data;
-    logic                        swap_ok;
+    logic                        swap_ok, swap_now, emit_shadow;
     logic [CAM_ENTRIES-1:0]      take, match;
     logic [5:0]                  hit_idx;
     logic [3:0]                  hit_flow;
@@ -284,7 +285,7 @@ module t2t_top #(
         .tbl_addr_from_active, .tbl_addr_wr, .tbl_wdata, .tbl_wdata_wr, .tbl_rdata_rd, .tbl_rdata,
         .tbl_cursor_word, .tbl_cursor_row, .tbl_cursor_table, .tbl_cursor_autoinc,
         .tbl_cursor_from_active, .range_error_set, .bank_swap, .bank_wr, .active(bank_active),
-        .busy, .swap_ok,
+        .busy, .swap_ok, .swap_now, .emit_shadow,
         .in_valid, .in_first, .in_last, .in_mask, .in_word, .take, .match, .hit(), .hit_idx,
         .hit_flow, .hit_slot, .live_valid, .live_flow, .live_slot, .rule_row, .rule_masks,
         .tpl_rd_en, .tpl_rd_addr, .tpl_rd_data,
@@ -349,7 +350,7 @@ module t2t_top #(
 
     wire [3:0] cam_flow = live_flow[fire_entry];
 
-    logic          fire_go, emit_idle, swap_hold;
+    logic          fire_go, swap_hold;
     logic          host_fire, inflight_busy, tx_poison, end_feed;
     logic [5:0]    order_end;
     logic [FW-1:0] fire_go_flow;
@@ -406,7 +407,7 @@ module t2t_top #(
         .clk, .rst, .fire_wr(host_fire), .fire_entry, .allow, .reason,
         .cam_valid(live_valid[fire_entry]), .cam_flow, .cam_slot(live_slot[fire_entry]),
         .len(flow_len[cam_flow]), .header_ok(flow_header_ok[cam_flow]), .busy(inflight_busy),
-        .emit_idle, .go(fire_go), .go_flow(fire_go_flow), .go_slot(fire_go_slot),
+        .go(fire_go), .go_flow(fire_go_flow), .go_slot(fire_go_slot),
         .go_len(fire_go_len), .bucket_take(fire_take), .bucket_flow(fire_take_flow),
         .stop(fire_stop), .stop_reason(fire_stop_reason), .stop_entry, .stop_flow, .order_end,
         .swap_hold
@@ -423,11 +424,11 @@ module t2t_top #(
         .end_flow, .end_sof, .end_order_end, .end_feed
     );
 
-    assign swap_ok = !feed_open && emit_idle && !swap_hold;
+    assign swap_ok = !feed_open && !swap_hold;
 
     t2t_emit #(.F(FLOWS), .SLOTS(TPL_SLOTS)) u_emit (
-        .clk, .rst, .go, .go_flow, .go_slot, .go_len, .busy(), .idle(emit_idle),
-        .poison(tx_poison),
+        .clk, .rst, .go, .go_flow, .go_slot, .go_len, .busy(), .idle(),
+        .poison(tx_poison), .swap_now, .emit_shadow,
         .sel(hdr_sel), .head(hdr_head), .tpl_rd_en, .tpl_rd_addr, .tpl_rd_data,
         .hot_tx_tdata, .hot_tx_tkeep, .hot_tx_tvalid, .hot_tx_tready, .hot_tx_tlast,
         .hot_tx_tuser, .hot_tx_tstart, .hot_tx_started, .hot_tx_flow, .hot_tx_ctr, .hot_tx_stamp

@@ -62,7 +62,6 @@ class Bench:
         self.write("ctrl", word("ctrl", arm_all=1))
         self.go_at: int | None = None  # the cycle go must be high
         self.go_fields = (0, 0, 0)
-        self.emit_end = -1  # the last cycle the emitter is busy
         self.end_at: int | None = None  # the hot_tx_end cycle of the order in flight
         self.end_poisoned = False
         self.in_flight: LogRecord | None = None
@@ -109,7 +108,9 @@ class Bench:
             return Reason.BAD_TEMPLATE
         if limit and m.outstanding[flow] >= limit:
             return Reason.OUTSTANDING
-        if period and m.buckets[flow].refill(self.now - 1, period, burst) == 0:
+        # go follows a take by one cycle. The registered gate still sees that token.
+        just_taken = self.now == self.go_at and flow == self.go_fields[0]
+        if period and not just_taken and m.buckets[flow].refill(self.now - 1, period, burst) == 0:
             return Reason.BUCKET
         poison_period = m._reg("poison_period")
         poison_burst = BLOCK.register("limits").field("poison_burst").get(m._reg("limits"))
@@ -125,7 +126,6 @@ class Bench:
             "cam_slot", "len", "header_ok", "hot_tx_end", "hot_tx_poisoned",
         ):  # fmt: skip
             getattr(dut, name).value = 0
-        dut.emit_idle.value = 1
         dut.rst.value = 1
         await ClockCycles(dut.clk, 3)
         await FallingEdge(dut.clk)
@@ -152,7 +152,6 @@ class Bench:
             assert got == self.go_fields
         ending = now == self.end_at
         dut.now.value = now
-        dut.emit_idle.value = int(now > self.emit_end)
         # the port only raises poisoned with end; a stray end is ignored with nothing in flight
         stray = self.in_flight is None and self.rng.random() < 0.05
         dut.hot_tx_end.value = int(ending or stray)
@@ -195,7 +194,7 @@ class Bench:
             )
             assert got_stop == (record.reason, record.entry, record.flow, record.order_end)
             assert (record.sof, record.fire) == (now, 0)
-        assert int(dut.swap_hold.value) == (fired or go or now <= self.emit_end), f"cycle {now}"
+        assert int(dut.swap_hold.value) == (fired or go), f"cycle {now}"
         await FallingEdge(dut.clk)
         self.now += 1
         return result
@@ -242,11 +241,8 @@ class Bench:
         self.go_at = self.now + 1
         self.go_fields = (cam.flow, cam.slot, cut)
         if early:
-            self.emit_end = self.go_at
             self.end_at = self.go_at + 1
         else:
-            # t2t_emit's last beat: go, then the beats, one held a cycle for the preamble
-            self.emit_end = self.go_at - 1 + (cut + 7) // 8 + stall
             self.end_at = port_end(self.now, length) + stall + drain
             assert self.end_at >= self.now + order_end(length)
         self.end_poisoned = poison

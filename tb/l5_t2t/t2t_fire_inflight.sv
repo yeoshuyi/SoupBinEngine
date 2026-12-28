@@ -24,7 +24,6 @@ module t2t_fire_inflight #(
     input  wire  [31:0]   len,
     input  wire           header_ok,
 
-    input  wire           emit_idle,
     output logic          go,
     output logic [FW-1:0] go_flow,
     output logic [SW-1:0] go_slot,
@@ -57,7 +56,7 @@ module t2t_fire_inflight #(
 
     t2t_fire #(.F(F), .SLOTS(SLOTS)) fire_i (
         .clk, .rst, .fire_wr(host_fire), .fire_entry, .allow, .reason, .cam_valid, .cam_flow,
-        .cam_slot, .len, .header_ok, .busy, .emit_idle, .go, .go_flow, .go_slot, .go_len,
+        .cam_slot, .len, .header_ok, .busy, .go, .go_flow, .go_slot, .go_len,
         .bucket_take, .bucket_flow, .stop, .stop_reason, .stop_entry, .stop_flow,
         .order_end(stop_order_end), .swap_hold
     );

@@ -81,14 +81,20 @@ In RTL the templates are in `lut_banked` (`rtl/l3_infra`): one `ram_sdp` per ban
 datapath clock, so a table may sit in UltraRAM, which has a single clock. Host commands (write a
 shadow word, read either bank, swap) reach it one at a time through `cdc_cmd`; the whole block
 runs in the line clock, behind one AXI-Lite crossing (`axil_cdc`) from the host clock.
-Writes land in the shadow bank's own RAM, so they never take a cycle from the hot path. A host
-read of the active bank waits for a cycle in which the hot path does not read, and a swap waits
-for `swap_ok`: no feed frame the trigger is working on, and no order being sent. A frame counts
-from the seventh block of the MAC's early view, before the first table it can use, until 4 cycles
-after its last beat (`t2t_feed_open`), not until its FCS verdict: a frame that follows closely
-starts before that verdict, and back-to-back frames would hold the swap for as long as they came.
-Each hot read carries the bank it was
-issued to, so a read in flight across a swap still returns the bank it asked for.
+A swap arms six cycles after its write strobe and lands on the first edge with `swap_ok`.
+The trigger holds the bank fixed from early block 6 through the third cycle after the aligned
+stream's last beat (`t2t_feed_open`). The fourth cycle is free even between back-to-back frames.
+A host fire holds the bank for its decision and the following `go` cycle.
+
+The emitter keeps the bank it started on for both header and template, even if a swap makes
+that bank the shadow. Each template read carries its bank through the RAM. A host read of the
+same template bank waits for a free read cycle. A host write to shadow headers or templates
+waits while an order still uses that bank.
+
+The model's blocking bus completes a swap before returning. A caller driving register strobes
+can post the write with `wait_for_swap=False` and call `advance_swap` at each cycle's end with
+the feed window above. The frame uses the image active at lookup, including a swap that lands
+after the start of the frame but before block 6.
 
 The rules are in `t2t_rule_tbl` (`rtl/l5_t2t`): two banks of 64 rows of 8 words in distributed
 RAM. The trigger reads the matched entry's whole row from the active bank in the cycle the CAM
@@ -102,9 +108,11 @@ templates (each template slot split into even and odd 32-bit words, so the emitt
 8-byte beat at once), the header rows (`t2t_hdr_regs`, in registers, double-banked) and the log's
 read port. It fetches the word at the cursor whenever the cursor moves, so `tbl_rdata` is ready
 when read, and raises `busy` until then; `busy` holds the next host access in the clock crossing.
-A command takes 2 to 22 cycles, the most for the templates, which are in block RAM. A swap also
-waits for `swap_ok`, at most the feed frame being read and the order being sent, and every host access waits behind it, `kill`
-included. A CAM entry keeps only valid, flow and slot of its word 1; the other bits read back 0.
+A command takes 1 to 22 cycles before any wait for a bank or read port. With continuous input
+blocks, the swap edge falls within one frame plus four cycles of the strobe. A pause in the
+feed extends the wait by the pause. Every host access behind the command, including `kill`,
+waits until it finishes, including the cursor read after the swap. A CAM entry keeps only valid,
+flow and slot of its word 1. The other bits read back 0.
 
 ## The order frame
 
@@ -159,7 +167,10 @@ For each message of a feed frame on the feed port, the block does the following:
 
    The card works out the gates from `KILL` to `POISON_RATE` in the cycle before fire, so they
    see that cycle's state. A watchdog that expires at fire, or a token that comes at fire, is
-   too late for this trigger. The rules, `BUSY` and `DEADLINE` are checked at fire.
+   too late for this trigger. The bucket level reflects a take one cycle after fire and the
+   gate sees it two cycles after fire. If a host order or trigger spends the last token, the
+   next cycle still gives `BUSY`. From the cycle after that, an empty bucket gives `BUCKET`
+   ahead of `BUSY`. The rules, `BUSY` and `DEADLINE` are checked at fire.
 
 4. **Send.** The order goes out (`FIRED`). When the order port reports that the MAC has taken its
    last beat (`hot_tx_end`), it commits if the rules passed and the ingress frame's FCS is good
@@ -189,16 +200,37 @@ early view of the frame, and differs from the model in these cases:
 | Case | Model | Card |
 |---|---|---|
 | a UDP length that disagrees with the frame's bytes | the message list ends with the frame | it ends with the UDP length, and a payload under the 20-byte MoldUDP64 header is no packet |
-| the time of an Order Book ID compare | the beat with the ID's last byte | the same on lane-0 frames; up to one cycle later for a lane-4 frame's messages after its first |
-| the time of an `O` message's compare | with its message | up to 1 cycle later on lane 0 and 2 on lane 4. It only disarms, but the next message's compare can then be a single cycle behind it |
-| duplicates framed faster than one a cycle (messages under 7 bytes) | one record each | the events come one a cycle; those left when the next frame starts are lost. The entries are disarmed all the same |
-| a lane-4 frame's messages after its first | fire at the model's cycle | may fire 1 cycle later, so their `fire` and `order_end` are 1 more. At a `BUSY` or `DEADLINE` boundary that is another outcome: the later fire has a later last chance to poison, and a later end holds the next frame's order as `BUSY` |
-| a confirmed message's decision, and the next message's speculative one in the same cycle (lane 4 only) | both at their own cycles | the second waits a cycle |
-| `flow_mode` written between a frame's start and a message's match | the mode at the frame's start | the mode at the match: a message is decided once, in one mode |
-| when a MoldUDP64 or `O` disarm acts | at the frame's `sof` | when the card reads it: the packet's header, or the `O` message's compare. An earlier frame's order that ends in between commits first and is logged first; its credit ends at 0 either way |
-| a stopped trigger's record | written as the message is decided | written when the message's price and quantity are in, a few cycles later (at the frame's verdict for a message cut short). Commits and stops keep their order behind it, but the record of a later `O` message's disarm in the same packet can go ahead of it |
-| the credit in such a stop's record, on a lane-4 frame | the credit before a disarm of the next message | 0, if a confirmed decision is 1 late and the next `O` message of the same book disarms in that cycle |
-| a host fire the cycle after a trigger takes the flow's last bucket token | `BUCKET` | `BUSY`: the gate shows the empty bucket a cycle later |
+| ID compare | beat with the last ID byte | same on lane 0, up to 1 cycle later on lane 4 |
+| `O` compare | with its message | up to 1 cycle later on lane 0 and 2 on lane 4 |
+| duplicates faster than one per cycle | one record each | one per cycle until the next frame |
+| lane-4 fire | frame-relative beats | see the byte and message timing below |
+| simultaneous confirmed and speculative decisions | separate cycles | speculative waits 1 cycle |
+| `flow_mode` write during a frame | mode at frame start | mode at the match |
+| MoldUDP64 or `O` disarm | at `sof` | at the packet header or the `O` compare |
+| stopped trigger | logged at decision | logged when price and quantity arrive |
+
+On a lane-4 frame, bytes in lanes 4 to 7 of each frame-relative beat arrive one block later.
+This applies even to the first message. A speculative `P` needs the last ID byte at offset 93,
+and a confirmed `C` needs the last price byte at offset 119. The later block can move both
+`fire` and `order_end` by one cycle. That can give an order time to pass `DEADLINE` or keep
+the next order `BUSY` for another cycle. A confirmed decision can also coincide with the next
+speculative decision on lane 4.
+
+The first message takes its type from the early window. Later messages also wait for the
+registered type from the aligned stream. On lane 4 without pauses this is three cycles after
+the early block numbered `type_offset // 8`. The later of that cycle and the deciding byte's
+block determines the timing. For example, a later `D` starting at byte 210 has its ID at
+byte 226 and its side at 227. Both are in block 28, but the type is ready in cycle 29.
+
+An `O` only disarms, and the next compare can follow it by just one cycle. If a previous
+frame's order ends between `sof` and a disarm, the card logs the commit first. The credit ends
+at zero either way. Duplicates under seven bytes can arrive faster than the card logs them.
+The next frame discards any remaining duplicate records, but the entries stay disarmed.
+
+For a message cut short, the card logs a stop at the frame's verdict. Commits and other stops
+keep their order behind it, but a later `O` disarm in that packet can be logged first. On lane 4,
+a confirmed stop delayed by one cycle can coincide with the next `O` disarming the same book.
+The card then records zero credit where the model records the credit before the disarm.
 
 The model and the card count every message, including consecutive messages shorter than
 4 bytes. Empty messages have no type byte. The card skips all messages under 4 bytes before
@@ -381,10 +413,11 @@ Time is in card cycles (8 bytes a cycle), counted from the ingress frame's first
   helps. A margin of 1 or more covers the receive pause in a frame short enough to pass the gate.
 
 In RTL the `DEADLINE` gate is `deadline_check` (`rtl/l5_t2t`), one for each flow in
-`t2t_trigger`. It takes the ingress frame's IPv4 Total Length, the fire cycle (which carries the send mode), the
-flow header row's length and `deadline_margin`. One cycle later it gives `late`, the model's
-`verdict + deadline_margin > poison_at`, with that `verdict` and the `order_end` for the log
-record. As in the model and `t2t_fire`, a header length above 240 bytes counts as 240.
+`t2t_trigger`. It takes the ingress frame's IPv4 Total Length, the fire cycle (which carries
+the send mode), the flow header row's length and `deadline_margin`. One cycle later it gives
+`late`, the model's `verdict + deadline_margin > poison_at`, with that `verdict` and the
+`order_end` for the log record. As in the model and `t2t_fire`, a header length above 240 bytes
+counts as 240.
 
 The fire times follow the trigger path in [latency_budget.md](latency_budget.md), and the block's
 tests check them against the RTL. The verdict is measured on the receive MAC

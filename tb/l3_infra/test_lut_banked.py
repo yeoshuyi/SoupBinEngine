@@ -30,6 +30,7 @@ def latency_of(dut: Any) -> int:
 async def start(dut: Any, host_ns: float = 10) -> None:
     Clock(dut.clk, CLK_NS, unit="ns").start()
     Clock(dut.h_clk, host_ns, unit="ns").start()
+    dut.rd_shadow.value = 0
     dut.rd_en.value = dut.rd_addr.value = dut.swap_ok.value = 0
     dut.h_go.value = dut.h_op.value = dut.h_addr.value = dut.h_wdata.value = 0
     dut.rst.value = dut.h_rst.value = 1
@@ -173,6 +174,21 @@ async def a_read_of_the_live_bank_waits_for_a_cycle_the_hot_path_leaves_free(dut
     await ClockCycles(dut.clk, latency_of(dut) + 1, rising=False)
     assert int(dut.rd_data.value) == a[0]
     dut.rd_en.value = 0
+
+
+@cocotb.test()
+async def a_shadow_read_has_priority_over_the_host_on_that_bank(dut: Any) -> None:
+    await start(dut)
+    a, b = await two_images(dut)
+    dut.rd_shadow.value = 1
+    assert await hot_read(dut, 0) == b[0]
+    dut.rd_en.value = 1
+    assert (await host(dut, READ_LIVE, 1, limit=BUSY_LIMIT))[0] == a[1]
+    read = cocotb.start_soon(host(dut, READ_SHADOW, 1))
+    await ClockCycles(dut.h_clk, 20)
+    assert int(dut.h_busy.value) and int(dut.rd_data.value) == b[0]
+    dut.rd_en.value = 0
+    assert (await read)[0] == b[1]
 
 
 @cocotb.test()

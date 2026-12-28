@@ -50,6 +50,7 @@ module t2t_emit_tables #(
 
     logic [FW-1:0]   sel;
     logic [5:0][63:0] head;
+    logic            swap_now, emit_shadow;
     logic            tpl_rd_en;
     logic [TAW-1:0]  tpl_rd_addr;
     logic [63:0]     tpl_rd_data;
@@ -60,7 +61,8 @@ module t2t_emit_tables #(
         .tbl_addr_from_active, .tbl_addr_wr, .tbl_wdata, .tbl_wdata_wr, .tbl_rdata_rd(1'b0),
         .tbl_rdata, .tbl_cursor_word(), .tbl_cursor_row(), .tbl_cursor_table(),
         .tbl_cursor_autoinc(), .tbl_cursor_from_active(), .range_error_set(),
-        .bank_swap(1'b1), .bank_wr, .active, .busy(tbl_busy), .swap_ok(idle),
+        .bank_swap(1'b1), .bank_wr, .active, .busy(tbl_busy), .swap_ok(1'b1),
+        .swap_now, .emit_shadow,
         .in_valid(1'b0), .in_first(1'b0), .in_last(1'b0), .in_mask('0), .in_word('0), .take('0),
         .match(), .hit(), .hit_idx(), .hit_flow(), .hit_slot(), .live_valid(), .live_flow(),
         .live_slot(),
@@ -72,7 +74,7 @@ module t2t_emit_tables #(
 
     t2t_emit #(.F(F), .SLOTS(SLOTS)) emit_i (
         .clk, .rst, .go, .go_flow, .go_slot, .go_len, .busy, .idle, .poison,
-        .sel, .head,
+        .swap_now, .emit_shadow, .sel, .head,
         .tpl_rd_en, .tpl_rd_addr, .tpl_rd_data,
         .hot_tx_tdata, .hot_tx_tkeep, .hot_tx_tvalid, .hot_tx_tready, .hot_tx_tlast,
         .hot_tx_tuser, .hot_tx_tstart, .hot_tx_started, .hot_tx_flow, .hot_tx_ctr, .hot_tx_stamp

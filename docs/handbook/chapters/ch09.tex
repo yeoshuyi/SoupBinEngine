@@ -4,8 +4,11 @@
 The card is meant to trade on its own, in about 20 clock cycles (some \qty{120}{ns}) from the start of a market-data frame on the wire to the start of its order (\cref{ch:t2t}).
 Everything around that decision is software: the order book the strategy reads, the rules that tell the card what to buy, the order sessions the card sends on, the exchange the card trades against, and a web console that shows the whole loop and drives it.
 This chapter describes that software.
-One fact shapes it: the flow table, the stamper and the trading block with its feed trigger are RTL, but the block is not in a board bitstream, and the console's card is still a Python model (\file{sw/hal/mock\_t2t.py}).
-The software drives the model and the RTL through the same registers, so it does not change when the block moves into the bitstream.
+One fact shapes it: the flow table, the stamper and the trading block with its feed trigger are
+RTL, but the block is not in a board bitstream, and the console's card is still a Python model
+(\file{sw/hal/mock\_t2t.py}).
+The software drives the model and the RTL through the same registers, so it does not change when
+the block moves into the bitstream.
 It is Python, it lives in \file{sw/} and \file{tools/}, and it runs unchanged against three different cards: the RTL in simulation, a Python model of the card, and the board.
 
 The chapter has five parts.

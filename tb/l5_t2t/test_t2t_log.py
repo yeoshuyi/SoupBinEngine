@@ -479,7 +479,7 @@ async def a_triggers_records_keep_their_place_and_carry_the_message(dut: Any) ->
     await bench.check()
 
     # in one cycle with a commit: a line gate's stop after it, another gate's before it
-    for reason in (Reason.BUSY, Reason.RULE_MISS, Reason.NO_CREDIT, Reason.KILL):
+    for reason in (Reason.BUSY, Reason.DEADLINE, Reason.RULE_MISS, Reason.NO_CREDIT, Reason.KILL):
         stopped = message(rng, reason, 200)
         order = message(rng, Reason.COMMITTED, 190)
         first, second = (stopped, order) if reason in (Reason.KILL, Reason.NO_CREDIT) else (

@@ -16,8 +16,8 @@
 // order_end counts from the fire: TX_START (1) + the beat of the last FCS byte after the 8
 // preamble bytes. A record's fire offset is 0 and its message fields are 0. The log fills in
 // credit (read after the commit) and tcp_seq (the flow's SEQ when the frame starts).
-// swap_hold keeps the tables from swapping from the fire's own cycle until the emitter has read
-// the last beat.
+// swap_hold covers the host decision and its registered go. From go on the emitter keeps
+// the order's bank even if the tables swap.
 // Parameters : F (flows built, up to 16), SLOTS (template slots, up to 64; a power of two)
 // Latency    : go 1 cycle after fire_wr, with t2t_emit's beat 0 valid in the same cycle; stop,
 //              bucket_take and swap_hold in the strobe's cycle
@@ -51,7 +51,6 @@ module t2t_fire #(
     input  wire           busy,        // t2t_inflight
 
     // t2t_emit
-    input  wire           emit_idle,
     output logic          go,
     output logic [FW-1:0] go_flow,
     output logic [SW-1:0] go_slot,
@@ -117,7 +116,7 @@ module t2t_fire #(
     assign stop_entry  = fire_entry;
     assign stop_flow   = cam_flow;
 
-    assign swap_hold = accept || go || !emit_idle;
+    assign swap_hold = accept || go;
 
 endmodule
 

@@ -987,5 +987,6 @@ The two bring-up logs cover the bring-up design in loopback.
 Over JTAG the full NIC has run against external traffic at under 1~KB/s of host traffic (about 5~ms per 32-bit register access, \cref{ch:captures}).
 Over PCIe it has run the console for an hour (\file{docs/evidence/console\_hw\_host\_rules.log}), on an image made before the retransmit ring: the log shows register map \hex{00010001}.
 The retransmit ring and the trading block have not run on the board.
-The tick-to-trade latency on hardware is not measured, because the trading block has not run on the board.
+The tick-to-trade latency on hardware is not measured, because the trading block has not run on
+the board.
 The simulated budget of \cref{tab:ver-limits} is therefore the only figure for it.

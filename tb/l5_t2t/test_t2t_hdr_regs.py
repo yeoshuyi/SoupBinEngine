@@ -22,6 +22,7 @@ async def setup(dut: Any) -> int:
     Clock(dut.clk, 6.2, unit="ns").start()
     for name in ("h_wr", "h_row", "h_word", "h_wdata", "h_rd", "h_rd_live", "swap", "sel"):
         getattr(dut, name).value = 0
+    dut.head_shadow.value = 0
     dut.rst.value = 1
     await ClockCycles(dut.clk, 2)
     await FallingEdge(dut.clk)

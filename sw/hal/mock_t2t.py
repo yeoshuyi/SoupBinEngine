@@ -60,6 +60,7 @@ PREAMBLE = 8
 # verdict: the clock crossing, the deframer's register, the check's two and the poison's own, over
 # both start lanes
 VERDICT_DELAY = 7
+SWAP_ARM = 6  # cycles from the bank write strobe until all tables hold the swap
 FCS = 4
 UDP_PAYLOAD_AT = 14 + 20 + 8  # IPv4 without options
 TCP_AT = 14 + 20  # the TCP header, after an IPv4 header without options
@@ -256,6 +257,7 @@ class MockT2t:
         self._stored = {a: r.reset for a, r in self._regs.items()}
         self.banks = [self._empty(), self._empty()]
         self.active = 0
+        self.swap_ready: int | None = None
         self.credits = [0] * TABLE_ROWS[Table.CAM]
         self.counts = [0] * COUNTERS
         self.log: list[list[int]] = [[0] * ROW_WORDS[Table.LOG] for _ in range(LOG_SIZE)]
@@ -274,6 +276,7 @@ class MockT2t:
         self.expired = False
         self.locked = list(link())
         self.buckets = [Bucket() for _ in range(MAX_FLOWS)]
+        self.last_take: tuple[int, int] | None = None  # flow and fire cycle
         self.poisons = Bucket()
         self.poison_limited = False
         self.outstanding = [0] * MAX_FLOWS
@@ -327,7 +330,18 @@ class MockT2t:
         }
         return live[reg.name]() if reg.name in live else self._stored[offset]
 
-    def write32(self, offset: int, value: int) -> None:
+    def advance_swap(self, now: int, *, feed_open: bool) -> None:
+        """Apply a posted swap at the end of the first free cycle once all tables are ready.
+
+        A cycle-driven caller supplies the feed window (early block 6 through tlast + 3)
+        and holds later host accesses until completion. Any earlier host go precedes arming.
+        """
+        if self.swap_ready is not None and now >= self.swap_ready and not feed_open:
+            self.active ^= 1
+            self.swap_ready = None
+
+    def write32(self, offset: int, value: int, *, wait_for_swap: bool = True) -> None:
+        """Blocking bus access, or a strobe followed by advance_swap for a clocked caller."""
         reg = self._regs.get(offset)
         if reg is None:
             raise BusError(f"t2t offset {offset:#x}: SLVERR")
@@ -345,7 +359,9 @@ class MockT2t:
         if any(f.access is Access.RW for f in reg.fields):
             self._stored[offset] = word
         if reg.name == "bank" and value & 1:
-            self.active ^= 1
+            self.swap_ready = now + SWAP_ARM
+            if wait_for_swap:
+                self.advance_swap(self.swap_ready, feed_open=False)
         elif reg.name == "tbl_addr":  # the strobe loads the cursor
             self.cursor = value & 0x373FFFF  # tbl_addr's fields only
         elif reg.name == "tbl_status" and value & 1:
@@ -600,6 +616,8 @@ class MockT2t:
             Reason.OUTSTANDING: lambda: bool(max_out) and self.outstanding[cam.flow] >= max_out,
             Reason.BUCKET: lambda: (
                 bool(bucket_period)
+                # The gate samples last cycle's tokens before that cycle's take.
+                and self.last_take != (cam.flow, now - 1)
                 and bucket.refill(now - 1, bucket_period, self._field("limits", "bucket_burst"))
                 == 0
             ),
@@ -636,6 +654,8 @@ class MockT2t:
         ended = sof + hot_tx_end(fire, length, host=not order.feed)
         self.busy_until = sof + busy_end(fire, length, host=not order.feed)
         bucket.take(bucket_period)
+        if bucket_period:
+            self.last_take = cam.flow, now
 
         def commit() -> None:
             # Never below 0: a disarm in an earlier or the same cycle wins, as on the card.

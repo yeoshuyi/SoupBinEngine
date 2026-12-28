@@ -9,14 +9,15 @@
 // frame, its last-beat cycle included, is dropped (the fire logic's BUSY gate keeps it from
 // happening). The go cycle already carries beat 0 and tstart, so go, go_flow, go_slot and go_len
 // may be combinational from a fire condition; they must not depend on hot_tx_tready,
-// hot_tx_started, busy or idle (busy includes go, so that would be a loop). busy is high from the go cycle until the cycle the last beat is taken, and idle
-// is its inverse, for the tables' swap_ok: no swap falls inside a frame, go's cycle included.
+// hot_tx_started, busy or idle (busy includes go, so that would be a loop). busy is high from
+// go through the last beat's handshake, and idle is its inverse.
 // tstart makes the MAC send the start block while beat 0 is still in line_mux's register, and is
 // held until hot_tx_started, since the MAC may be busy with another frame or its gap. The MAC
 // wants beat 0 the cycle after it takes a start, or it aborts the frame, so tvalid rises with
 // tstart.
-// The template is read from the live bank ahead of the stream, into a two-beat skid. The hot port
-// has priority in t2t_tables (a host read of the live bank waits for a cycle without tpl_rd_en),
+// The header and template come from the bank live at go. Each swap during the order toggles
+// emit_shadow to keep reading that bank. The template reads run ahead into a two-beat skid.
+// The hot port has priority in t2t_tables (a host read of the same bank waits for a free cycle),
 // so no read is refused or delayed, and tvalid stays high for the whole frame, as line_mux
 // requires. tpl_rd_en does not depend on hot_tx_tready.
 // The frame asks to be stamped (stamp and ctr high). poison, a registered level (t2t_inflight), is
@@ -49,6 +50,10 @@ module t2t_emit #(
     output logic                busy,
     output logic                idle,
     input  wire                 poison,       // tuser for the last beat
+
+    // the order's bank (t2t_tables)
+    input  wire                 swap_now,
+    output logic                emit_shadow,
 
     // the header row (t2t_hdr_regs)
     output logic [FW-1:0]       sel,
@@ -104,6 +109,8 @@ module t2t_emit #(
     assign tpl_rd_addr = {slot, rd_beat};
 
     always_ff @(posedge clk) begin
+        if (rst || (take && hot_tx_tlast)) emit_shadow <= 1'b0;
+        else if (busy && swap_now) emit_shadow <= !emit_shadow;
         rd_valid <= tpl_rd_en;
         if (tpl_rd_en) rd_beat <= rd_beat + 5'd1;
         if (unskid) skid[0] <= skid[1];

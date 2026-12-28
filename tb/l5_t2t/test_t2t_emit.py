@@ -274,7 +274,7 @@ async def random_frames_under_back_pressure_from_both_banks(dut: Any) -> None:
 
 
 @cocotb.test()
-async def a_swap_asked_for_during_a_frame_waits_for_its_end(dut: Any) -> None:
+async def a_swap_during_an_order_preserves_its_header_and_template(dut: Any) -> None:
     bench = Bench(dut, 3)
     await bench.start()
     for _ in range(2):
@@ -285,15 +285,16 @@ async def a_swap_asked_for_during_a_frame_waits_for_its_end(dut: Any) -> None:
         want = bench.model_frame(0, 0)
         before = int(dut.active.value)
 
-        async def ask(old: int = before) -> None:
+        async def ask(old: int = before, beat: int = at) -> None:
             bench.ask_swap()
             await FallingEdge(dut.clk)
             dut.bank_wr.value = 0
-            while not int(dut.idle.value):
-                assert int(dut.active.value) == old
-                await FallingEdge(dut.clk)
+            await ClockCycles(dut.clk, 7, rising=False)
+            assert int(dut.active.value) != old
+            if beat == 0:
+                assert int(dut.busy.value)
 
-        assert await bench.frame(0, 0, 0.5, during={at: ask}) == want
+        assert await bench.frame(0, 0, 0.5, during={at: ask}, start_after=16) == want
         bench.model.write32(offset("bank"), word("bank", swap=1))
         await bench.tables_idle()
         assert int(dut.active.value) == bench.model.active != before

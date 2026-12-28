@@ -33,15 +33,11 @@
 //              mold_valid for a gap or duplicate at the first message is at t0 + 9 (lane 0) or
 //              t0 + 10 (lane 4), before the first ID's match.
 // Back-press.: none; every input may have gaps
-// Resources  : hdr_parse_l2l4, msg_framer, msg_head, itch_trig_win, mold_next_track (3,138 LUTs,
-//              1,401 FFs)
-// Timing     : +0.422 ns slack at 161.13 MHz out of context. in_word and in_valid are
-//              combinational from the heads and the early window.
-//              Before the framer supported four records per beat, a routed wrapper with a
-//              64-entry obid_cam behind itch_trig_rx had +0.091 ns slack (Vivado 2025.1,
-//              xcku3p-1, scripts/ooc_timing.tcl). It used 3 ns of input delay on the early
-//              window's FIFO-read signals (bytes, valid, last, n). blk, prev and shift
-//              were registered.
+// Resources  : hdr_parse_l2l4, msg_framer, msg_head, itch_trig_win, mold_next_track (2,934 LUTs,
+//              1,355 FFs)
+// Timing     : +0.213 ns slack at 161.13 MHz out of context (Vivado 2025.1, XCKU3P-1).
+//              The aligned beat drives the window's message register. Its ID position selects
+//              in_word from the early window in the compare cycle.
 
 `default_nettype none
 
@@ -149,39 +145,39 @@ module itch_trig_rx (
     logic [1:0][15:0] head_pos, head_len;
     logic [1:0][7:0]  head_byte;
 
-    // Tiny messages count toward sequence numbers but cannot hold any trigger fields.
-    // Skip them before selecting two heads so they cannot crowd out a following Add.
-    logic [3:0] head_candidates;
-    for (genvar i = 0; i < 4; i++) begin : g_candidate
-        assign head_candidates[i] = r_valid[i] && r_len[i] >= 16'd4;
+    // A message that can trigger is at least nine bytes long. No later length can
+    // complete in the same beat, so only the last record needs a head. Earlier
+    // records still advance msgs, including runs of empty messages.
+    // The framer fills consecutive slots. A one-hot pick keeps a priority chain
+    // out of the path from the length checks to the type decoder.
+    wire [3:0] last_rec = r_valid & ~(r_valid >> 1);
+    logic [15:0] start, len;
+    always_comb begin
+        start = '0;
+        len   = '0;
+        for (int i = 0; i < 4; i++) begin
+            if (last_rec[i]) begin
+                start |= r_start[i];
+                len   |= r_len[i];
+            end
+        end
     end
 
     msg_head u_head (
         .clk, .rst, .s_axis_tdata(trig_rx_tdata), .s_axis_tkeep(trig_rx_tkeep),
         .s_axis_tvalid(trig_rx_tvalid), .s_axis_tlast(trig_rx_tlast),
-        .rec_valid(head_candidates), .rec_start(r_start), .rec_len(r_len),
+        .rec_valid({3'b0, |r_valid}), .rec_start({48'd0, start}), .rec_len({48'd0, len}),
         .beat_at, .head_valid, .head_pos, .head_len, .head_byte, .lost()
     );
 
-    // The heads and the message count, a cycle later: the framer's length decode and the window
-    // logic don't fit in one cycle together.
-    logic [1:0]       hq_valid;
-    logic [1:0][15:0] hq_pos, hq_len;
-    logic [1:0][7:0]  hq_byte;
-    logic [15:0]      msgs;
+    // The window registers the decoded head alongside this count.
+    logic [15:0] msgs;
 
     always_ff @(posedge clk) begin
-        hq_valid <= head_valid;
-        hq_pos   <= head_pos;
-        hq_len   <= head_len;
-        hq_byte  <= head_byte;
         if (trig_rx_tvalid) begin
             msgs <= (beat_at == '0 ? 16'd0 : msgs) + 16'($countones(r_valid));
         end
-        if (rst) begin
-            hq_valid <= '0;
-            msgs     <= '0;
-        end
+        if (rst) msgs <= '0;
     end
 
     // ------------------------------------------------------------------ the MoldUDP64 header
@@ -218,10 +214,10 @@ module itch_trig_rx (
     // ------------------------------------------------------------------ fields
     logic cam_valid;
 
-    itch_trig_win u_win (
+    itch_trig_win #(.REGISTER_HEAD(1'b1)) u_win (
         .clk, .rst, .early_valid(trig_early_valid), .early_bytes(trig_early_bytes),
         .early_prev(trig_early_prev), .early_blk(trig_early_blk), .early_shift(trig_early_shift),
-        .head_valid(hq_valid), .head_pos(hq_pos), .head_len(hq_len), .head_byte(hq_byte),
+        .head_valid, .head_pos, .head_len, .head_byte,
         .msgs, .count, .dup_msgs,
         .cam_valid, .cam_word(in_word), .cam_kind(in_kind),
         .msg_type, .msg_idx, .msg_id_blk, .msg_last_blk,

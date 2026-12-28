@@ -17,10 +17,11 @@
 //              then t2t_top's (axil_reset_answer adds none), then nic_port's transmit path
 // Back-press.: as nic_core; none on the decode
 // Resources  : nic_core, feed_rx, t2t_top, axil_cdc, axil_reset_answer, ring_reset_bridge,
-//              ts_counter
-// Timing     : out of context on the XCKU3P at 161.13 MHz, before any feed trigger (the unused
-//              taps are trimmed): WNS clk 0.046, host_clk 1.449, rx_clk[0] 2.494, rx_clk[1]
-//              2.568 ns, TNS 0; 60.3k LUTs, 48.9k flip-flops, 126.5 block RAMs, 1 URAM
+//              ts_counter. With the feed trigger, 74,900 LUTs, 54,369 flip-flops,
+//              127.5 block RAMs and 1 URAM
+// Timing     : out of context on the XCKU3P at 161.13 MHz, clk misses timing from the CAM
+//              match to port 0's line mux (WNS -0.517 ns, TNS -414.032 ns). WNS in ns for
+//              host_clk 1.473, rx_clk[0] 2.549, rx_clk[1] 2.317
 
 `default_nettype none
 

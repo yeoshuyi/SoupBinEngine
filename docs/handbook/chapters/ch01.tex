@@ -429,7 +429,9 @@ Hot-path tests assert it (\cref{sec:ver-latency}).
 \section{How a frame travels end to end}\label{sec:ovw-endtoend}
 
 This section follows one market-data frame, one decision and one order through the whole system.
-The cycle counts are those of \file{docs/latency\_budget.md}, produced by \file{tb/top/test\_latency\_harness.py}: the real MAC and PCS on both sides, the decision stages modelled register by register.
+The cycle counts in \file{docs/latency\_budget.md} come from two simulations.
+The MAC comparison models the decision stages register by register.
+The feed test measures every trigger through the full RTL.
 All counts are 6.206 ns cycles of the line clock, and the transceivers are excluded unless noted.
 \Cref{ch:captures} decodes real frames of each kind from hardware captures.
 
@@ -490,9 +492,11 @@ The numbers are with the one-flop synchroniser and exclude the transceivers.
   \end{tabularx}
 \end{table}
 
-The full RTL simulation in \cref{sec:t2t-trigger} measures the same wire span for one
-speculative Add Order. From the feed start block to the order start block it takes
-18 cycles (111.708 ns) on port~0, lane~0, with the clocks in phase.
+In the full RTL simulation (\cref{sec:t2t-trigger}), a speculative Add Order on port~0,
+lane~0, with clocks in phase takes 18 cycles (111.708 ns) on the wire and 15 cycles
+(93.090 ns) in fabric. Across both ports, both start lanes and the three receive clock
+settings, the speculative fabric span for IDs ending at byte 80 is 14.403--15 cycles
+(89.386--93.090 ns).
 
 On hardware, the loop latency of the MAC and PCS through both transceivers in near-end PMA loopback was measured over about 143 million frames per variant (\file{docs/evidence/latency\_loop.log}).
 With the transceiver buffers bypassed and the one-flop synchroniser it was 13 or 14 cycles (80.7 to 86.9 ns) on SFP0, a mean of 13.54 cycles (84.0 ns).

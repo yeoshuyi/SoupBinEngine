@@ -1,10 +1,14 @@
 # Tick-to-trade latency budget
 
-Clock cycles are 6.206 ns (161.13 MHz). The ranges come from `tb/top/test_latency_harness.py`:
-- the real MAC/PCS RTL on the receive and transmit side;
-- the decision stages between them modelled register by register;
-- frames of 120–400 bytes starting in lane 0 or 4, 25 triggers per run;
-- four read-clock offsets against the recovered receive clock (1 % fast, ±320 ppm, 0.5 % slow).
+Clock cycles are 6.206 ns (161.13 MHz). In full RTL simulation, speculative triggers
+with an Order Book ID ending at byte 80 took **14.403–15 cycles (89.386–93.090 ns)**
+in fabric. [The feed trigger in RTL](#the-feed-trigger-in-rtl) gives the results by clock offset.
+
+The comparison in `tb/top/test_latency_harness.py` uses the same stimulus for both MACs.
+It models the decision stages register by register between the receive and transmit MAC/PCS
+RTL. Each run has 25 triggers in frames of 120–400 bytes starting in lane 0 or 4. The harness
+sets the read clock 1 % fast, 320 ppm fast, 320 ppm slow or 0.5 % slow relative to the
+recovered receive clock.
 
 The test asserts the upper bounds, so a change that adds a register fails CI.
 
@@ -18,7 +22,7 @@ The test asserts the upper bounds, so a change that adds a register fails CI.
 
 All three exclude the GTY transceiver's own latency, which is measured on hardware.
 
-## Results (clock offsets within ±320 ppm and 1 % fast)
+## MAC comparison with modelled decision stages (within ±320 ppm and 1 % fast)
 
 | Boundary | Low-latency, one flop | Low-latency, two flops | BSP MAC/PCS |
 |---|---|---|---|
@@ -26,7 +30,7 @@ All three exclude the GTY transceiver's own latency, which is measured on hardwa
 | trigger | 6.0–7.0 cycles (37–43 ns) | 6.9–8.6 (43–53 ns) | 22.0–24.9 (137–155 ns) |
 | fabric | 14.0–16.0 cycles (87–99 ns) | 15.0–17.0 (93–105 ns) | 17.0–19.0 (106–118 ns) |
 
-The one-flop synchroniser keeps fabric latency under 100 ns with registered `go`.
+The one-flop synchroniser keeps the byte-80 fabric span under 100 ns with registered `go`.
 About 11 cycles of the wire time cover the first 88 bytes up to the trigger.
 The TX gearbox can pause on a different cycle when the synchroniser depth changes.
 With a read clock 0.5 % slow, beyond spec, the harness caps wire, trigger and fabric
@@ -34,16 +38,36 @@ at 21, 8 and 17 cycles with one flop, and 22, 9.2 and 18 cycles with two.
 
 ## The feed trigger in RTL
 
-The first speculative Add Order in `tb/top/test_top_t2t_trigger.py` took **18 cycles
-(111.708 ns) on the wire**. The test counts from the word sampling the first bit of the
-ingress start block to the word registering the first bit of the order's start block.
-It writes the point to `latency.json` in the port 0 simulation build directory.
+With the full `top_t2t` RTL, `tb/top/test_top_t2t_trigger.py` times every feed order,
+including poisons. The probe starts on the recovered-clock edge that puts the first
+data block after the start block at the descrambler output. It stops on the port 0
+transmit edge that clocks the order's start block into the scrambler. The interval
+includes the CAM, gates, registered `go` and emitter. Host fires have no feed frame.
 
-This is one simulation point with the full `top_t2t` RTL, including the CAM, gates, registered
-`go`, emitter and flow stamper between the two MAC paths. The 109-byte feed frame starts on
-lane 0 of port 0, the 171-byte order leaves on the same port, and both lengths exclude FCS.
-The recovered and transmit clocks run in phase, with no host traffic. The 100 ns budget
-applies to the shorter **fabric** span in the table above.
+Both feed ports gave the same results. Each cell spans lanes 0 and 4, in transmit cycles
+and ns. The receive periods approximate the two frequency offsets to the nearest ps.
+Frames start clear of RX gearbox pauses and the order port is idle before each trigger.
+
+| Receive clock | Speculative A, E, C, D (ID ends at byte 80) | Speculative P (ID ends at byte 93) | Confirmed, all five types |
+|---|---|---|---|
+| In phase (6206 ps) | 15 (93.090 ns) | 16–17 (99.296–105.502 ns) | 16–21 (99.296–130.326 ns) |
+| 320 ppm fast (6204 ps) | 14.490–14.597 (89.928–90.588 ns) | 15.618–16.618 (96.926–103.132 ns) | 15.597–20.576 (96.794–127.692 ns) |
+| 320 ppm slow (6208 ps) | 14.403–14.510 (89.386–90.046 ns) | 15.382–16.382 (95.460–101.666 ns) | 15.403–20.424 (95.592–126.754 ns) |
+
+The test requires at most 16 cycles and strictly under 100 ns for speculative triggers
+whose ID ends by byte 80. P needs a later block, one more on lane 4. Confirmed fire waits
+for the last rule field, as late as byte 119 for C. Every order must meet the same depth
+for its mode from the block containing the deciding byte. With clocks in phase that is
+**5 cycles speculative or 6 confirmed**. One receive period takes the block to the FIFO
+write. The pointer crosses at the next transmit edge, then the path takes exactly 3 or 4
+transmit cycles respectively. Timing the actual block accounts for lane shifts and RX pauses.
+
+The first speculative Add Order on port 0, lane 0, with clocks in phase took **18 cycles
+(111.708 ns) on the wire** and 15 cycles in fabric. The wire measurement runs from the word
+sampling the first bit of the ingress start block to the word registering the first bit of
+the order start block. The feed and order were 109 and 171 bytes respectively, excluding FCS.
+Each port's simulation build directory holds `latency.json` with every fabric span and
+the minimum, median and maximum per mode. Port 0 also includes the wire point.
 
 The test selects the board setting `SYNC_STAGES=1`. Like `nic_core`, the generic `top_t2t`
 defaults to two stages. The NIC board build constrains and checks the settling time for one
@@ -91,6 +115,10 @@ A committed order must not leave before the ingress frame's FCS has been checked
 A later message in the packet fires later, so its frame may be that much longer. Every cycle
 saved on the trigger path moves the emitter's last beat earlier, so it shrinks these limits by
 8 bytes.
+
+The RTL test pairs each committed order with its own feed frame and requires a good FCS
+verdict strictly before the emitter hands off its last beat. It decodes the transmitted
+orders and checks that each poison reached the wire with a bad FCS.
 
 The harness measures the boundary on its modelled pipeline, gearbox pauses included, and asserts
 that frames of up to 237 bytes get the verdict before the order's last beat is handed to the MAC.

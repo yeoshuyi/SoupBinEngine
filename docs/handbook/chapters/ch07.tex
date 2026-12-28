@@ -1055,13 +1055,43 @@ fabric & 14.0--16.0 (\qty{87}{ns}--\qty{99}{ns}) & 17.0--19.0 (\qty{106}{ns}--\q
 \emph{Trigger} is from the word completing the block with frame byte 80 to that same order word.
 \emph{Fabric} is from the first frame data out of the receive gearbox to the order start block registered for transmit.
 All three exclude the GTY transceiver's own latency, which has to be measured on hardware.
-These numbers come from a model with the real MAC and PCS RTL, not from the board.
-The figures use the one-flop synchroniser. With two flops the same harness measures 15--17 fabric cycles, 6.9--8.6 from the trigger and 18.9--21 on the wire (\file{docs/latency\_budget.md}).
+The MAC comparison uses the one-flop synchroniser. With two flops the same harness
+measures 15--17 fabric cycles, 6.9--8.6 from the trigger and 18.9--21 on the wire.
 
-With the RTL trigger in place, the first speculative Add Order on port~0, lane~0,
-takes \textbf{18 cycles (\qty{111.708}{ns})} on the wire in simulation.
-This point uses the board's \sig{SYNC\_STAGES=1}, with the recovered clock in phase with
-the transmit clock. The \qty{100}{ns} target applies to the shorter fabric span.
+\begin{samepage}
+With both clocks in phase and the board's \sig{SYNC\_STAGES=1}, the first speculative
+Add Order on port~0, lane~0, takes \textbf{18~cycles (\qty{111.708}{ns})} on the wire
+and \textbf{15~cycles (\qty{93.090}{ns})} in fabric.
+\Cref{tab:t2t-fabric} gives the full RTL results for both ports and start lanes 0 and 4.\par
+\end{samepage}
+
+\begin{table}[tbp]
+\centering
+\caption{Fabric latency of feed orders in RTL, in cycles with ns in parentheses.
+The receive periods are 6206, 6204 and 6208~ps respectively.}
+\label{tab:t2t-fabric}
+\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Receive clock & Speculative A, E, C, D & Speculative P & Confirmed, all types \\
+\midrule
+In phase & 15 & 16--17 & 16--21 \\
+& (93.090) & (99.296--105.502) & (99.296--130.326) \\
+\addlinespace[3pt]
+320 ppm fast & 14.490--14.597 & 15.618--16.618 & 15.597--20.576 \\
+& (89.928--90.588) & (96.926--103.132) & (96.794--127.692) \\
+\addlinespace[3pt]
+320 ppm slow & 14.403--14.510 & 15.382--16.382 & 15.403--20.424 \\
+& (89.386--90.046) & (95.460--101.666) & (95.592--126.754) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The limit of 16 cycles and strictly under \qty{100}{ns} applies to speculative triggers
+whose Order Book ID ends by byte 80. A Trade (P) needs byte 93, which shifts to the next
+block on lane 4. Confirmed fire waits for the last rule field, as late as byte 119 for C.
+From the block that decides the order, the in-phase depth is five cycles in speculative
+mode and six in confirmed mode. Only the clock crossing varies with phase.
 
 \subsection{The speculation deadline}
 
@@ -1123,14 +1153,15 @@ Each part also has its own test in \file{tb/l5\_t2t}.
 
 \file{tb/top/test\_top\_t2t\_trigger.py} drives the same flow and rule into the card model
 and the RTL through the host driver.
-For each feed port, start lane and send mode, five credits buy one commit per tapped type.
+For each feed port, start lane, send mode and receive clock setting, five credits buy one commit per tapped type.
 A bad ingress FCS poisons an order in either mode.
 A price above the limit poisons a speculative order and stops a confirmed one.
 The last Add Order finds no credit.
 The test compares the transmitted bytes, FCS outcomes and all eight log records with the model,
 including the lane-4 adjustment to fire and order end.
 Scapy checks the IPv4 and TCP checksums on each commit, and the test follows SEQ, IP ID
-and the Order Token across the poisons.
+and the Order Token across the poisons. Every commit requires a good verdict for that
+feed frame before the emitter's last beat. Each poison must appear on the wire with a bad FCS.
 
 \section{Risk controls}\label{sec:t2t-risk}
 

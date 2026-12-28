@@ -20,13 +20,13 @@ from tb.lib.serdes import cable
 from tools.synth_titan_feed.feed import Config, build, records
 
 
-async def both_rx_clocks(dut: Any) -> None:
+async def both_rx_clocks(dut: Any, rx_ps: int = 6206) -> None:
     """Both recovered clocks ([1:0]), at the line rate; Clock would toggle only bit 0."""
     while True:
         dut.rx_clk.value = 0b11
-        await Timer(3103, unit="ps")
+        await Timer(rx_ps // 2, unit="ps")
         dut.rx_clk.value = 0b00
-        await Timer(3103, unit="ps")
+        await Timer(rx_ps - rx_ps // 2, unit="ps")
 
 
 DRP_LATENCY = 3
@@ -69,11 +69,13 @@ def feed_and_mixed_frames(rng: random.Random) -> tuple[list[bytes], list[bytes]]
     return feed, other
 
 
-async def start_nic_core(dut: Any, *, rx_driver: Coroutine[Any, Any, None] | None = None) -> SimBus:
+async def start_nic_core(
+    dut: Any, *, rx_ps: int = 6206, rx_driver: Coroutine[Any, Any, None] | None = None
+) -> SimBus:
     """Clocks, reset and SYSMON, returning once both cages have block lock. By default a cable
     connects the cages. A supplied driver owns both receive lanes instead."""
     Clock(dut.clk, 6206, unit="ps").start()
-    cocotb.start_soon(both_rx_clocks(dut))
+    cocotb.start_soon(both_rx_clocks(dut, rx_ps))
     Clock(dut.host_clk, 10, unit="ns").start()
     if hasattr(dut, "hot_tx_tvalid"):  # a top that drives the hot inputs itself has none
         for name in ("hot_tx_tvalid", "hot_tx_tstart", "hot_tx_tlast", "hot_tx_tuser"):

@@ -26,15 +26,12 @@ from cocotbext.axi import AxiLiteBus, AxiLiteMaster
 
 from sw.hal.mock_t2t import (
     CONFIRMED_DELAY,
-    FCS,
     FIRE_DELAY,
     GO_DELAY,
     PORT_REPORT,
-    VERDICT_DELAY,
     MockT2t,
     beat,
-    feed_packet,
-    poison_at,
+    hot_tx_end,
 )
 from sw.hal.regmaps.t2t import BLOCK
 from sw.hal.t2t import (
@@ -53,9 +50,10 @@ from sw.hal.t2t import (
 from tb.l5_t2t.test_t2t_top import HeldBus, flow_table, frame
 from tb.lib import trig_feed as feed
 from tb.lib.eth import LaneStream, with_fcs
-from tb.lib.trig_feed import deciding_byte, lane4_delay
+from tb.lib.t2t_cover import Coverage
+from tb.lib.test_t2t_cover import DirectedImage
 from tb.lib.trig_feed import trigger_message as message
-from tb.runner import ROOT, run
+from tb.runner import ROOT, build_dir_for, run
 
 EARLY = 2  # from a frame's sof to the early view's block 0
 FIRE = BLOCK.register("fire").address(0)
@@ -85,18 +83,21 @@ class Bench:
         self.time = 0  # the model's clock
         self.card_flows = flow_table(self.flows)  # the order port's, behind the block
         self.model_flows = flow_table(self.flows)  # the model's own
+        self.link_up = True
+        self.order_rx = b""
         self.model = MockT2t(
             self.flows,
             owned=lambda flow: self.model_flows.owned(flow) is not None,
             send=self._model_send,
             now=lambda: self.time,
-            link=lambda: [True, True],
+            link=lambda: [self.link_up, True],
             feed_port=int(dut.FEED_PORT.value),
         )
         self.records: list[LogRecord] = []  # the model's
         self.model.observer = lambda record, sent: self.records.append(record)
         self.checked = 0
-        self.lane4: dict[tuple[int, int], int] = {}  # (sof, sequence) to type byte offset
+        self.received: dict[int, bytes] = {}  # frame by sof since the last check
+        self.order_cycles: set[int] = set()  # first beats
         self.pending_frames: deque[tuple[int, Frame]] = deque()
         self.closed_at = 0
         self.frame_open = False
@@ -106,8 +107,7 @@ class Bench:
         self.on_block0: Callable[[int], None] | None = None
         self.aligned_beats = 0
         self.class_due = False
-        self.started = 0  # frames whose block 0 has shown
-        self.verdicts = 0  # fcs_valid pulses
+        self.awaiting_fcs: deque[int] = deque()  # sof of each frame still owed a verdict
         self.model_sent: list[tuple[int, bytes, bool]] = []
         self.sent: Counter[bool] = Counter()  # orders out, by poisoned
         self.beats: list[bytes] = []
@@ -115,6 +115,7 @@ class Bench:
         self.seq_pulse: int | None = None
         self.end_at: int | None = None
         self.poisoned = False
+        self.mold_cycles: list[int] = []
         self.decisions: list[tuple[int, bool]] = []  # (cycle, go) of the trigger
         self.strobes: list[tuple[int, int]] = []  # (cycle, address) of the register writes
         self.writes: dict[int, tuple[int, int]] = {}  # cycle: a write the bench starts then
@@ -177,6 +178,15 @@ class Bench:
                 dut.in_header.value, dut.in_payload.value = block
             dut.trig_class_valid.value = dut.trig_class_hot.value = int(self.class_due)
             self.class_due = False
+            dut.block_lock.value = 2 | self.link_up
+            dut.flow_end_valid.value = int(bool(self.order_rx))
+            if self.order_rx:
+                # The L5 harness stubs out flow_watch. All three session ends are on flow 0.
+                dut.flow_end_ts.value = cycle
+                self.model.on_order_rx(self.order_rx, 0, cycle)
+                self.order_rx = b""
+            if self.model.locked[0] != self.link_up:
+                self.model.link_changed(cycle)
             dut.hot_tx_tready.value = 1
             dut.hot_tx_started.value = int(cycle == self.start_at)
             dut.tx_seq_valid.value = int(self.seq_pulse is not None)
@@ -193,6 +203,8 @@ class Bench:
 
             self._watch_feed()
             self._watch_trigger()
+            if int(dut.trig_fcs_valid.value):
+                self.awaiting_fcs.popleft()
             self._take_beat()
 
             if int(dut.s_axil_awvalid.value) and int(dut.s_axil_awready.value):
@@ -234,13 +246,10 @@ class Bench:
         dut = self.dut
         if int(dut.trig_early_valid.value) and int(dut.trig_early_blk.value) == 0:
             f = self.frames.popleft()
-            self.started += 1
             sof = self.cycle - EARLY
             self.pending_frames.append((sof, f))
-            packet = feed_packet(f.data)
-            if f.lane == 4 and packet is not None:
-                for m in packet.messages:
-                    self.lane4[sof, m.seq] = m.at
+            self.awaiting_fcs.append(sof)
+            self.received[sof] = f.data
             if self.on_block0 is not None:
                 self.on_block0(self.cycle)
         if int(dut.trig_early_valid.value) and int(dut.trig_early_blk.value) == 6:
@@ -250,6 +259,7 @@ class Bench:
             # The first possible ID ends at byte 80. Let earlier host writes reach the model
             # before it decides the packet, and give a simultaneous decision priority.
             if self.cycle == sof + beat(80) + FIRE_DELAY - GO_DELAY:
+                self.model.extra_delay = feed.lane4_delay if f.lane == 4 else None
                 self.model.on_frame(f.data, sof, f.bad)
                 self.pending_frames.popleft()
         if int(dut.trig_rx_tvalid.value):
@@ -260,7 +270,8 @@ class Bench:
                 self.frame_open = False
                 self.closed_at = self.cycle + 4
 
-        self.verdicts += int(dut.trig_fcs_valid.value)
+        if int(dut.u_t2t.mold_valid.value):
+            self.mold_cycles.append(self.cycle)
 
     def _watch_trigger(self) -> None:
         t2t = self.dut.u_t2t
@@ -270,8 +281,10 @@ class Bench:
             return
         go = bool(int(t2t.trig_take.value))
         self.decisions.append((self.cycle, go))
-        if go:  # t2t_inflight takes the next verdict as this order's frame's
-            assert self.verdicts >= self.started - 1, "an earlier frame's verdict is still due"
+        if go:
+            # The next frame may already have started. The first verdict from
+            # this cycle on must belong to the frame that triggered the order.
+            assert self.awaiting_fcs[0] == int(t2t.trig_sof_at.value)
 
     def _take_beat(self) -> None:
         dut = self.dut
@@ -280,6 +293,7 @@ class Bench:
             return
         flow = int(dut.hot_tx_flow.value)
         if not self.beats:
+            self.order_cycles.add(self.cycle)
             self.start_at = self.cycle + 1
             f = self.card_flows.owned(flow)
             assert f is not None
@@ -308,6 +322,7 @@ class Bench:
         while self.beats or self.end_at is not None or self.cycle <= self.model.busy_until:
             await ClockCycles(self.dut.clk, 1)
         await ClockCycles(self.dut.clk, 40)
+        assert not self.awaiting_fcs, "missing FCS verdict"
         assert not self.model_sent, "the card sent fewer orders than the model"
 
 
@@ -325,7 +340,8 @@ class Host:
         self.wait = resume(self._wait)
         self.sequence = 1
         self.reasons: Counter[Reason] = Counter()
-        self.late = 0  # records a cycle after the model's
+        self.part = feed.Slice(confirmed, lane)
+        self.cover: Coverage | None = None
 
     async def _wait(self, cycles: int) -> None:
         await ClockCycles(self.bench.dut.clk, cycles)
@@ -369,25 +385,31 @@ class Host:
         self.bench.send([(self.packet(*messages, sequence=sequence), self.lane, bad)])
         self.quiet()
 
-    def check(self) -> list[Reason]:
-        """The registers, the credits and the new log records against the model's; the reasons of
-        those records."""
-        bench = self.bench
-        self.quiet()
+    def checked_log(self) -> list[LogRecord]:
+        """Compare the log once the feed and the order port are quiet."""
         card = self.t2t.read_log()
+        bench = self.bench
         bench.time = bench.cycle
         model = bench.records[bench.checked :]
         bench.checked = len(bench.records)
-        assert len(card) == len(model), (card, model)
-        for got, want in zip(card, model, strict=True):
-            key = want.sof, want.sequence
-            if want.fire and key in bench.lane4:
-                at = bench.lane4[key]
-                last = deciding_byte(want.msg_type, at, want.confirmed)
-                delay = lane4_delay(at, last)
-                self.late += delay
-                want = replace(want, fire=want.fire + delay, order_end=want.order_end + delay)
-            assert got == want
+        assert card == model, (card, model)
+        return card
+
+    def check(self) -> list[Reason]:
+        """Check the registers, credits and log, sampling each random frame by its sof."""
+        self.quiet()
+        card = self.checked_log()
+        bench = self.bench
+        if self.cover is not None:
+            matched = 0
+            for sof, data in bench.received.items():
+                records = [r for r in card if r.sof == sof]
+                orders = sum(r.sof + r.fire in bench.order_cycles for r in records if r.fire)
+                matched += orders
+                self.cover.sample(self.part, records, data=data, orders=orders)
+            assert matched == len(bench.order_cycles), "unmatched order in random burst"
+        bench.received.clear()
+        bench.order_cycles.clear()
         for name in ("log_head", "mold_next_lo", "mold_next_hi", "bank"):
             self.regs.read(name)
         for i in range(BLOCK.register("count").count):
@@ -563,54 +585,76 @@ class Host:
         reasons = self.check()
         assert Reason.COMMITTED in reasons and Reason.POISON_RULE in reasons
 
-    def at_deadline(self, messages: list[bytes]) -> bool:
-        """Would a one-cycle shift turn DEADLINE into a fire for any flow?"""
-        data = feed.frame(feed.payload(1, len(messages), messages))
-        packet = feed_packet(data)
-        assert packet is not None
-        verdict = beat(14 + int.from_bytes(data[16:18], "big") + FCS - 1) + VERDICT_DELAY
-        for m in packet.messages:
-            if data[m.at] not in TAPS:
-                continue
-            last = deciding_byte(data[m.at], m.at, self.confirmed)
-            if not lane4_delay(m.at, last):
-                continue
-            fire = beat(last) + (CONFIRMED_DELAY if self.confirmed else FIRE_DELAY)
-            if any(poison_at(fire, length) == verdict + 2 - 1 for length in LENGTHS):
-                return True
-        return False
+    def directed(self) -> None:
+        bench = self.bench
+        image = DirectedImage(self.t2t, self.part)
+        cover = Coverage()
+        # Calibrate the AXI write latency before placing fires on exact cycles.
+        start = bench.cycle + 5
+        bench.writes[start] = (BLOCK.register("hb").address(0), word("hb", kick=1))
+        self.wait(20)
+        delay = bench.strobes[-1][0] - start
+        frames = 0
+        for case in feed.directed(self.part):
+            if case.gate:
+                image.gate(case.gate)
+                if case.gate == Reason.WATCHDOG:
+                    self.wait(20)  # expire before the host fire as well as the trigger
+            if case.data:
+                # Leave space for a host order already in flight at the frame's sof.
+                gap = 8 * (delay + 5 + max(0, -(case.host_at or 0)))
+                bench.send([(case.data, self.lane, case.bad)], gap=gap)
+                if case.host_at is not None:
+                    sof = bench.cycle + bench.frames[0].start
+                    bench.writes[sof + case.host_at - delay] = (FIRE, case.entry)
+            elif case.order_rx:
+                bench.order_rx = case.order_rx
+            elif case.link_down:
+                bench.link_up = False
+                self.wait(4)
+                bench.link_up = True
+            frames += bool(case.data or case.order_rx)
+            self.quiet()
+            if case.host_at is not None:
+                (actual_sof,) = bench.received
+                assert bench.strobes[-1] == (actual_sof + case.host_at, FIRE)
+            card = self.checked_log()
+            cover.sample(
+                self.part,
+                card,
+                data=case.data,
+                orders=len(bench.order_cycles),
+                host_at=case.host_at,
+                order_rx=case.order_rx,
+            )
+            bench.received.clear()
+            bench.order_cycles.clear()
+            image.restore(case, card)
+        path = cover.dump(self.part, build_dir_for(TOP, PARAMS, tag(self.part)))
+        bench.dut._log.info(f"{frames} frames, coverage in {path}")
+        cover.closed(self.part)
 
     def random_packets(self, count: int) -> None:
-        """Random packets: all outcomes mixed, orders in flight across packets on lane 0."""
+        """Random packets: all outcomes mixed, orders in flight across packets."""
+        self.cover = Coverage(LENGTHS, masks={book: mask for book, _, mask in ENTRIES})
         rng = self.rng
         books = (100, 100, 100, 101, 102, 103, 999)
 
-        # A lane-4 decision can be a cycle late, which at a BUSY or DEADLINE
-        # boundary is another outcome: its packets are kept short of the first and off the second
-        sizes = (1, 1, 2, 3, 5) if self.lane == 0 else (1, 1, 2, 3)
-
-        def draw() -> list[bytes]:
+        def body() -> list[bytes]:
             return [
                 message(
                     kind := rng.choice("AAAECDP"),
                     rng.choice(books),
                     price=PRICE_MAX + 1 if rng.random() < 0.2 and kind in PRICED else 500,
                 )
-                for _ in range(rng.choice(sizes))
+                for _ in range(rng.choice((1, 1, 2, 3, 5)))
             ]
-
-        def body(*ahead: bytes) -> list[bytes]:
-            messages = draw()
-            while self.lane and self.at_deadline([*ahead, *messages]):
-                messages = draw()
-            return messages
 
         for i in range(count):
             roll = rng.random()
-            if roll < 0.24 or self.lane:
+            if roll < 0.24:
                 # the card disarms as it reads the packet, the model at its sof: an order that
-                # ends in between is logged the other way round (docs/t2t.md). On lane 4 an order
-                # may also end a cycle late, so every packet there starts on a quiet line.
+                # ends in between is logged the other way round (docs/t2t.md).
                 self.quiet()
             if roll < 0.08:
                 self.feed(*body(), sequence=self.sequence + rng.randrange(1, 4))
@@ -620,10 +664,10 @@ class Host:
                 self.arm()
             elif roll < 0.24:
                 state = message("O", rng.choice(books), length=rng.choice((9, 29)))
-                self.feed(state, *body(state))
+                self.feed(state, *body())
                 self.arm()
             else:
-                burst = rng.choice((1, 1, 2, 3)) if self.lane == 0 else 1
+                burst = rng.choice((1, 1, 2, 3))
                 frames = [
                     (self.packet(*body()), self.lane, rng.random() < 0.1) for _ in range(burst)
                 ]
@@ -635,6 +679,7 @@ class Host:
                 self.t2t.set_credit(rng.randrange(4), rng.choice((0, 1, 2)))
                 for f in range(self.bench.flows):
                     self.t2t.report_done(f, 200)
+        self.check()
 
 
 async def host(
@@ -679,6 +724,127 @@ async def a_host_fire_meets_a_trigger_decision(dut: Any, lane: int, confirmed: b
 
 
 @cocotb.test()
+async def udp_length_bounds_the_header_and_messages(dut: Any) -> None:
+    def body(h: Host) -> None:
+        # Both frames have enough bytes for the model. The UDP payload ends
+        # inside the header, then exactly after the first message.
+        h.t2t.set_credit(0, 0)
+        first = b"T1234"
+        for size, expected in ((19, 0), (20 + 2 + len(first), 4)):
+            data = h.packet(first, message("A", 100))
+            data = data[:38] + (8 + size).to_bytes(2, "big") + data[40:]
+            h.bench.send([(data, 0, False)])
+            h.quiet()
+            assert int(dut.u_t2t.mold_next.value) == expected
+            assert not h.bench.decisions and int(dut.u_t2t.log_head.value) == 0
+        assert [r.reason for r in h.bench.records] == [Reason.NO_CREDIT] * 2
+
+    await host(dut, 0, 0, False, body)
+
+
+@cocotb.test()
+async def short_and_empty_messages_count_but_never_trigger(dut: Any) -> None:
+    def body(h: Host) -> None:
+        for prefix in ((b"", b"", b""), (b"A", b"OO", b"PPP", b"", b"")):
+            h.feed(*prefix, message("A", 100))
+            (record,) = h.checked_log()
+            assert (record.sequence, record.reason) == (h.sequence - 1, Reason.COMMITTED)
+            assert h.t2t.mold_next() == h.sequence
+
+    await host(dut, 0, 0, False, body)
+
+
+@cocotb.test()
+async def hot_vlan_and_fragment_frames_are_not_feed(dut: Any) -> None:
+    def body(h: Host) -> None:
+        data = h.packet(message("A", 100))
+        vlan = data[:12] + b"\x81\x00\x00\x01" + data[12:]
+        for other in (
+            vlan,
+            data[:20] + b"\x20\x00" + data[22:],
+            data[:20] + b"\x00\x01" + data[22:],
+        ):
+            h.bench.send([(other, 0, False)])
+            assert h.check() == []
+            assert h.t2t.mold_next() == 0
+        h.bench.send([(data, 0, False)])
+        assert h.check() == [Reason.COMMITTED]
+
+    await host(dut, 0, 0, False, body)
+
+
+@cocotb.test()
+async def a_mode_write_before_the_match_changes_this_frame(dut: Any) -> None:
+    def body(h: Host) -> None:
+        addr = BLOCK.register("flow_mode").address(0)
+        bench = h.bench
+        for mode, reason in ((1, Reason.RULE_MISS), (0, Reason.POISON_RULE)):
+
+            def write(t0: int, value: int = mode) -> None:
+                bench.writes[t0 + 1] = (addr, value)
+
+            bench.on_block0 = write
+            h.feed(message("A", 100, price=PRICE_MAX + 1))
+            strobe, reg = bench.strobes[-1]
+            (record,) = h.checked_log()
+            assert reg == addr and record.sof < strobe < record.sof + EARLY + beat(80)
+            assert (record.confirmed, record.reason) == (bool(mode), reason)
+
+    await host(dut, 0, 0, False, body)
+
+
+@cocotb.test()
+async def the_next_frame_cuts_off_a_burst_of_duplicates(dut: Any) -> None:
+    def body(h: Host) -> None:
+        bench = h.bench
+        h.feed(sequence=65)  # heartbeat establishes the next expected sequence
+        assert h.check() == []
+        replay = h.packet(*([b""] * 64), sequence=1)
+        follow = h.packet(message("A", 100))
+        bench.send([(replay, 0, False), (follow, 0, False)])
+        h.quiet()
+        sof, next_sof = bench.received
+        # From the first length on the header beat until the next aligned frame resets msgs.
+        assert bench.mold_cycles == list(range(sof + 11, next_sof + 4))
+        n = len(bench.mold_cycles)
+        assert 0 < n < 64
+        assert int(dut.u_t2t.log_head.value) == n + 1
+        card = [LogRecord.from_words(h.t2t.read_row(Table.LOG, i)) for i in range(n + 1)]
+        assert [r.reason for r in bench.records] == [Reason.MOLD_DUPLICATE] * 64 + [
+            Reason.NO_CREDIT
+        ]
+        assert card == [*bench.records[:n], bench.records[-1]]
+        assert all(h.t2t.credit(i) == 0 for i in range(len(ENTRIES)))
+
+    await host(dut, 0, 0, False, body)
+
+
+@cocotb.test()
+async def a_commit_before_the_gap_header_keeps_its_credit(dut: Any) -> None:
+    def body(h: Host) -> None:
+        bench = h.bench
+        order = h.packet(message("A", 100))
+        gap = h.packet(b"T1234", sequence=h.sequence + 1)
+        # Put the next sof just before the order ends and its header just after.
+        bench.send([(order, 0, False), (gap, 0, False)], gap=128)
+        h.quiet()
+        card = h.t2t.read_log()
+        disarm, commit = bench.records
+        assert (disarm.reason, commit.reason, commit.credit) == (
+            Reason.MOLD_GAP,
+            Reason.COMMITTED,
+            0,
+        )
+        end = commit.sof + hot_tx_end(commit.fire, LENGTHS[0], host=False)
+        (event,) = bench.mold_cycles
+        assert disarm.sof < end < event == disarm.sof + 11
+        assert card == [replace(commit, credit=99), disarm]
+        assert h.t2t.credit(0) == 0
+
+    await host(dut, 0, 0, False, body)
+
+
+@cocotb.test()
 async def triggers_spend_their_own_flows_bucket(dut: Any) -> None:
     await host(dut, 9, 0, False, Host.trigger_buckets)
 
@@ -693,7 +859,9 @@ async def a_swap_lands_between_back_to_back_frames(dut: Any, lane: int) -> None:
 @cocotb.parametrize(lane=[0, 4], confirmed=[False, True])
 async def random_packets_match_the_model(dut: Any, lane: int, confirmed: bool) -> None:
     h = await host(dut, 5 + lane, lane, confirmed, lambda h: h.random_packets(150))
-    dut._log.info(f"orders {dict(h.bench.sent)}, a cycle late {h.late}, {h.reasons}")
+    assert h.cover is not None
+    covered = sum(n > 0 for n in h.cover.hits(h.part)["X1"].values())
+    dut._log.info(f"orders {dict(h.bench.sent)}, {covered} X1 cells, {h.reasons}")
     missing = {
         Reason.COMMITTED, Reason.POISON_FCS, Reason.DEADLINE, Reason.BUSY, Reason.NO_CREDIT,
         Reason.RULE_MISS if confirmed else Reason.POISON_RULE, Reason.MOLD_GAP,
@@ -702,11 +870,42 @@ async def random_packets_match_the_model(dut: Any, lane: int, confirmed: bool) -
     assert not missing, missing
 
 
-@pytest.mark.parametrize("flows, feed_port", [(4, 0)])
-def test_t2t_top_trigger(flows: int, feed_port: int) -> None:
+TOP = "t2t_top_trigger_harness"
+PARAMS = {"FLOWS": 4, "FEED_PORT": 0}
+HARNESS = ROOT / "tb" / "l5_t2t" / f"{TOP}.sv"
+
+
+def tag(part: feed.Slice) -> str:
+    return f"{part.mode}-lane{part.lane}"
+
+
+@cocotb.test()
+async def every_cell_matches_the_model(dut: Any) -> None:
+    part = next(p for p in feed.SLICES if tag(p) == cocotb.plusargs["slice"])
+    bench = Bench(dut, 0)
+    await bench.start()
+    await bridge(lambda: Host(bench, part.lane, part.confirmed).directed())()
+    await bench.quiet()
+
+
+@pytest.mark.parametrize("part", feed.SLICES, ids=tag)
+def test_every_cell_matches_the_model(part: feed.Slice) -> None:
     run(
-        "t2t_top_trigger_harness",
+        TOP,
         __file__,
-        parameters={"FLOWS": flows, "FEED_PORT": feed_port},
-        extra_sources=[ROOT / "tb" / "l5_t2t" / "t2t_top_trigger_harness.sv"],
+        parameters=PARAMS,
+        extra_sources=[HARNESS],
+        tag=tag(part),
+        plusargs=[f"+slice={tag(part)}"],
+        test_filter="every_cell_matches_the_model",
+    )
+
+
+def test_t2t_top_trigger() -> None:
+    run(
+        TOP,
+        __file__,
+        parameters=PARAMS,
+        extra_sources=[HARNESS],
+        test_filter="^(?!.*every_cell_matches_the_model)",
     )

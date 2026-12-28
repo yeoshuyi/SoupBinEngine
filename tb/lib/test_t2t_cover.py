@@ -28,18 +28,11 @@ from tb.lib import trig_feed as feed
 from tb.lib.t2t_cover import Coverage, ign_bins
 
 
-class Run:
-    def __init__(self, part: feed.Slice) -> None:
-        self.part = part
-        self.cover = Coverage()
-        self.card = MockNic(flows=4, t2t=True)
-        self.card.flow_table = flow_table(4)
-        assert self.card.t2t is not None
-        self.block = self.card.t2t
-        self.block.extra_delay = feed.lane4_delay if part.lane else None
-        self.records: list[LogRecord] = []
-        self.block.observer = lambda r, sent: self.records.append(r)
-        t = self.t = T2t(self.card)
+class DirectedImage:
+    """Program the same tables and gates for the model and the RTL runs."""
+
+    def __init__(self, t: T2t, part: feed.Slice) -> None:
+        self.t = t
         for i, length in enumerate(feed.ORDER_LENGTHS):
             if length:
                 data = frame(i, length)
@@ -73,13 +66,46 @@ class Run:
         )
         t.regs.write("bucket_period", 100_000 if gate == Reason.BUCKET else 0)
         t.regs.write("poison_period", 100_000 if gate == Reason.POISON_RATE else 0)
-        t.regs.write("hb_timeout", 4 if gate == Reason.WATCHDOG else 0)
+        # Allow the AXI kick to land before the first expiry.
+        t.regs.write("hb_timeout", 16 if gate == Reason.WATCHDOG else 0)
         t.kick()
+
+    def restore(self, case: feed.Case, records: list[LogRecord]) -> None:
+        if case.gate:
+            self.gate(None)
+        if any(
+            r.reason
+            in (
+                Reason.MOLD_GAP,
+                Reason.MOLD_DUPLICATE,
+                Reason.DISARM_STATE,
+                Reason.DISARM_LINK,
+                Reason.DISARM_SESSION,
+                Reason.WATCHDOG,
+            )
+            for r in records
+        ):
+            self.arm()
+
+
+class Run:
+    def __init__(self, part: feed.Slice) -> None:
+        self.part = part
+        self.cover = Coverage()
+        self.card = MockNic(flows=4, t2t=True)
+        self.card.flow_table = flow_table(4)
+        assert self.card.t2t is not None
+        self.block = self.card.t2t
+        self.block.extra_delay = feed.lane4_delay if part.lane else None
+        self.records: list[LogRecord] = []
+        self.block.observer = lambda r, sent: self.records.append(r)
+        self.t = T2t(self.card)
+        self.image = DirectedImage(self.t, part)
 
     def drive(self, case: feed.Case) -> None:
         self.records.clear()
         if case.gate:
-            self.gate(case.gate)
+            self.image.gate(case.gate)
         sof = self.card.cycles + 100
         if case.host_at is not None and case.host_at < 0:
             self.card.cycles = sof + case.host_at
@@ -106,21 +132,7 @@ class Run:
             order_rx=case.order_rx,
         )
         self.card.wire[0].clear()
-        if case.gate:
-            self.gate(None)
-        if any(
-            r.reason
-            in (
-                Reason.MOLD_GAP,
-                Reason.MOLD_DUPLICATE,
-                Reason.DISARM_STATE,
-                Reason.DISARM_LINK,
-                Reason.DISARM_SESSION,
-                Reason.WATCHDOG,
-            )
-            for r in self.records
-        ):
-            self.arm()
+        self.image.restore(case, self.records)
 
 
 @pytest.mark.parametrize("part", feed.SLICES)

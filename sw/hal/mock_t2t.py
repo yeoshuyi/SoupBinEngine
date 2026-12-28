@@ -241,13 +241,17 @@ class MockT2t:
         now: Callable[[], int],
         link: Callable[[], list[bool]],
         feed_port: int = 0,
+        *,
+        extra_delay: Callable[[int, int], int] | None = None,
     ) -> None:
         """`owned(flow)` tells whether the card owns a flow. `send(flow, frame, poison)` puts a
         hot frame on the order port through the stamper; it returns whether the frame went out
         poisoned, and the SEQ it carried. `now()` is the card's cycle count, `link()` each
-        port's block lock."""
+        port's block lock. Tests can delay a feed decision by extra_delay(type offset,
+        deciding byte), both byte positions relative to the frame."""
         self.flows = flows
         self.feed_port = feed_port
+        self.extra_delay = extra_delay
         self._owned = owned
         self._send = send
         self._now = now
@@ -559,7 +563,10 @@ class MockT2t:
                 last = max(last, at + offset + size - 1)
         confirmed = bool(self._field("flow_mode", "confirmed", cam.flow))
         passes = rule.passes(side, quantity, price)
-        fire = beat(last) + CONFIRMED_DELAY if confirmed else beat(obid_end - 1) + FIRE_DELAY
+        deciding = last if confirmed else obid_end - 1
+        fire = beat(deciding) + (CONFIRMED_DELAY if confirmed else FIRE_DELAY)
+        if self.extra_delay is not None:
+            fire += self.extra_delay(at, deciding)
         self._attempt(
             entry, cam, fire, Order(confirmed, passes, verdict, bad_fcs, frame[at], obid, seq, sof,
                                     price or 0, quantity or 0),

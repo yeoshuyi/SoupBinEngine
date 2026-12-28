@@ -11,6 +11,7 @@ dependencies = []
 [dependency-groups]
 sim = [
     "cocotb>=2.0,<3",
+    "cocotb-coverage>=2.0",
     "cocotbext-axi>=0.1.28",
     "cocotbext-eth>=0.1.28",
     "pytest>=8",

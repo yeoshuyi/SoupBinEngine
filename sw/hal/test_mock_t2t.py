@@ -353,6 +353,33 @@ def test_a_host_fire_as_the_trigger_decides_waits_a_cycle() -> None:
     assert (order.reason, order.sof + order.fire) == (Reason.COMMITTED, decision + 1)
 
 
+@pytest.mark.parametrize("confirmed, last", [(False, 80), (True, 97)])
+def test_extra_delay_moves_the_decision_across_the_deadline(confirmed: bool, last: int) -> None:
+    card = Card(credits=2, confirmed=confirmed)
+    block = card.model.t2t
+    assert block is not None and block.extra_delay is None
+    fire = last // BYTES_PER_CYCLE + (CONFIRMED_DELAY if confirmed else FIRE_DELAY)
+    margin = 2
+    card.t2t.regs.update("ctrl", deadline_margin=margin)
+    limit = (poison_at(fire, len(order_frame())) - margin - VERDICT_DELAY + 1) * BYTES_PER_CYCLE
+    pad = limit + 1 - FCS - 64 - len(add())
+    card.feed(add(), pad=pad)
+
+    def delay(at: int, deciding_byte: int) -> int:
+        assert (at, deciding_byte) == (64, last)
+        return 1
+
+    block.extra_delay = delay
+    card.feed(add(), pad=pad)
+    stop, sent = card.t2t.read_log()
+    assert (stop.reason, sent.reason) == (Reason.DEADLINE, Reason.COMMITTED)
+    assert (stop.fire, sent.fire) == (fire, fire + 1)
+    assert sent.order_end == stop.order_end + 1
+    assert sent.verdict == stop.verdict
+    assert sent.sof + sent.fire - GO_DELAY in block.decisions
+    assert block.busy_until == sent.sof + busy_end(sent.fire, len(order_frame()), host=False)
+
+
 def test_the_fcs_deadline() -> None:
     length = len(order_frame())
     fire = (14 + 20 + 8 + 20 + 2 + 13 + 4 - 1) // BYTES_PER_CYCLE + FIRE_DELAY

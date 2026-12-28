@@ -23,13 +23,18 @@
 // Parameters : FEED_PORT (the port the trigger listens to, 0 or 1), FLOWS (flows built, 1..16)
 // Latency    : a host fire: hot_tx beat 0 and tstart are valid 3 cycles after the later of a fire
 //              write's AW and W handshakes (2 to the fire decision). A trigger: in the fire
-//              cycle, which is, for speculative mode, 1 after the early view's block with the
-//              Order Book ID's last byte, and for confirmed, 2 after the block with the last rule
-//              byte (t2t_trigger). Then one beat a cycle while hot_tx_tready is high; a commit or
+//              cycle, which is, for speculative mode, 2 after the early view's block with the
+//              Order Book ID's last byte, and for confirmed, 3 after the block with the last rule
+//              byte, subject to head availability and deferral (itch_trig_win, t2t_trigger).
+//              Then one beat a cycle while hot_tx_tready is high; a commit or
 //              poison lands in the hot_tx_end cycle
 // Back-press.: hot_tx_tready; busy for the host
-// Resources  : the parts' (itch_trig_rx, t2t_tables, t2t_risk, t2t_log, t2t_fire, t2t_trigger,
-//              t2t_inflight, t2t_emit, t2t_feed_open, t2t_csr)
+// Resources  : 33,313 LUTs, 29,084 FFs and 13.5 block RAM tiles (16 flows, default and
+//              Explore OOC). ExtraTimingOpt uses 33,436 LUTs and 29,082 FFs.
+// Timing     : Vivado 2025.1, XCKU3P-1, 161.13 MHz. Default and Explore OOC WNS +0.346 ns
+//              from itch_trig_win's saved block number to the CAM match register. The aligned
+//              data to cur enable takes 9 levels (+0.715 ns, default). ExtraTimingOpt gives
+//              +0.050 ns from the saved message position to the CAM match register.
 
 `default_nettype none
 
@@ -311,7 +316,7 @@ module t2t_top #(
     logic                        state_valid;
     logic [31:0]                 state_obid;
     logic [63:0]                 state_seq;
-    logic                        fire_take, fire_stop, trig_go, trig_stop;
+    logic                        fire_take, fire_stop, trig_take, trig_go, trig_stop;
     logic [3:0]                  fire_take_flow;
     logic [4:0]                  fire_stop_reason, trig_stop_reason;
 
@@ -360,7 +365,7 @@ module t2t_top #(
     // the trigger's order, or its stop
     logic          decide, rules_fail;
     logic [5:0]    trig_entry, trig_slot, trig_line;
-    logic [3:0]    trig_flow;
+    logic [3:0]    trig_flow, trig_go_flow;
     logic [7:0]    trig_len;
     logic [63:0]   trig_sof_at;
 
@@ -380,8 +385,9 @@ module t2t_top #(
         .rec_has_price(msg_has_price), .mold_valid, .pkt_seq, .pkt_ts, .ip_total_len,
         .fcs_valid(trig_fcs_valid), .match, .hit_idx, .hit_flow, .hit_slot, .live_flow, .rule_row,
         .flow_len, .reasons, .credits, .flow_confirmed(flow_mode_confirmed),
-        .deadline_margin(ctrl_deadline_margin), .busy(inflight_busy), .decide, .go(trig_go),
-        .entry(trig_entry), .flow(trig_flow), .slot(trig_slot), .len(trig_len),
+        .deadline_margin(ctrl_deadline_margin), .busy(inflight_busy), .decide, .take(trig_take), .go(trig_go),
+        .entry(trig_entry), .flow(trig_flow), .go_flow(trig_go_flow),
+        .go_slot(trig_slot), .go_len(trig_len),
         .sof(trig_sof_at), .line(trig_line), .rules_fail, .stop(trig_stop),
         .stop_reason(trig_stop_reason), .state_valid, .state_obid, .state_seq, .trec_valid,
         .trec_reason(), .trec_entry, .trec_flow, .trec_credit, .trec_confirmed, .trec_type,
@@ -390,16 +396,15 @@ module t2t_top #(
         .ord_order_end, .ord_verdict, .ord_price, .ord_quantity
     );
 
-    // A host fire is never decided in a cycle the trigger decides, and a trigger's order leaves
-    // the host's next one BUSY, so at most one of the two goes or stops in a cycle. The host's go
-    // is a register, so it makes the choice for the emitter.
+    // The host waits on a trigger decision. Both requesters reserve the line at take
+    // and present their registered order to the emitter in the next cycle.
     wire          go      = fire_go || trig_go;
-    wire [FW-1:0] go_flow = fire_go ? fire_go_flow : FW'(trig_flow);
+    wire [FW-1:0] go_flow = fire_go ? fire_go_flow : FW'(trig_go_flow);
     wire [SW-1:0] go_slot = fire_go ? fire_go_slot : SW'(trig_slot);
     wire [7:0]    go_len  = fire_go ? fire_go_len : trig_len;
 
-    assign bucket_take = fire_take || trig_go;
-    assign bucket_flow = trig_go ? trig_flow : fire_take_flow;
+    assign bucket_take = fire_take || trig_take;
+    assign bucket_flow = trig_take ? trig_flow : fire_take_flow;
     assign stop        = fire_stop || trig_stop;
     assign stop_reason = trig_stop ? trig_stop_reason : fire_stop_reason;
 
@@ -417,7 +422,7 @@ module t2t_top #(
         .clk, .rst,
         .fire_wr, .host_fire, .host_take(fire_take), .host_entry(fire_entry),
         .host_flow(cam_flow), .host_sof(now), .host_line(order_end),
-        .trig_decide(decide), .trig_take(trig_go), .trig_entry, .trig_flow, .trig_sof(trig_sof_at),
+        .trig_decide(decide), .trig_take, .trig_entry, .trig_flow, .trig_sof(trig_sof_at),
         .trig_line, .busy(inflight_busy), .rules_fail, .fcs_valid(trig_fcs_valid),
         .fcs_bad(trig_fcs_bad), .emit_last(hot_tx_tvalid && hot_tx_tready && hot_tx_tlast),
         .tx_poison, .hot_tx_end, .hot_tx_poisoned, .commit, .poison, .end_reason, .end_entry,

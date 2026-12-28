@@ -28,6 +28,7 @@ from sw.hal.mock_t2t import (
     CONFIRMED_DELAY,
     FCS,
     FIRE_DELAY,
+    GO_DELAY,
     PORT_REPORT,
     VERDICT_DELAY,
     MockT2t,
@@ -289,7 +290,7 @@ class Bench:
             sof, f = self.pending_frames[0]
             # The first possible ID ends at byte 80. Let earlier host writes reach the model
             # before it decides the packet, and give a simultaneous decision priority.
-            if self.cycle == sof + beat(80) + FIRE_DELAY:
+            if self.cycle == sof + beat(80) + FIRE_DELAY - GO_DELAY:
                 self.model.on_frame(f.data, sof, f.bad)
                 self.pending_frames.popleft()
         if int(dut.trig_rx_tvalid.value):
@@ -304,9 +305,11 @@ class Bench:
 
     def _watch_trigger(self) -> None:
         t2t = self.dut.u_t2t
+        expected = bool(self.decisions and self.decisions[-1] == (self.cycle - 1, True))
+        assert bool(int(t2t.trig_go.value)) == expected
         if not int(t2t.decide.value):
             return
-        go = bool(int(t2t.trig_go.value))
+        go = bool(int(t2t.trig_take.value))
         self.decisions.append((self.cycle, go))
         if go:  # t2t_inflight takes the next verdict as this order's frame's
             assert self.verdicts >= self.started - 1, "an earlier frame's verdict is still due"
@@ -449,7 +452,7 @@ class Host:
         assert self.check() == [miss]
         self.feed(message("A", 100), bad=True)
         assert self.check() == [Reason.POISON_FCS]
-        self.margin(4)  # flow 1's order is too short even for a confirmed fire's later last beat
+        self.margin(5)  # flow 1's order is too short even for a confirmed fire's later last beat
         self.feed(message("A", 101))
         assert self.check() == [Reason.DEADLINE]
         self.margin(2)
@@ -533,7 +536,7 @@ class Host:
             cycles: list[int] = []
 
             def at_block0(t0: int) -> None:
-                cycles.append(t0 - EARLY + offset)
+                cycles.append(t0 - EARLY + offset - GO_DELAY)
                 bench.writes[cycles[0] + after - delay] = (FIRE, entry)
 
             bench.on_block0 = at_block0

@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from sw.flow.packet import ACK, FIN, PSH, RST, Segment, build_segment
-from sw.hal.mock_t2t import GATES, Bucket
+from sw.hal.mock_t2t import GATES, GO_DELAY, Bucket
 from sw.hal.t2t import ALL_ENTRIES, CamEntry, Reason, Rule, Table, word
 from sw.hal.test_mock_t2t import EXCHANGE_MAC, OBID, Card, P, add
 from sw.proto import itch, soupbintcp
@@ -329,16 +329,17 @@ def test_a_bucket_turned_on_with_room_gains_at_once() -> None:
     assert bucket.refill(20, 10, 8) == 6
 
 
-def test_the_risk_gates_see_the_cycle_before_fire() -> None:
+def test_the_risk_gates_see_the_cycle_before_decision() -> None:
     card = Card(credits=5)
     card.feed(add())
     (first,) = card.t2t.read_log()
     card.sent()
-    for before_fire, through in ((0, True), (1, False)):  # the watchdog expires this long before
+    decision = first.fire - GO_DELAY
+    for before_decision, through in ((0, True), (1, False)):
         card.t2t.regs.write("hb_timeout", 50_000)
-        card.t2t.kick()  # the frame starts `idle` cycles after the kick, and fires `fire` later
-        card.feed(add(), idle=50_000 + before_fire - first.fire)
-        assert (len(card.sent()) == 1) is through, before_fire
+        card.t2t.kick()
+        card.feed(add(), idle=50_000 + before_decision - decision)
+        assert (len(card.sent()) == 1) is through, before_decision
         last = card.t2t.read_log()[-1]
         assert last.reason == (Reason.COMMITTED if through else Reason.WATCHDOG)
         assert card.t2t.credit(0) == 0 and last.credit == 0, "the expiry cleared the credits"
@@ -355,7 +356,8 @@ def test_a_poison_token_comes_back_a_period_after_the_orders_last_beat() -> None
         card.feed(add())
         (first,) = card.t2t.read_log()
         back = first.sof + first.order_end + 1_000  # the token's cycle
-        idle = back - card.model.cycles - first.fire + 1 + late  # the gates look at fire - 1
+        decision = first.fire - GO_DELAY
+        idle = back - card.model.cycles - decision + 1 + late  # gates see decision - 1
         card.feed(add(), idle=idle)
         assert reasons(card)[-1] == (Reason.POISON_RULE if through else Reason.POISON_RATE)
 

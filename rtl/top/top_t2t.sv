@@ -14,17 +14,18 @@
 // Parameters : SYNC_STAGES, FLOWS (port 0's flows, 1..16), FEED_PORT (0 or 1),
 //              S (MoldUDP64 sessions)
 // Latency    : receive: nic_port's path to hot_rx, then feed_rx. A host fire: axil_cdc's request,
-//              then t2t_top's (axil_reset_answer adds none), then nic_port's transmit path
+//              then t2t_top's (axil_reset_answer adds none), then nic_port's transmit path.
+//              Feed trigger to beat 0 follows t2t_top, including one cycle for registered go.
 // Back-press.: as nic_core; none on the decode
 // Resources  : nic_core, feed_rx, t2t_top, axil_cdc, axil_reset_answer, ring_reset_bridge,
-//              ts_counter. With OOC_IMPL=explore, 74,701 LUTs, 54,374 flip-flops,
-//              127.5 block RAMs and 1 URAM
+//              ts_counter. 74,346 LUTs (74,344 with OOC_IMPL=explore), 54,364 flip-flops,
+//              127.5 block RAMs and 1 URAM in both flows
 // Timing     : out of context on the XCKU3P at 161.13 MHz. WNS in ns for clk, host_clk,
 //              rx_clk[0] and rx_clk[1], respectively:
-//              OOC_IMPL=explore   +0.027  +1.102  +2.537  +2.689
-//              default OOC flow   -0.084  +1.297  +2.699  +2.863
-//              Explore's tightest path runs from port 0's line mux to its TX scrambler.
-//              The default flow misses one path from the CAM match to port 0's line mux.
+//              OOC_IMPL=explore   +0.024  +1.637  +2.540  +2.947
+//              default OOC flow   +0.137  +1.817  +2.722  +2.729
+//              Explore's tightest path runs from the watchdog to the disarm queue enable.
+//              The default flow's tightest path runs from the feed parser to the Mold count tap.
 
 `default_nettype none
 

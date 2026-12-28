@@ -15,7 +15,7 @@ import pytest
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, ReadOnly
 
-from sw.hal.mock_t2t import MockT2t
+from sw.hal.mock_t2t import SWAP_ARM, MockT2t
 from sw.hal.regmaps.t2t import BLOCK
 from sw.hal.t2t import HEADER_BYTES, MAX_FRAME, ROW_WORDS, CamEntry, Table, word
 from tb.runner import run
@@ -271,6 +271,26 @@ async def random_frames_under_back_pressure_from_both_banks(dut: Any) -> None:
             await bench.check(bench.rng.randrange(bench.flows), bench.rng.choice(slots), ready)
         dut._log.info("image %d done", image)
     assert banks == {0, 1}
+
+
+@cocotb.test()
+async def a_swap_on_registered_go_keeps_the_decisions_bank(dut: Any) -> None:
+    """The last decision of a feed frame can put go on the first free swap edge."""
+    bench = Bench(dut, 5)
+    await bench.start()
+    await bench.load([0], [MAX_FRAME] * bench.flows)
+    await bench.swap()
+    await bench.load([0], [MAX_FRAME] * bench.flows)
+    old = bench.model_frame(0, 0)
+    bench.ask_swap()
+    await FallingEdge(dut.clk)
+    dut.bank_wr.value = 0
+    await ClockCycles(dut.clk, SWAP_ARM - 1, rising=False)
+    assert int(dut.swap_now.value)
+    assert await bench.frame(0, 0, 1.0) == old
+    bench.model.write32(offset("bank"), word("bank", swap=1))
+    assert int(dut.active.value) == bench.model.active
+    assert await bench.frame(0, 0, 1.0) == bench.model_frame(0, 0) != old
 
 
 @cocotb.test()

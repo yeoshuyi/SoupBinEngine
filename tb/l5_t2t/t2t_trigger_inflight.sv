@@ -46,7 +46,9 @@ module t2t_trigger_inflight #(
     input  wire  [7:0]        deadline_margin,
 
     output logic              decide,
+    output logic              take,
     output logic              go,
+    output logic [3:0]        go_flow,
     output logic [5:0]        entry,
     output logic [3:0]        flow,
     output logic [5:0]        slot,
@@ -108,7 +110,8 @@ module t2t_trigger_inflight #(
         .rec_type, .rec_idx, .rec_side, .rec_quantity, .rec_price, .rec_has_quantity,
         .rec_has_price, .mold_valid, .pkt_seq, .pkt_ts, .ip_total_len, .fcs_valid, .match,
         .hit_idx, .hit_flow, .hit_slot, .live_flow, .rule_row, .flow_len, .reasons, .credits,
-        .flow_confirmed, .deadline_margin, .busy, .decide, .go, .entry, .flow, .slot, .len, .sof,
+        .flow_confirmed, .deadline_margin, .busy, .decide, .take, .go, .go_flow,
+        .entry, .flow, .go_slot(slot), .go_len(len), .sof,
         .line, .rules_fail, .stop, .stop_reason, .state_valid, .state_obid, .state_seq,
         .trec_valid, .trec_reason, .trec_entry, .trec_flow, .trec_credit, .trec_confirmed,
         .trec_type, .trec_obid, .trec_seq, .trec_sof, .trec_fire, .trec_order_end,
@@ -118,7 +121,7 @@ module t2t_trigger_inflight #(
 
     t2t_inflight u_inflight (
         .clk, .rst, .fire_wr, .host_fire, .host_take, .host_entry(6'd0), .host_flow(4'd0),
-        .host_sof(now), .host_line, .trig_decide(decide), .trig_take(go), .trig_entry(entry),
+        .host_sof(now), .host_line, .trig_decide(decide), .trig_take(take), .trig_entry(entry),
         .trig_flow(flow), .trig_sof(sof), .trig_line(line), .busy, .rules_fail, .fcs_valid,
         .fcs_bad, .emit_last, .tx_poison, .hot_tx_end, .hot_tx_poisoned, .commit, .poison,
         .end_reason, .end_entry, .end_flow, .end_sof, .end_order_end, .end_feed()

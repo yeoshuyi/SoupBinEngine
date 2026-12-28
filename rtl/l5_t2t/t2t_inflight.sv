@@ -6,9 +6,10 @@
 // the entry, the flow, the cycle its message or write came in (sof), and the cycles from the take
 // to the model's last beat of the frame on the line (line, order_end in mock_t2t). The host's fire
 // strobe (fire_wr) comes out as host_fire, one cycle later if the trigger decides (trig_decide, a
-// go or a stop) in that cycle, so only one order is decided at a time and the host sees the
+// take or a stop) in that cycle, so only one order is decided at a time and the host sees the
 // trigger's order as BUSY. The trigger may decide in back-to-back cycles (a deferred hit); a host
-// fire then waits again. The entry is held by the fire register until the next write.
+// fire then waits again. Both requesters raise go one cycle after take.
+// The entry is held by the fire register until the next write.
 //
 // busy lasts for line cycles, and until 1 cycle after hot_tx_end. A host frame ahead in the
 // transmit mux, or the MAC's own delays, put the real end after the model's, so only one order is

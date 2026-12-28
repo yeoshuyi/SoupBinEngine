@@ -111,20 +111,20 @@ scenarios:
 
   # The deadline at its boundary, from the timing table of docs/t2t.md. One Add Order makes a
   # 109-byte frame: the verdict comes at beat(109 + 4 - 1) + 7 = 21. Its Order Book ID ends at byte
-  # 80 (fire at beat(80) + 3 = 13) and its price at byte 97 (confirmed: fire at beat(97) + 4 = 16).
+  # 80 (fire at beat(80) + 4 = 14) and its price at byte 97 (confirmed: fire at beat(97) + 5 = 17).
   # The 171-byte order's last beat can still be poisoned at fire + ceil(171 / 8) - 1 = fire + 21.
-  # So speculative mode has 34 - 21 = 13 cycles to spare and confirmed mode 37 - 21 = 16: that
+  # So speculative mode has 35 - 21 = 14 cycles to spare and confirmed mode 38 - 21 = 17: that
   # margin is met, and one more cycle is not.
   - name: deadline_in_time
     tier: T0
-    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 13}, rules: [*book7]}
+    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 14}, rules: [*book7]}
     stream:
       - {add: {}}
     expect:
       reasons: [COMMITTED]
   - name: deadline_one_cycle_late
     tier: T0
-    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 14}, rules: [*book7]}
+    image: {flows: [*flow0], globals: {arm_all: true, deadline_margin: 15}, rules: [*book7]}
     stream:
       - {add: {}}
     expect:
@@ -134,7 +134,7 @@ scenarios:
     tier: T0
     image:
       flows: [*flow0]
-      globals: {arm_all: true, deadline_margin: 16}
+      globals: {arm_all: true, deadline_margin: 17}
       rules: [{<<: *book7, mode: confirmed}]
     stream:
       - {add: {}}
@@ -144,7 +144,7 @@ scenarios:
     tier: T0
     image:
       flows: [*flow0]
-      globals: {arm_all: true, deadline_margin: 17}
+      globals: {arm_all: true, deadline_margin: 18}
       rules: [{<<: *book7, mode: confirmed}]
     stream:
       - {add: {}}

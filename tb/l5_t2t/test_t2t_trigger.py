@@ -24,6 +24,7 @@ from sw.hal.mock_t2t import (
     FCS,
     FIRE_DELAY,
     GATES,
+    GO_DELAY,
     ORDER_BOOK_STATE,
     VERDICT_DELAY,
     beat,
@@ -39,7 +40,7 @@ ENTRIES = 64
 EARLY = 2  # from sof to the cycle of the early view's block 0
 # order frames long enough to poison after a short packet's verdict, len mod 8 of 5, 1, 3, 4 and 0
 LENGTHS = (109, 113, 171, 180, MAX_FRAME)
-# Outside the card's risk gates: the trigger's own, checked at fire.
+# Outside the card's risk gates: the trigger's own, checked at decision.
 LINE_GATES = (Reason.RULE_MISS, Reason.BUSY, Reason.DEADLINE)
 HARD = (Reason.KILL, Reason.WATCHDOG, Reason.DISARMED)
 PULSES = (
@@ -119,11 +120,11 @@ class Frame:
     def rec(self, m: Msg) -> int:
         return self.cycle(m.last) + 1 if m.rec_at is None else m.rec_at
 
-    def fire(self, m: Msg, confirmed: bool) -> int:
-        """The model's fire cycle, absolute."""
+    def decision(self, m: Msg, confirmed: bool) -> int:
+        """The absolute cycle of the decision that precedes the logged fire."""
         if confirmed:
-            return self.sof + beat(m.last + 4 * self.shift) + CONFIRMED_DELAY
-        return self.sof + beat(m.obid_end - 1 + 4 * self.shift) + FIRE_DELAY
+            return self.sof + beat(m.last + 4 * self.shift) + CONFIRMED_DELAY - GO_DELAY
+        return self.sof + beat(m.obid_end - 1 + 4 * self.shift) + FIRE_DELAY - GO_DELAY
 
 
 @dataclass
@@ -166,7 +167,7 @@ def reference(
     """The first gate in GATES that stops the lowest matching entry's order at cycle `now`, as
     MockT2t._attempt decides it; None if it goes."""
     entry = cfg.matches(m)[0]
-    conf, fire = cfg.conf(entry), now - frame.sof
+    conf, fire = cfg.conf(entry), now + GO_DELAY - frame.sof
     length = cfg.lengths[cfg.flow(entry)]
     risk = cfg.risk.get(entry)
     stops = {g: g == risk for g in GATES if g not in LINE_GATES}
@@ -202,7 +203,7 @@ class Bench:
         self.frames: list[Frame] = []
         self.cleared: dict[int, int] = {}  # entry: the cycle of its disarm event
         self.commits: list[tuple[int, int]] = []  # cycle, entry
-        self.gos: dict[int, dict[str, int]] = {}
+        self.takes: dict[int, dict[str, int]] = {}
         self.stops: dict[int, tuple[Reason, int, int]] = {}
         self.decides: list[int] = []
         self.rules_fails: list[int] = []
@@ -235,7 +236,7 @@ class Bench:
         self.frames.clear()
         self.cleared.clear()
         self.commits.clear()
-        for log in (self.gos, self.stops, self.trecs, self.ords):
+        for log in (self.takes, self.stops, self.trecs, self.ords):
             log.clear()
         for items in (self.decides, self.rules_fails, self.ends, self.host_fires, self.states):
             items.clear()
@@ -335,17 +336,19 @@ class Bench:
         out, now = self.out, self.now
         if out("decide"):
             self.decides.append(now)
-        assert not (out("go") and out("stop")), now
-        assert bool(out("go") or out("stop")) == bool(out("decide")), now
-        if out("go"):
+        assert not (out("take") and out("stop")), now
+        assert bool(out("take") or out("stop")) == bool(out("decide")), now
+        if out("take"):
             sof = out("sof")
-            # every frame before this one has had its verdict
             assert all(f.fcs_at < now for f in self.frames if f.sof < sof), now
-            names = ("entry", "flow", "slot", "len", "line", "sof")
-            self.gos[now] = {n: out(n) for n in names}
-            fire, length = now - sof, out("len")
-            self.at(sof + poison_at(fire, length), emit_last=1)
-            self.at(sof + hot_tx_end(fire, length, False), hot_tx_end=1)
+            self.takes[now] = {n: out(n) for n in ("entry", "flow", "line", "sof")}
+        assert bool(out("go")) == (now - 1 in self.takes), now
+        if out("go"):
+            order = self.takes[now - 1]
+            assert out("go_flow") == order["flow"]
+            order.update(slot=out("slot"), len=out("len"))
+            self.at(poison_at(now, out("len")), emit_last=1)
+            self.at(hot_tx_end(now, out("len"), False), hot_tx_end=1)
         if out("stop"):
             self.stops[now] = (Reason(out("stop_reason")), out("entry"), out("flow"))
         if inputs["emit_last"]:
@@ -387,7 +390,7 @@ class Bench:
 def record(cfg: Cfg, f: Frame, m: Msg, now: int) -> dict[str, int]:
     """The log fields MockT2t gives the message's order or stop, decided at cycle `now`."""
     entry = cfg.matches(m)[0]
-    fire = now - f.sof
+    fire = now + GO_DELAY - f.sof
     price, quantity = m.fields()
     return {
         "confirmed": int(cfg.conf(entry)),
@@ -405,8 +408,8 @@ def record(cfg: Cfg, f: Frame, m: Msg, now: int) -> dict[str, int]:
 @cocotb.test()
 async def go_comes_at_the_models_fire_cycle_in_both_modes(dut: Any) -> None:
     """Every tapped type at every alignment, both start lanes and both modes: the go cycle is the
-    model's fire (the match cycle, or 1 after the field record), with the entry's order. The
-    record follows 1 cycle after the later of go and the field record, and a good order commits."""
+    model's fire, one after take (the match cycle or one after the field record). The
+    record follows one cycle after the later of take and the field record."""
     bench = Bench(dut)
     await bench.start()
     for confirmed in (0, 1):
@@ -417,16 +420,16 @@ async def go_comes_at_the_models_fire_cycle_in_both_modes(dut: Any) -> None:
                 await bench.restart(confirmed=confirmed << 5, lengths=[length] * 16)
                 m = Msg(kind, at=64 + offset, price=-7, quantity=(1 << 40) + 3)
                 f = bench.frame([m], shift=shift)
-                cam, rec, fire = f.cam(m), f.rec(m), f.fire(m, bool(confirmed))
+                cam, rec, decision = f.cam(m), f.rec(m), f.decision(m, bool(confirmed))
                 await bench.finish()
                 why = (confirmed, kind, offset)
-                assert fire == (rec + 1 if confirmed else cam + 1), why
-                assert list(bench.gos) == [fire], why
+                assert decision == (rec + 1 if confirmed else cam + 1), why
+                assert list(bench.takes) == [decision], why
                 assert not bench.stops and not bench.rules_fails, why
-                line = order_end(fire - f.sof, length) - (fire - f.sof)
+                line = order_end(GO_DELAY, length)
                 want = dict(entry=5, flow=5, slot=5 ^ 0x2A, len=length, line=line, sof=f.sof)
-                assert bench.gos[fire] == want, why
-                assert bench.ords[max(fire, rec) + 1] == record(bench.cfg, f, m, fire), why
+                assert bench.takes[decision] == want, why
+                assert bench.ords[max(decision, rec) + 1] == record(bench.cfg, f, m, decision), why
                 assert [(r, e) for _, r, e in bench.ends] == [(Reason.COMMITTED, 5)], why
 
 
@@ -439,9 +442,9 @@ async def the_lowest_entry_wins_with_its_own_flow_and_mode(dut: Any) -> None:
         await bench.restart(books=books, confirmed=confirmed)
         m = Msg("A", book=7)
         f = bench.frame([m])
-        fire = f.fire(m, bool(confirmed))
+        decision = f.decision(m, bool(confirmed))
         await bench.finish()
-        assert [(c, g["entry"], g["flow"]) for c, g in bench.gos.items()] == [(fire, 9, 9)]
+        assert [(c, g["entry"], g["flow"]) for c, g in bench.takes.items()] == [(decision, 9, 9)]
     # a message no entry takes, and one whose entries' rules don't take its type
     await bench.restart(books=books, rules={e: Rule(type_mask=1) for e in books})
     bench.frame([Msg("A", book=8), Msg("D", at=130, book=7)])
@@ -466,7 +469,7 @@ async def one_message(
         busy_until = bench.now + 60
     m = Msg("A")
     f = bench.frame([m])
-    now = f.fire(m, bool(confirmed))
+    now = f.decision(m, bool(confirmed))
     want = reference(bench.cfg, f, m, now, busy_until)
     await bench.finish()
     return f, m, now, want
@@ -486,7 +489,7 @@ async def the_first_gate_in_the_models_order_stops(dut: Any) -> None:
             why = (confirmed, GATES[k])
             assert want == (GATES[k] if confirmed or GATES[k] != Reason.RULE_MISS else Reason.BUSY)
             assert bench.stops == {now: (want, 5, 5)}, why
-            assert not bench.gos, why
+            assert not bench.takes, why
             credit = 0 if want == Reason.NO_CREDIT else 3
             got = dict(bench.trecs)
             assert list(got) == [max(now, f.rec(m)) + 1], why
@@ -514,15 +517,15 @@ async def a_rule_that_fails_stops_a_confirmed_flow_only(dut: Any) -> None:
                 await bench.restart(confirmed=confirmed << 5, rules={5: rule})
                 m = Msg(kind)
                 f = bench.frame([m])
-                now = f.fire(m, bool(confirmed))
+                now = f.decision(m, bool(confirmed))
                 passes = rule.passes(ord(m.side), *_optional(m))
                 await bench.finish()
                 why = (rule, kind, confirmed)
                 if confirmed and not passes:
                     assert bench.stops == {now: (Reason.RULE_MISS, 5, 5)}, why
-                    assert not bench.gos and not bench.rules_fails, why
+                    assert not bench.takes and not bench.rules_fails, why
                     continue
-                assert list(bench.gos) == [now], why
+                assert list(bench.takes) == [now], why
                 assert bench.rules_fails == ([] if passes else [f.rec(m) + 1]), why
                 outcome = Reason.COMMITTED if passes else Reason.POISON_RULE
                 assert [r for _, r, _ in bench.ends] == [outcome], why
@@ -543,19 +546,19 @@ async def the_deadline_is_the_models_to_the_cycle(dut: Any) -> None:
                 await bench.restart(flows={5: flow}, confirmed=confirmed << flow, lengths=lengths)
                 m = Msg("A")
                 probe = Frame(bench.now + 1, [m], 0, 0, False)
-                fire = probe.fire(m, bool(confirmed)) - probe.sof
-                slack = poison_at(fire, length) - probe.verdict
+                decision = probe.decision(m, bool(confirmed)) - probe.sof
+                slack = poison_at(decision + GO_DELAY, length) - probe.verdict
                 assert slack >= 1
                 bench.cfg.margin = slack + delta
                 bench.settings()
                 f = bench.frame([m])
-                want = reference(bench.cfg, f, m, f.sof + fire, -1)
+                want = reference(bench.cfg, f, m, f.sof + decision, -1)
                 await bench.finish()
                 assert (want == Reason.DEADLINE) == (delta == 1)
                 if want is None:
-                    assert list(bench.gos) == [f.sof + fire], (confirmed, length, delta)
+                    assert list(bench.takes) == [f.sof + decision], (confirmed, length, delta)
                 else:
-                    assert bench.stops == {f.sof + fire: (want, 5, flow)}, (
+                    assert bench.stops == {f.sof + decision: (want, 5, flow)}, (
                         confirmed,
                         length,
                         delta,
@@ -573,27 +576,27 @@ async def busy_stops_to_the_models_last_cycle(dut: Any) -> None:
             await bench.restart(lengths=[length] * 16, books={5: 0x1000, 6: 0x2000})
             first, second = Msg("A"), Msg("A", book=0x2000)
             f1 = bench.frame([first])
-            go = f1.fire(first, False)
-            until = f1.sof + busy_end(go - f1.sof, length, False)
-            sof2 = until + after - (Frame(0, [second], 0, 0, False).fire(second, False))
+            take = f1.decision(first, False)
+            until = f1.sof + busy_end(take + GO_DELAY - f1.sof, length, False)
+            sof2 = until + after - (Frame(0, [second], 0, 0, False).decision(second, False))
             assert sof2 > f1.fcs_at
             bench.cfg.rules = {6: Rule(price_min=101)}
             f2 = bench.frame([second], sof=sof2)
-            now = f2.fire(second, False)
+            now = f2.decision(second, False)
             assert now == until + after
             want = reference(bench.cfg, f2, second, now, until)
             assert want == (None if after else Reason.BUSY)
             await bench.finish()
             if after:
-                assert list(bench.gos) == [go, now], length
+                assert list(bench.takes) == [take, now], length
                 assert [r for _, r, _ in bench.ends] == [Reason.COMMITTED, Reason.POISON_RULE]
             else:
-                assert list(bench.gos) == [go] and bench.stops[now][0] == Reason.BUSY, length
+                assert list(bench.takes) == [take] and bench.stops[now][0] == Reason.BUSY, length
                 assert not bench.rules_fails, "the stopped message's rules are not the order's"
                 assert [r for _, r, _ in bench.ends] == [Reason.COMMITTED]
                 assert bench.trecs[f2.rec(second) + 1]["price"] == second.price
                 # the sent order's record is as it was
-                assert bench.ords[bench.now - 1] == record(bench.cfg, f1, first, go)
+                assert bench.ords[bench.now - 1] == record(bench.cfg, f1, first, take)
 
 
 @cocotb.test()
@@ -618,21 +621,21 @@ async def a_stop_at_the_committing_cycle_records_the_credit_the_model_does(dut: 
                 first = Msg(kind)
                 second = Msg(kind, side="S" if reason == Reason.RULE_MISS else "B")
                 f1 = bench.frame([first])
-                go = f1.fire(first, bool(confirmed))
-                end = f1.sof + hot_tx_end(go - f1.sof, length, False)
+                take = f1.decision(first, bool(confirmed))
+                end = f1.sof + hot_tx_end(take + GO_DELAY - f1.sof, length, False)
                 probe = Frame(0, [second], 0, 0, False)
-                sof2 = end + after - probe.fire(second, bool(confirmed))
+                sof2 = end + after - probe.decision(second, bool(confirmed))
                 assert sof2 > f1.fcs_at
                 f2 = bench.frame([second], sof=sof2)
-                now = f2.fire(second, bool(confirmed))
-                await bench.to(go + 1)
+                now = f2.decision(second, bool(confirmed))
+                await bench.to(take + 1)
                 bench.cfg.risk = {5: risk} if risk else {}
                 await bench.finish()
                 why = (reason, kind, after)
                 assert bench.commits[0] == (end, 5), why
                 # the line is free 2 cycles after E
                 if reason == Reason.BUSY and after > 1:
-                    assert list(bench.gos) == [go, now], why
+                    assert list(bench.takes) == [take, now], why
                     continue
                 assert bench.stops == {now: (reason, 5, 5)}, why
                 counted = after >= (1 if risk else 0)  # the commit is in the model's credit
@@ -650,15 +653,15 @@ async def a_mode_write_at_the_match_gives_one_decision(dut: Any) -> None:
         await bench.restart(confirmed=old << 5, rules={5: rule})
         m = Msg("A")
         f = bench.frame([m])
-        now = f.fire(m, bool(old))
+        now = f.decision(m, bool(old))
         bench.at(f.cam(m) + 1, flow_confirmed=(old ^ 1) << 5)
         await bench.finish()
         assert bench.decides == [now], old
         if old:
-            assert bench.stops == {now: (Reason.RULE_MISS, 5, 5)} and not bench.gos
+            assert bench.stops == {now: (Reason.RULE_MISS, 5, 5)} and not bench.takes
             assert not bench.rules_fails and not bench.ends
         else:
-            assert list(bench.gos) == [now] and not bench.stops
+            assert list(bench.takes) == [now] and not bench.stops
             assert bench.rules_fails == [f.rec(m) + 1]
             assert [r for _, r, _ in bench.ends] == [Reason.POISON_RULE]
 
@@ -675,7 +678,7 @@ async def a_mold_event_stops_every_entry_until_the_gate_shows_it(dut: Any) -> No
                 await bench.restart(confirmed=confirmed << 5, risk={5: risk} if risk else {})
                 m = Msg("A")
                 probe = Frame(bench.now + 1, [m], 0, 0, False)
-                now = probe.fire(m, bool(confirmed))
+                now = probe.decision(m, bool(confirmed))
                 f = bench.frame([m])
                 bench.at(now - d, mold_valid=1)
                 bench.disarm(now - d, range(ENTRIES))
@@ -683,7 +686,7 @@ async def a_mold_event_stops_every_entry_until_the_gate_shows_it(dut: Any) -> No
                 await bench.finish()
                 why = (confirmed, risk, d)
                 if want is None:
-                    assert list(bench.gos) == [now], why
+                    assert list(bench.takes) == [now], why
                 else:
                     assert bench.stops == {now: (want, 5, 5)}, why
                     credit = 0 if d >= 0 or want == Reason.NO_CREDIT else 3
@@ -707,13 +710,13 @@ async def an_order_behind_its_books_state_message_stops_as_no_credit(dut: Any) -
                     early = probe.cam(order) - d
                     state = Msg("O", at=64, cam_at=early)
                     f = bench.frame([state, order], shift=shift)
-                    now = f.fire(order, bool(confirmed))
+                    now = f.decision(order, bool(confirmed))
                     want = reference(bench.cfg, f, order, now, -1, cleared=not other)
                     await bench.finish()
                     why = (confirmed, shift, d, other)
                     assert bench.states == [(early + 1, 0x1000, f.seq)], why
                     if other:
-                        assert want is None and list(bench.gos) == [now], why
+                        assert want is None and list(bench.takes) == [now], why
                     else:
                         assert want == Reason.NO_CREDIT, why
                         assert bench.stops == {now: (want, 5, 5)}, why
@@ -721,7 +724,7 @@ async def an_order_behind_its_books_state_message_stops_as_no_credit(dut: Any) -
 
 @cocotb.test()
 async def a_host_fire_meeting_a_trigger_decision_waits(dut: Any) -> None:
-    """A fire written in the cycle of a go or a stop comes out a cycle later; after a go it finds
+    """A fire written with a take or stop comes out a cycle later. After a take it finds
     the trigger's order as BUSY."""
     bench = Bench(dut)
     await bench.start()
@@ -730,12 +733,12 @@ async def a_host_fire_meeting_a_trigger_decision_waits(dut: Any) -> None:
             await bench.restart(confirmed=confirmed << 5, risk={5: Reason.KILL} if kill else {})
             m = Msg("A")
             probe = Frame(bench.now + 1, [m], 0, 0, False)
-            now = probe.fire(m, bool(confirmed))
+            now = probe.decision(m, bool(confirmed))
             bench.frame([m])
             bench.at(now, fire_wr=1)
             await bench.to(now + 1)
             assert bench.decides == [now] and not bench.host_fires
-            assert list(bench.stops if kill else bench.gos) == [now]
+            assert list(bench.stops if kill else bench.takes) == [now]
             await bench.run(1)
             assert bench.host_fires == [now + 1]
             assert bench.out("busy") == (not kill)
@@ -800,20 +803,20 @@ async def messages_of_one_packet_are_decided_in_turn(dut: Any) -> None:
         )
         msgs = [Msg("A", price=1), Msg("E", at=100, book=0x2000), Msg("P", at=128, book=0x3000)]
         f = bench.frame(msgs, seq=1 << 40)
-        fires = [f.fire(m, bool(confirmed)) for m in msgs]
+        decisions = [f.decision(m, bool(confirmed)) for m in msgs]
         await bench.finish()
-        assert list(bench.gos) == [fires[1]]
+        assert list(bench.takes) == [decisions[1]]
         assert bench.stops == {
-            fires[0]: (Reason.NOT_OWNED, 5, 5),
-            fires[2]: (Reason.BUSY, 7, 7),
+            decisions[0]: (Reason.NOT_OWNED, 5, 5),
+            decisions[2]: (Reason.BUSY, 7, 7),
         }
         for m, now, reason, entry in (
-            (msgs[0], fires[0], Reason.NOT_OWNED, 5),
-            (msgs[2], fires[2], Reason.BUSY, 7),
+            (msgs[0], decisions[0], Reason.NOT_OWNED, 5),
+            (msgs[2], decisions[2], Reason.BUSY, 7),
         ):
             want = dict(reason=reason, entry=entry, flow=entry, credit=3, sof=f.sof)
             assert bench.trecs[max(now, f.rec(m)) + 1] == want | record(bench.cfg, f, m, now)
-        assert bench.ords[bench.now - 1] == record(bench.cfg, f, msgs[1], fires[1])
+        assert bench.ords[bench.now - 1] == record(bench.cfg, f, msgs[1], decisions[1])
 
 
 @cocotb.test()
@@ -830,24 +833,24 @@ async def a_speculative_hit_on_a_confirmed_decision_waits_a_cycle(dut: Any) -> N
         )
         first, second = Msg("A"), Msg("D", at=100, book=0x2000, side="S")
         probe = Frame(bench.now + 1, [first, second], 0, 0, False)
-        fire = probe.fire(first, True)
-        second.cam_at = fire - 1
+        decision = probe.decision(first, True)
+        second.cam_at = decision - 1
         f = bench.frame([first, second])
         await bench.finish()
-        assert bench.decides == [fire, fire + 1]
+        assert bench.decides == [decision, decision + 1]
         if first_goes:
-            assert list(bench.gos) == [fire]
-            assert bench.stops == {fire + 1: (Reason.BUSY, 6, 6)}
+            assert list(bench.takes) == [decision]
+            assert bench.stops == {decision + 1: (Reason.BUSY, 6, 6)}
             want = dict(reason=Reason.BUSY, entry=6, flow=6, credit=3, sof=f.sof)
-            got = bench.trecs[max(fire + 1, f.rec(second)) + 1]
-            assert got == want | record(bench.cfg, f, second, fire + 1)
-            assert bench.ords[bench.now - 1] == record(bench.cfg, f, first, fire)
+            got = bench.trecs[max(decision + 1, f.rec(second)) + 1]
+            assert got == want | record(bench.cfg, f, second, decision + 1)
+            assert bench.ords[bench.now - 1] == record(bench.cfg, f, first, decision)
         else:
-            assert bench.stops == {fire: (Reason.RULE_MISS, 5, 5)}
-            assert list(bench.gos) == [fire + 1] and bench.gos[fire + 1]["entry"] == 6
-            assert bench.trecs[fire + 1]["price"] == first.price
+            assert bench.stops == {decision: (Reason.RULE_MISS, 5, 5)}
+            assert list(bench.takes) == [decision + 1] and bench.takes[decision + 1]["entry"] == 6
+            assert bench.trecs[decision + 1]["price"] == first.price
             assert [r for _, r, _ in bench.ends] == [Reason.COMMITTED]
-    # its field record in its match cycle: the miss reaches its own order, after its go, and the
+    # its field record in its match cycle: the miss reaches its own order, on its go, and the
     # first message's record, stopped or sent, keeps its own price and quantity
     for first_goes in (False, True):
         await bench.restart(
@@ -857,20 +860,20 @@ async def a_speculative_hit_on_a_confirmed_decision_waits_a_cycle(dut: Any) -> N
         )
         first = Msg("A")
         second = Msg("D", at=100, book=0x2000, side="S")
-        fire = Frame(bench.now + 1, [first, second], 0, 0, False).fire(first, True)
-        second.cam_at, second.rec_at = fire - 1, fire
+        decision = Frame(bench.now + 1, [first, second], 0, 0, False).decision(first, True)
+        second.cam_at, second.rec_at = decision - 1, decision
         f = bench.frame([first, second])
         await bench.finish()
-        want = record(bench.cfg, f, first, fire)
+        want = record(bench.cfg, f, first, decision)
         assert (want["price"], want["quantity"]) == (first.price, first.quantity)
         if first_goes:
-            assert list(bench.gos) == [fire] and not bench.rules_fails
+            assert list(bench.takes) == [decision] and not bench.rules_fails
             assert bench.ords[bench.now - 1] == want
-            assert bench.stops == {fire + 1: (Reason.BUSY, 6, 6)}
+            assert bench.stops == {decision + 1: (Reason.BUSY, 6, 6)}
         else:
             stopped = dict(reason=Reason.RULE_MISS, entry=5, flow=5, credit=3, sof=f.sof)
-            assert bench.trecs[fire + 1] == stopped | want
-            assert list(bench.gos) == [fire + 1] and bench.rules_fails == [fire + 2]
+            assert bench.trecs[decision + 1] == stopped | want
+            assert list(bench.takes) == [decision + 1] and bench.rules_fails == [decision + 2]
             assert [(r, e) for _, r, e in bench.ends] == [(Reason.POISON_RULE, 6)]
 
 
@@ -883,10 +886,10 @@ async def a_flow_not_built_is_recorded_with_no_header_row(dut: Any) -> None:
     await bench.restart(flows={5: 12}, lengths=[171] * 4 + [0] * 12, risk={5: Reason.NOT_OWNED})
     m = Msg("A")
     f = bench.frame([m])
-    now = f.fire(m, False)
+    now = f.decision(m, False)
     await bench.finish()
     assert bench.stops == {now: (Reason.NOT_OWNED, 5, 12)}
-    assert bench.trecs[f.rec(m) + 1]["order_end"] == order_end(now - f.sof, 0)
+    assert bench.trecs[f.rec(m) + 1]["order_end"] == order_end(now + GO_DELAY - f.sof, 0)
 
 
 @pytest.mark.parametrize(("flows", "only"), [(16, None), (4, "a_flow_not_built")])

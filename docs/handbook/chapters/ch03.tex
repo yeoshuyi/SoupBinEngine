@@ -600,7 +600,7 @@ This is cut-through, and its consequences are the main design rule for everythin
   The order is sent as a frame whose last beat has \sig{tuser} set to poison it: the transmitter replaces the FCS by its inverted value, so the far end drops the frame.
   The poison decision is made on the order's last beat.
 \item The verdict arrives 2 cycles after the last beat of the aligned stream, which is at most 6 cycles after the beat with the last FCS byte as the trading block counts from the line; its registered poison uses it a cycle later.
-  \file{docs/latency\_\allowbreak{}budget.md} gives the consequence: with a 171-byte order in speculative mode, ingress frames of up to \textbf{224 bytes including FCS} get their verdict in time with no margin.
+  \file{docs/latency\_\allowbreak{}budget.md} gives the consequence: with a 171-byte order in speculative mode, ingress frames of up to \textbf{232 bytes including FCS} get their verdict in time with no margin.
   Every cycle saved on the trigger path moves the order's end earlier and shrinks this limit by 8 bytes.
   A test asserts the verdict's place.
 \item Store-and-forward consumers use \module{eth\_\allowbreak{}rx\_\allowbreak{}strip\_\allowbreak{}fcs}, where \sig{tuser} on the last beat carries the verdict, and they discard a frame with \sig{tuser} set.
@@ -772,7 +772,7 @@ The end-to-end figures of \file{docs/latency\_\allowbreak{}budget.md}, measured 
 
 \begin{table}[ht]
 \centering
-\caption{Tick-to-trade boundaries from \file{tb/top/test\_\allowbreak{}latency\_\allowbreak{}harness.py} (clock offsets within $\pm$320 ppm and 1\,\% fast), with the two-flop synchroniser. The three boundaries are defined in \file{docs/latency\_\allowbreak{}budget.md}.}
+\caption{Tick-to-trade boundaries from \file{tb/top/test\_\allowbreak{}latency\_\allowbreak{}harness.py} (clock offsets within $\pm$320 ppm and 1\,\% fast), with the one-flop synchroniser. The three boundaries are defined in \file{docs/latency\_\allowbreak{}budget.md}.}
 \label{tab:mac-budget}
 \small
 \begin{tabular}{@{}llll@{}}
@@ -800,16 +800,17 @@ Step & Cycles \\
 \midrule
 RX gearbox registers the block holding byte 80 (reference point) & 0 \\
 Descramble (combinational) and write into the clock-crossing FIFO & 1 (receive clock) \\
-Two-flop synchroniser on the write pointer, phase dependent & 1--2 \\
+One-flop write pointer synchroniser, phase dependent & 0--1 \\
 Compare the last byte straight from the FIFO's early view; match register & 1 \\
-Fire condition drives \sig{tstart}; start block into the scrambler register & 1 \\
+Check the gates and register \sig{go} with the order & 1 \\
+Registered \sig{go} drives \sig{tstart}; start block into the scrambler register & 1 \\
 TX gearbox register: the start block is in the transmitted word (+1 on a pause) & 1 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 Of those steps, the early view is what makes the third row possible: the compare reads the FIFO output directly and needs no deframer register.
-The preamble goes out the cycle \sig{fire} is decided because of \sig{tstart}, so the order's start block is already on its way when beat 0 is produced.
+The registered \sig{go} drives \sig{tstart} while the transmit mux takes beat 0. The MAC accepts that beat one cycle later.
 
 \paragraph{Loop latency on the board.}
 \Cref{tab:phy-loop} gives the measured latency of the MAC/PCS transmit and receive in near-end PMA loopback, from the start block leaving \module{eth\_\allowbreak{}tx\_\allowbreak{}ll} to the start block leaving the clock crossing.

@@ -147,6 +147,7 @@ async def records_at_every_alignment(dut: Any) -> None:
             recs = (
                 want.records.get(k, []) if want.error_beat is None or k <= want.error_beat else []
             )
+            assert int(dut.accepted.value) == sum(1 << ((s - 1) % 8) for s, _, _ in recs)
             valid = int(dut.rec_valid.value)
             assert valid == (1 << len(recs)) - 1, (k, recs, valid)
             for slot, (start, length, idx) in enumerate(recs):

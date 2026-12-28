@@ -450,7 +450,7 @@ Everything else, which means ARP, TCP segments of the order sessions and any oth
 
 The hot path does not buffer the frame.
 It watches the early view, the combinational lane view of the incoming block, and compares the Order Book ID bytes as the block holding byte 80 leaves the clock crossing.
-A match register records the result, and the fire condition then starts an order frame.
+The gates check the registered match. The next cycle carries the registered \sig{go} and the first beat of the order.
 \Cref{tab:ovw-trigger} lists where the cycles go.
 
 \begin{table}[tbp]
@@ -463,16 +463,17 @@ A match register records the result, and the fire condition then starts an order
     \midrule
     RX gearbox registers the block holding byte 80 (the reference point) & 0 \\
     Descramble (combinational) and write into the clock-crossing FIFO & 1 (receive clock) \\
-    Two-flop synchroniser on the write pointer, phase dependent & 1--2 \\
+    One-flop write pointer synchroniser, phase dependent & 0--1 \\
     Compare the last byte from the FIFO's early view; match register & 1 \\
-    Fire condition drives \sig{tstart}; start block into the scrambler register & 1 \\
+    Check the gates and register \sig{go} with the order & 1 \\
+Registered \sig{go} drives \sig{tstart}; start block into the scrambler register & 1 \\
     TX gearbox register: the start block is in the transmitted word & 1 \\
     \bottomrule
   \end{tabularx}
 \end{table}
 
 The simulation harness reports the totals in \cref{tab:ovw-boundaries}.
-The numbers are with the two-flop synchroniser and exclude the transceivers.
+The numbers are with the one-flop synchroniser and exclude the transceivers.
 
 \begin{table}[tbp]
   \centering
@@ -502,7 +503,7 @@ Sequence numbers, order tokens and credits advance only for frames that commit.
 
 The risk is the ingress frame's own FCS.
 A committed order must not leave before that FCS has been checked: the trading block's registered poison can first use the verdict 7 cycles after the beat with the ingress frame's last FCS byte, and the poison decision is made on the order's last beat as the emitter hands it on.
-With a 171-byte order in speculative mode, an ingress frame of up to 224 bytes including FCS passes the deadline gate with no margin, and up to 208 bytes with the default margin of 2 cycles, for a message first in its packet (\file{docs/latency\_budget.md}).
+With a 171-byte order in speculative mode, an ingress frame of up to 232 bytes including FCS passes the deadline gate with no margin, and up to 216 bytes with the default margin of 2 cycles, for a message first in its packet (\file{docs/latency\_budget.md}).
 Each cycle saved on the trigger path shrinks that limit by eight bytes.
 
 \subsection{Everything else goes through the host}

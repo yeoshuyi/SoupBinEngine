@@ -10,7 +10,7 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge, ReadOnly
 
-from sw.hal.mock_t2t import busy_end, hot_tx_end, order_end
+from sw.hal.mock_t2t import GO_DELAY, busy_end, hot_tx_end, order_end
 from sw.hal.t2t import MAX_FRAME, Reason
 from tb.runner import run
 
@@ -87,7 +87,7 @@ async def busy_runs_from_the_cycle_after_the_take_to_the_later_of_line_and_end(d
     await bench.start()
     for who in ("host", "trig"):
         for length in LENGTHS:
-            line = order_end(0, length)
+            line = order_end(GO_DELAY if who == "trig" else 0, length)
             # the end as cycles after the model's last beat; -10 is one no port gives, far early
             for late in (-10, -1, 0, 1, 7):
                 await bench.cycle(**take(who, line=line))
@@ -106,13 +106,14 @@ async def busy_runs_from_the_cycle_after_the_take_to_the_later_of_line_and_end(d
 @cocotb.test()
 async def busy_is_the_card_models_at_the_ports_quiet_line_end(dut: Any) -> None:
     """With hot_tx_end where the model has it, BUSY's last cycle is the model's busy_end, for both
-    requesters and every length class. The trigger's end is derived, not yet measured."""
+    requesters and every length class."""
     bench = Bench(dut)
     await bench.start()
     for host, who in ((True, "host"), (False, "trig")):
         for length in LENGTHS:
-            end, last = hot_tx_end(0, length, host), busy_end(0, length, host)
-            await bench.run(**take(who, line=order_end(0, length)))
+            fire = 0 if host else GO_DELAY
+            end, last = hot_tx_end(fire, length, host), busy_end(fire, length, host)
+            await bench.run(**take(who, line=order_end(fire, length)))
             busy = []
             for after in range(1, last + 4):
                 await bench.cycle(hot_tx_end=int(after == end))

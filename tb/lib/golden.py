@@ -25,7 +25,7 @@ from sw.apps.t2tsession.session import TOKEN
 from sw.flow.packet import ACK, FIN, PSH, RST, Segment, build_segment
 from sw.hal.flows import Flow, FlowTag
 from sw.hal.mock_nic import MockNic, SentFrame
-from sw.hal.mock_t2t import busy_end, feed_packet, poison_at
+from sw.hal.mock_t2t import GO_DELAY, busy_end, feed_packet, poison_at
 from sw.hal.nic import Nic
 from sw.hal.t2t import LogRecord, Reason, T2t, Table
 from sw.pktio import pcap
@@ -258,7 +258,7 @@ class Decision:
     reason: Reason
     order: bytes | None  # the frame on the wire, without the FCS; None when suppressed
     # Cycles to the two timing boundaries, for a trigger that got as far as them (else None).
-    # From the previous hot order's last BUSY cycle to this fire: BUSY at 0 or below.
+    # From the previous hot order's last BUSY cycle to this decision: BUSY at 0 or below.
     busy_slack: int | None = None
     # From the last cycle the FCS verdict may come in to the one it does: DEADLINE below 0.
     deadline_slack: int | None = None
@@ -372,7 +372,8 @@ class _Run:
         if sent is None and record.reason not in (Reason.BUSY, Reason.DEADLINE):
             return None, None
         fire = record.sof + record.fire
-        busy = fire - self.ends[before - 1] if before else None
+        decision = fire - (GO_DELAY if record.msg_type else 0)
+        busy = decision - self.ends[before - 1] if before else None
         if not record.msg_type:  # a host fire has no deadline
             return busy, None
         margin = self.image.rules.globals.deadline_margin

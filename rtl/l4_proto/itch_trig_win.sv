@@ -6,8 +6,9 @@
 // fields of that type; anything else is no trigger. The packet's first message is armed from the
 // early window itself, at its fixed place (length at frame byte 62, type at 64: IPv4 without
 // options, UDP, MoldUDP64), because the aligned stream is too late for it. The others are armed
-// from msg_head's heads, registered. A message is taken only if it is in the packet (msgs, the
-// records msg_framer has accepted, and the header's count) and is not a duplicate (dup_msgs).
+// from the aligned type lanes, registered after the framer selects them. A message must be
+// in the packet (msgs, the records msg_framer has accepted, and the header's count) and must
+// not be a duplicate (dup_msgs).
 //
 // Positions count from the first byte of the early view's block 0, so a lane-4 frame's bytes sit 4
 // further on. A field (at most 8 bytes) is picked whole from the block holding its last byte and
@@ -51,11 +52,11 @@ module itch_trig_win
     input  wire  [11:0]      early_blk,
     input  wire              early_shift,
 
-    // msg_head's heads
-    input  wire  [1:0]       head_valid,
-    input  wire  [1:0][15:0] head_pos,   // the type byte's frame offset
-    input  wire  [1:0][15:0] head_len,
-    input  wire  [1:0][7:0]  head_byte,
+    // Candidate type bytes by lane, qualified by the framer's length completions
+    input  wire  [7:0]       head_valid,
+    input  wire  [15:0]      beat_at,
+    input  wire  [7:0][15:0] head_len,
+    input  wire  [7:0][7:0]  head_byte,
 
     input  wire  [15:0]      msgs,       // records framed through the previous beat
     input  wire  [15:0]      count,      // the MoldUDP64 header's
@@ -185,14 +186,22 @@ module itch_trig_win
 
     // A wanted message is the last record framed in its beat: even the shortest spans more
     // than a beat. Skip the fixed first position without waiting for the new message count.
-    msg_t head [2];
-    logic [1:0] head_ok;
-    for (genvar i = 0; i < 2; i++) begin : g_head
-        assign head[i] = decode(head_pos[i], head_byte[i], shift_q);
-        assign head_ok[i] = head_valid[i] && head_pos[i] != 16'd64
+    msg_t head [8];
+    logic [7:0] head_ok;
+    for (genvar i = 0; i < 8; i++) begin : g_head
+        assign head[i] = decode({beat_at[15:3], 3'(i)}, head_byte[i], shift_q);
+        assign head_ok[i] = head_valid[i] && (i != 0 || beat_at != 16'd64)
                          && wanted(head[i].kind, head_len[i]);
     end
-    wire msg_t selected = head_valid[1] ? head[1] : head[0];
+
+    // At most one type qualifies. Only the one-hot mask waits for framing.
+    msg_t selected;
+    always_comb begin
+        selected = '0;
+        for (int i = 0; i < 8; i++) begin
+            if (head_ok[i]) selected |= head[i];
+        end
+    end
 
     msg_t cur;
     logic is_fresh;

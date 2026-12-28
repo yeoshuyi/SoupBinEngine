@@ -22,7 +22,7 @@
 // A trigger's stop takes its place among the reports at its strobe (trig_stop), and its record is
 // written when trec_valid has brought the message's fields, which can be a few cycles later, or at
 // the frame's verdict for a message cut short. Reports behind it wait for it. BUSY, RULE_MISS and
-// DEADLINE are the line's gates, checked at fire, so their stops go after a commit or poison of
+// DEADLINE are the line's gates, checked at decision, so their stops go after a commit or poison of
 // the same cycle, the others before. A disarm record still passes, so one of a later message of
 // the same packet can go ahead of the stop. trec_* is sampled in its trec_valid cycle only; the
 // triggers come at least 2 cycles apart except for a deferred one, and at most one waits for its

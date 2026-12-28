@@ -28,7 +28,8 @@ module t2t_feed_open (
     // the registered state of the new image must have settled by the first compare
     localparam logic [11:0] OPEN_BLK = 12'd6;
     // the last compare is at most 1 cycle after tlast, its match 1 later, and a deferred or a
-    // confirmed decision 1 after that
+    // confirmed decision 1 after that. Registered go can coincide with the first free
+    // swap edge: beat 0 still sees the old bank and t2t_emit follows it into shadow.
     localparam int unsigned CLOSE_AFTER = 4;
 
     logic                   held;

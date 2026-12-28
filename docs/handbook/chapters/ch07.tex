@@ -959,8 +959,8 @@ MAC and the block.
 \toprule
 Point & When \\
 \midrule
-fire, speculative & 3 cycles after the beat that holds the Order Book ID's last byte \\
-fire, confirmed & 4 cycles after the beat that holds the last rule field's last byte \\
+fire, speculative & 4 cycles after the beat that holds the Order Book ID's last byte \\
+fire, confirmed & 5 cycles after the beat that holds the last rule field's last byte \\
 order's preamble & 1 cycle after fire \\
 last chance to poison (\texttt{poison\_at}) & fire + $\lceil \mathrm{length} / 8 \rceil$ $-$ 1, the emitter's last beat \\
 order's last beat & fire + 1 + the beat of the order's last FCS byte, counted from its preamble \\
@@ -971,7 +971,9 @@ last \texttt{BUSY} cycle & \sig{hot\_tx\_end} + 1 \\
 \end{tabularx}
 \end{table}
 
-The three cycles to fire are the FIFO write, the synchroniser and the match register.
+The four cycles to fire are the FIFO write, the synchroniser, the match register and registered \sig{go}.
+The trigger reserves the line on the decision, one cycle before fire. A stopped order records the cycle in which it would have started.
+A host write that meets a trigger decision waits for the next free decision cycle.
 Confirmed mode takes one more, to compare the rule fields.
 On a lane-4 frame a deciding byte in lanes 4 to 7 of a frame-relative beat arrives one block
 later, even in the first message. Examples are the last ID byte of a speculative \texttt{P}
@@ -987,7 +989,7 @@ The ingress frame's end is known before it ends, because it comes from the IPv4 
 The harness splits the trigger-path cycles by step.
 \cref{fig:t2t-timeline} draws them, and \cref{tab:t2t-budget} gives the figures.
 The reference point is the gearbox register that holds the block with frame byte 80 (cycle 0).
-The receive side's clock-domain crossing is the one place where a range appears: the write pointer takes 1 or 2 cycles to pass the synchroniser, depending on the phase between the receive and transmit clocks.
+The receive side's clock-domain crossing is the one place where a range appears: the phase between the receive and transmit clocks determines when the new write pointer becomes visible.
 
 \begin{figure}[tb]
 \centering
@@ -997,15 +999,16 @@ The receive side's clock-domain crossing is the one place where a range appears:
 \foreach \c in {0,1,...,8} \draw (\c,0.08) -- (\c,-0.08) node[below,font=\scriptsize]{\c};
 \node[blk,minimum width=1.0cm] at (0.5,1.0) {byte 80\\ in RX\\ gearbox};
 \node[blk,minimum width=1.0cm] at (1.5,1.0) {descr.,\\ write\\ FIFO};
-\node[blk,minimum width=2.0cm,fill=orange!15] at (3.0,1.0) {synchroniser\\ (1--2 cycles)};
-\node[blk,minimum width=1.0cm] at (4.5,1.0) {compare,\\ match\\ reg};
+\node[blk,minimum width=1.0cm,fill=orange!15] at (2.5,1.0) {pointer\\ sync};
+\node[blk,minimum width=1.0cm] at (3.5,1.0) {compare,\\ match\\ reg};
+\node[blk,minimum width=1.0cm] at (4.5,1.0) {gates,\\ register\\ \sig{go}};
 \node[blk,minimum width=1.0cm] at (5.5,1.0) {\sig{fire}:\\ \sig{tstart},\\ scramble};
 \node[blk,minimum width=1.0cm] at (6.5,1.0) {TX\\ gearbox\\ register};
 \draw[decorate,decoration={brace,amplitude=4pt}] (0,1.65) -- (7.0,1.65) node[midway,above=3pt,font=\scriptsize]{\textbf{6.0--7.0 cycles}, \qty{37}{ns}--\qty{43}{ns}};
 \draw[dashed,gray] (7.0,-0.5) -- (7.0,1.5);
 \node[font=\scriptsize,gray,align=left] at (7.7,-1.0) {order start block\\ in the transmitted word};
 \end{tikzpicture}
-\caption{The trigger path of the low-latency MAC (\file{docs/latency\_budget.md}). Each box is one cycle of \qty{6.206}{ns}; the synchroniser takes one or two depending on clock phase. The figure draws the two-cycle case. The match register drives \sig{fire}, and \sig{fire} drives \sig{tstart} with no table read in between, so the start block enters the scrambler register in the next cycle: the preamble one cycle after fire of \cref{tab:t2t-times}.}
+\caption{The trigger path of the low-latency MAC (\file{docs/latency\_budget.md}). Each box is one cycle of \qty{6.206}{ns}. The figure shows the one-flop synchroniser with a full cycle of phase delay. The gates select an order from the registered match. Registered \sig{go} drives \sig{tstart} and beat 0 together.}
 \label{fig:t2t-timeline}
 \end{figure}
 
@@ -1019,9 +1022,10 @@ Step & Cycles \\
 \midrule
 RX gearbox registers the block holding byte 80 (reference) & 0 \\
 Descramble (combinational) and write into the clock-crossing FIFO & 1 \\
-Two-flop synchroniser on the write pointer, phase dependent & 1--2 \\
+One-flop write pointer synchroniser, phase dependent & 0--1 \\
 Compare the last byte from the FIFO's early view, match register & 1 \\
-Fire drives \sig{tstart}; start block into the scrambler register & 1 \\
+Check the gates and register \sig{go} with the order & 1 \\
+Registered \sig{go} drives \sig{tstart}; start block into the scrambler register & 1 \\
 TX gearbox register (one more on a gearbox pause) & 1 \\
 \midrule
 Total, at \qty{6.206}{ns} per cycle & 6--7 \\
@@ -1051,8 +1055,7 @@ fabric & 14.0--16.0 (\qty{87}{ns}--\qty{99}{ns}) & 17.0--19.0 (\qty{106}{ns}--\q
 \emph{Fabric} is from the first frame data out of the receive gearbox to the order start block registered for transmit.
 All three exclude the GTY transceiver's own latency, which has to be measured on hardware.
 These numbers come from a model with the real MAC and PCS RTL, not from the board.
-Two later changes cut further time and are not in the table (\file{docs/latency\_budget.md}).
-The transceiver buffer bypass (\sig{GT\_BYPASS}) saves 7.1 cycles (\qty{44}{ns}) per transmit and receive pair, and the one-flop synchroniser (\sig{SYNC\_STAGES} = 1) saves 1.0 cycle (\qty{6.2}{ns}).
+The figures use the one-flop synchroniser. With two flops the same harness measures 15--17 fabric cycles, 6.9--8.6 from the trigger and 18.9--21 on the wire (\file{docs/latency\_budget.md}).
 
 \subsection{The speculation deadline}
 
@@ -1060,10 +1063,10 @@ A committed order must not leave before the ingress frame's FCS has been checked
 The registered poison can first use the verdict 7 cycles after the beat with the ingress frame's last FCS byte.
 The poison decision is made on the emitter's last beat, 2 or 3 cycles before the order's last beat on the line.
 The gate \texttt{DEADLINE} suppresses a trigger if the verdict would come later than that beat minus \reg{deadline\_margin} cycles (reset value 2).
-For a 171-byte order in speculative mode and a message first in its packet, ingress frames up to 224 bytes including FCS pass with no margin, and up to 208 bytes with the default margin.
+For a 171-byte order in speculative mode and a message first in its packet, ingress frames up to 232 bytes including FCS pass with no margin, and up to 216 bytes with the default margin.
 The gate counts no receive gearbox pause, which can delay the verdict by a cycle, so a margin of at least 1 is wanted near the limit.
 Each cycle saved on the trigger path moves the order's end earlier and shrinks the limit by 8 bytes.
-The harness asserts that frames of up to 229 bytes get their verdict before the last beat is handed to the MAC on its modelled pipeline, 221 bytes once the poison's register is counted, so a change that adds a register fails CI (\file{docs/latency\_budget.md}).
+The harness asserts that frames of up to 237 bytes get their verdict before the last beat is handed to the MAC on its modelled pipeline, 229 bytes once the poison's register is counted, so a change that adds a register fails CI (\file{docs/latency\_budget.md}).
 
 \subsection{Pre-emption}
 
@@ -1151,8 +1154,8 @@ Global stops come first, then the entry's arming, the flow, the rate limits, the
 \end{tabularx}
 \end{table}
 
-The card works out the gates from \texttt{KILL} to \texttt{POISON\_RATE} in the cycle before fire: \module{risk\_gate} registers every entry's first stopping gate, so at fire the answer is one lookup.
-A watchdog that expires at fire, or a token that comes at fire, is too late for that order.
+The card works out the gates from \texttt{KILL} to \texttt{POISON\_RATE} in the cycle before the decision. \module{risk\_gate} registers every entry's first stopping gate, so at decision the answer is one lookup.
+A watchdog that expires at decision, or a token that arrives then, is too late for that order.
 
 Every trigger, sent or stopped, writes a 64-byte record to the log ring.
 It holds the reason, the entry, the flow, the send mode, the message type, the Order Book ID, the sequence number, the start cycle, the cycles of fire, of the order's last beat and of the verdict, the price, the quantity, the SEQ the order carried and the credits left.
@@ -1175,7 +1178,7 @@ For the same reason the controller writes only global registers whose value chan
 \subsection{Token buckets and limits}
 
 Each flow has a token bucket: a token every \reg{bucket\_period} cycles, up to \reg{bucket\_burst}.
-A hot frame takes one at fire. The level changes a cycle later and the gate sees it after two.
+A hot frame takes one at the decision. The level changes a cycle later and the gate sees it after two.
 When a host order or trigger takes the last token, a decision in the next cycle still sees
 \texttt{BUSY}. An empty bucket then takes priority as \texttt{BUCKET}.
 Raising the burst adds no tokens; only time does.
@@ -1342,10 +1345,10 @@ Stamper latency & 0 cycles & \file{flow\_stamper.sv} \\
 Table update after a write, flip or frame end & 1 cycle & \file{flow\_table.sv} \\
 Host flow command & about 10 host-clock cycles busy & \file{flow\_host.sv} \\
 \texttt{cdc\_cmd} crossing & 3 to 4 cycles each way & \file{cdc\_cmd.sv} \\
-Trigger path, low-latency MAC & 6.0--7.0 cycles (\qty{37}{ns}--\qty{43}{ns}) & harness model \\
-Fire after trigger byte & 3 cycles (4 confirmed) & \file{t2t.md} \\
+Trigger path, one-flop synchroniser & 6.0--7.0 cycles (\qty{37}{ns}--\qty{43}{ns}) & harness model \\
+Fire after trigger byte & 4 cycles (5 confirmed) & \file{t2t.md} \\
 Ingress FCS verdict & 7 cycles after the last beat & \file{t2t.md} \\
-Largest ingress frame that still commits a 171-byte order, speculative & 208 bytes with FCS (224 with no margin) & \file{latency\_budget.md} \\
+Largest ingress frame that still commits a 171-byte order, speculative & 216 bytes with FCS (232 with no margin) & \file{latency\_budget.md} \\
 Host fire: write handshakes to beat 0 on the hot port & 3 cycles & \file{t2t\_top.sv} \\
 CAM match after the Order Book ID's last byte & 1 cycle & \file{obid\_cam.sv} \\
 Retransmit ring & 128 slots of 256 bytes, 127 readable & \file{retx\_ring.sv} \\

@@ -144,7 +144,7 @@ def check_synthetic(scenario: Scenario, result: golden.Result) -> None:
 
 def check_packed(scenario: Scenario, result: golden.Result, seen: list[tuple[int, bytes]]) -> None:
     """Every outcome of the packed feed from the timing table of docs/t2t.md alone: frames back to
-    back, fire 3 cycles after the Order Book ID's last byte, the FCS verdict 7 after the frame's
+    back, fire 4 cycles after the Order Book ID's last byte, the FCS verdict 7 after the frame's
     last, the order's poisonable last beat ceil(length / 8) - 1 after fire and its last on the line
     1 + beat(8 + length + 4 - 1) after it."""
     assert scenario.feed is not None
@@ -160,7 +160,8 @@ def check_packed(scenario: Scenario, result: golden.Result, seen: list[tuple[int
         at = 14 + 20 + 8 + 20  # the first message block
         for i, m in enumerate(packet.messages):
             seq = packet.sequence + i
-            fire = (at + 2 + 17 - 1) // 8 + 3
+            decision = (at + 2 + 17 - 1) // 8 + 3
+            fire = decision + 1
             # the emitter's last beat is the port's report less 2, BUSY a cycle past that
             busy_end = fire + (length + 7) // 8 + 2
             poisonable = fire + (length + 7) // 8 - 1
@@ -169,7 +170,7 @@ def check_packed(scenario: Scenario, result: golden.Result, seen: list[tuple[int
                 continue
             if not armed:
                 want[seq] = Reason.NO_CREDIT
-            elif sof + fire <= busy_until:
+            elif sof + decision <= busy_until:
                 want[seq] = Reason.BUSY
             elif verdict + margin > poisonable:
                 want[seq] = Reason.DEADLINE
@@ -367,12 +368,12 @@ def test_decisions_give_their_distance_from_the_timing_boundaries() -> None:
     poisonable = (len(committed.order) + 7) // 8 - 1  # fire to the emitter's last beat
     verdict = (len(one.data) + 4 - 1) // 8 + 7
     price_at = 14 + 20 + 8 + 20 + 2 + 30 + 4 - 1  # the last byte of the first price
-    first, second = (price_at // 8 + 4, (price_at + 2 + len(add)) // 8 + 4)
+    first, second = (price_at // 8 + 5, (price_at + 2 + len(add)) // 8 + 5)
     slack = first + poisonable - verdict - 3
     assert (committed.busy_slack, committed.deadline_slack) == (None, slack)
     assert busy.reason is Reason.BUSY
     assert (busy.busy_slack, busy.deadline_slack) == (
-        second - (first + hold),
+        second - 1 - (first + hold),
         second + poisonable - verdict - 3,
     )
     line = -(-(len(one.data) + 24) // 8)

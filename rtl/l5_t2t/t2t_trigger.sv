@@ -8,9 +8,10 @@
 //                and a miss pulses rules_fail for t2t_inflight to poison the order
 //   confirmed    the hit and its rule row are held, and it is decided in the cycle after the field
 //                record, when the rules' answer is there
-// go is the fire cycle: t2t_emit sends beat 0 in it, t2t_inflight takes the order (go is its
-// trig_take, decide its trig_decide) and the flow's bucket takes a token. An order goes if every
-// gate passes; else stop pulses with the first that applies, in the order of GATES:
+// take reserves t2t_inflight and spends the bucket token in the decision cycle. The registered
+// go, flow, slot and length start beat 0 one cycle later. This is the fire cycle in both sent
+// and stopped records. If a gate blocks the order, stop pulses with the first
+// reason that applies, in the order of GATES:
 //   the risk gate's reason for the entry (reasons, the state of the cycle before),
 //   RULE_MISS (confirmed), BUSY (t2t_inflight), DEADLINE (deadline_check, one for each flow).
 // The risk gate is told of a disarm 2 cycles late, the model disarms in message order, so two
@@ -44,16 +45,15 @@
 //
 // Parameters : N (CAM entries, a power of two up to 64), F (flows built, 1..16), FIRE_W (bits of a
 //              cycle counted from sof)
-// Latency    : speculative go in the match cycle (0, from the CAM's flops); confirmed go 1 cycle
-//              after rec_valid (2 after the block with the last rule byte); stop as go; rules_fail
+// Latency    : speculative take or stop at match (one later if deferred), confirmed 1 cycle
+//              after rec_valid. go 1 cycle after take in either mode. rules_fail
 //              1 cycle after rec_valid (speculative; 2 if the record is in the match cycle of a
 //              hit that waits); trec_valid 1 cycle after the later of stop
-//              and rec_valid; ord_* 1 cycle after the later of go and rec_valid
+//              and rec_valid; ord_* 1 cycle after the later of take and rec_valid
 // Back-press.: none
-// Resources  : 2.5k LUTs and 1.6k FFs at N 64, F 16 (OOC)
-// Timing     : OOC at 161.13 MHz: WNS 0.84 ns (match to the stop record). match to go 2.93 ns of
-//              data path; rule_row to the rules' flops 1.50 ns, which follows the CAM's match and
-//              the rule RAM's read once t2t_tables is in front.
+// Resources  : 2,501 LUTs, 1,578 FFs at N 64, F 16 (default OOC)
+// Timing     : +0.771 ns WNS at 161.13 MHz (default OOC, Vivado 2025.1, XCKU3P-1).
+//              The longest path runs from match to the stop record's quantity enable.
 
 `default_nettype none
 
@@ -105,13 +105,15 @@ module t2t_trigger #(
 
     // the order (t2t_emit, t2t_inflight, the flow's bucket)
     output logic              decide,
+    output logic              take,
     output logic              go,
+    output logic [3:0]        go_flow,
+    output logic [5:0]        go_slot,
+    output logic [7:0]        go_len,
     output logic [5:0]        entry,
     output logic [3:0]        flow,
-    output logic [5:0]        slot,
-    output logic [7:0]        len,   // the frame's length without FCS, cut to 240
     output logic [63:0]       sof,
-    output logic [5:0]        line,  // cycles from go to the model's last beat on the line
+    output logic [5:0]        line,  // cycles from take to the model's last beat on the line
     output logic              rules_fail,
 
     // a stop
@@ -199,8 +201,8 @@ module t2t_trigger #(
     wire mold_block = mold_valid || mold_q;
 
     // ------------------------------------------------------------------ DEADLINE, for each flow
-    // The check answers a cycle later, so it is given the next cycle as its fire cycle.
-    wire [FIRE_W-1:0] fire_next = now[FIRE_W-1:0] - pkt_ts[FIRE_W-1:0] + FIRE_W'(1);
+    // One cycle for the check, then one from the decision to the registered go.
+    wire [FIRE_W-1:0] fire_next = now[FIRE_W-1:0] - pkt_ts[FIRE_W-1:0] + FIRE_W'(2);
     logic [FIRE_W-1:0] fire_q;
 
     always_ff @(posedge clk) fire_q <= fire_next;
@@ -231,7 +233,7 @@ module t2t_trigger #(
     // ------------------------------------------------------------------ the gates, per entry
     logic [N-1:0] ok, conf_entry;
 
-    // the modes are settings, so a cycle late is no matter, and the go path starts at a flop
+    // the modes are settings, so a cycle late is no matter, and the take path starts at a flop
     always_ff @(posedge clk) begin
         for (int i = 0; i < N; i++) conf_entry[i] <= flow_confirmed[live_flow[i]];
     end
@@ -242,7 +244,7 @@ module t2t_trigger #(
 
     // match & -match keeps the lowest set bit
     wire [N-1:0] lowest = match & (~match + 1'b1);
-    // from the flop the go path takes, so a mode write cannot give the two different answers
+    // from the flop the take path takes, so a mode write cannot give the two different answers
     wire conf_hit = (lowest & conf_entry) != '0;
 
     // ------------------------------------------------------------------ the hit held
@@ -288,18 +290,26 @@ module t2t_trigger #(
 
     // DEADLINE is taken from the hit's flow: one 16 to 1 mux after the check's flop, not one for
     // every entry ahead of the lowest pick.
-    assign go     = !busy && !mold_block && !late[flow] && (go_due || go_spec);
+    assign take   = !busy && !mold_block && !late[flow] && (go_due || go_spec);
     assign decide = due || spec_now;
-    assign stop   = decide && !go;
+    assign stop   = decide && !take;
 
     assign entry = due ? held_entry : 6'(hit_idx);
     assign flow  = due ? held_flow : hit_flow;
-    assign slot  = due ? held_slot : hit_slot;
+    wire [5:0] slot = due ? held_slot : hit_slot;
     assign sof   = pkt_ts;
 
     wire [31:0] row_len = flow_len[flow];
-    assign len  = row_len > MAX_FRAME ? MAX_FRAME[7:0] : row_len[7:0];
-    assign line = TX_START + 6'((len + LINE_EXTRA) >> 3);
+    wire [7:0] len = row_len > MAX_FRAME ? MAX_FRAME[7:0] : row_len[7:0];
+    always_ff @(posedge clk) begin
+        go      <= take && !rst;
+        go_flow <= flow;
+        go_slot <= slot;
+        go_len  <= len;
+    end
+
+    // Inflight counts from take, one cycle before the logged fire.
+    assign line = 6'd1 + TX_START + 6'((len + LINE_EXTRA) >> 3);
 
     wire [4:0] risk    = reasons[IW'(entry)];
     wire       cleared = mold_block || state_q[IW'(entry)];
@@ -345,8 +355,8 @@ module t2t_trigger #(
         if (fcs_valid) open <= 1'b0;
         if (hit_now) begin
             open  <= 1'b1;
-            fired <= go && spec_now;
-        end else if (go && due && !due_conf) begin
+            fired <= take && spec_now;
+        end else if (take && due && !due_conf) begin
             fired <= 1'b1;
         end
         if (rst) begin
@@ -368,7 +378,7 @@ module t2t_trigger #(
     wire line_stop = !cleared && risk == NONE;
 
     t2t_trig_record #(.FIRE_W(FIRE_W)) u_record (
-        .clk, .rst, .go, .stop, .have(dec_have),
+        .clk, .rst, .go(take), .stop, .have(dec_have),
         .dec_reason(stop_reason), .dec_entry(entry), .dec_flow(flow),
         .dec_credit(cleared ? 8'd0 : credits[IW'(entry)]), .dec_late_credit(line_stop),
         .now_credit(credits[IW'(trec_entry)]), .dec_confirmed(due && due_conf),

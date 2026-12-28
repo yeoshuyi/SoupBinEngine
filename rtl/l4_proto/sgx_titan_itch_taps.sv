@@ -86,7 +86,7 @@ module sgx_titan_itch_taps
         .clk, .rst, .s_axis_tdata, .s_axis_tkeep, .s_axis_tvalid, .s_axis_tlast,
         .pay_valid, .pay_off, .pay_len,
         .lane_msg(), .lane_off(), .lane_idx(),
-        .rec_valid, .rec_start, .rec_len, .rec_idx(), .error
+        .rec_valid, .rec_start, .rec_len, .rec_idx(), .accepted(), .error
     );
 
     logic [15:0]      beat_at;

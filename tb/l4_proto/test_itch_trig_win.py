@@ -3,8 +3,8 @@ every type at every alignment on both start lanes, with and without gaps between
 messages, messages past the count and duplicates, against the model's tapped fields.
 
 A block n of a frame with start lane 4 * s holds frame bytes 8n - 4s on. Its aligned beat j
-comes a cycle after block j + s, and a head is registered one cycle after that, with the count of
-the records framed so far.
+comes a cycle after block j + s. Drive heads with that beat and msgs through the previous beat.
+The window registers each selected head internally.
 """
 
 from __future__ import annotations
@@ -85,11 +85,11 @@ class Bench:
         cycles += [Cycle() for _ in range(8)]
 
         def beat(j: int) -> int:
-            return arrival[j + shift] + 1 if j + shift < len(arrival) else len(cycles) - 1
+            return arrival[j + shift] + 1 if j + shift < len(arrival) else len(cycles)
 
         heads: dict[int, list[tuple[int, int, int]]] = {}
         for at, m in zip(ats, messages, strict=True):
-            heads.setdefault(beat(at // 8) + 1, []).append((at, len(m), m[0]))
+            heads.setdefault(beat(at // 8), []).append((at, len(m), m[0]))
         framed = [beat((at - 1) // 8) + 1 for at in ats]  # when msgs counts each record
 
         header = beat(7) if len(arrival) > 7 + shift else len(cycles)

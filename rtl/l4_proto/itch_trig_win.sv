@@ -16,8 +16,6 @@
 //
 // One message is held at a time. The next head cannot come before the held one is done: it is
 // registered after the block with its own type byte, which follows the held message's last byte.
-// Parameters : REGISTER_HEAD registers the selected head here when driven directly by msg_head.
-//              Otherwise the heads arrive already registered, with msgs.
 // Latency    : from the cycle the early view shows the block with the field's last byte, for a
 //              head that is registered by then:
 //                cam_valid  0 cycles
@@ -43,9 +41,7 @@
 
 module itch_trig_win
     import sgx_titan_itch_pkg::*;
-#(
-    parameter bit REGISTER_HEAD = 1'b0
-) (
+(
     input  wire              clk,
     input  wire              rst,
 
@@ -200,25 +196,12 @@ module itch_trig_win
 
     msg_t cur;
     logic is_fresh;
-    if (REGISTER_HEAD) begin : g_register
-        // This is the boundary between the aligned beat and the CAM. Keep the selected
-        // message in place until the next one so even a late ID uses a registered select.
-        always_ff @(posedge clk) begin
-            is_fresh <= first_ok || |head_ok;
-            if (first_ok || |head_ok) cur <= first_ok ? first : selected;
-            if (rst) is_fresh <= 1'b0;
-        end
-    end else begin : g_registered_input
-        logic first_q;
-        msg_t first_msg, held;
-        always_ff @(posedge clk) begin
-            first_q   <= first_ok;
-            first_msg <= first;
-            if (is_fresh) held <= cur;
-            if (rst) first_q <= 1'b0;
-        end
-        assign is_fresh = first_q || |head_ok;
-        assign cur = first_q ? first_msg : |head_ok ? selected : held;
+    // Keep the selected message in place until the next one so even a late ID uses
+    // a registered select between the aligned beat and the CAM.
+    always_ff @(posedge clk) begin
+        is_fresh <= first_ok || |head_ok;
+        if (first_ok || |head_ok) cur <= first_ok ? first : selected;
+        if (rst) is_fresh <= 1'b0;
     end
 
     // msgs advances with the head register. The early first message can precede it.

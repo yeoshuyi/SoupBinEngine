@@ -214,7 +214,7 @@ module itch_trig_rx (
     // ------------------------------------------------------------------ fields
     logic cam_valid;
 
-    itch_trig_win #(.REGISTER_HEAD(1'b1)) u_win (
+    itch_trig_win u_win (
         .clk, .rst, .early_valid(trig_early_valid), .early_bytes(trig_early_bytes),
         .early_prev(trig_early_prev), .early_blk(trig_early_blk), .early_shift(trig_early_shift),
         .head_valid, .head_pos, .head_len, .head_byte,

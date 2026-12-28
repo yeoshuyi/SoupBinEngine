@@ -1,6 +1,6 @@
 # Tick-to-trade latency budget
 
-Clock cycles are 6.206 ns (161.13 MHz). Numbers come from `tb/top/test_latency_harness.py`:
+Clock cycles are 6.206 ns (161.13 MHz). The ranges come from `tb/top/test_latency_harness.py`:
 - the real MAC/PCS RTL on the receive and transmit side;
 - the decision stages between them modelled register by register;
 - frames of 120–400 bytes starting in lane 0 or 4, 25 triggers per run;
@@ -31,6 +31,24 @@ About 11 cycles of the wire time cover the first 88 bytes up to the trigger.
 The TX gearbox can pause on a different cycle when the synchroniser depth changes.
 With a read clock 0.5 % slow, beyond spec, the harness caps wire, trigger and fabric
 at 21, 8 and 17 cycles with one flop, and 22, 9.2 and 18 cycles with two.
+
+## The feed trigger in RTL
+
+The first speculative Add Order in `tb/top/test_top_t2t_trigger.py` took **18 cycles
+(111.708 ns) on the wire**. The test counts from the word sampling the first bit of the
+ingress start block to the word registering the first bit of the order's start block.
+It writes the point to `latency.json` in the port 0 simulation build directory.
+
+This is one simulation point with the full `top_t2t` RTL, including the CAM, gates, registered
+`go`, emitter and flow stamper between the two MAC paths. The 109-byte feed frame starts on
+lane 0 of port 0, the 171-byte order leaves on the same port, and both lengths exclude FCS.
+The recovered and transmit clocks run in phase, with no host traffic. The 100 ns budget
+applies to the shorter **fabric** span in the table above.
+
+The test selects the board setting `SYNC_STAGES=1`. Like `nic_core`, the generic `top_t2t`
+defaults to two stages. The board flow constrains and checks the settling time for one
+stage [as described below](#one-flop-synchroniser-mtbf). The default out-of-context flow
+checks timing within each clock domain and omits that sign-off.
 
 ## Where the trigger-path cycles go (low-latency path)
 

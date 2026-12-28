@@ -787,6 +787,10 @@ fabric & 14.0--16.0 cycles (87--99 ns) & 17.0--19.0 (106--118 ns) & 3 cycles plu
 \end{table}
 
 About 11 cycles of every wire figure are the 88 bytes up to the trigger byte arriving on the line, and no design can remove them.
+With the RTL trigger between the receive and transmit paths, a speculative Add Order
+on port~0, lane~0, takes 18 cycles (111.708 ns) on the wire with the clocks in phase
+(\cref{sec:t2t-trigger}).
+
 The trigger-path cycles are given in \cref{tab:mac-trigger}.
 
 \begin{table}[ht]

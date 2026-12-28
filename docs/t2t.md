@@ -23,6 +23,26 @@ clock. Its tests run the host-fired order scenario of `tb/lib/t2t_orders.py` on 
 everything it observes with the model's run of the same scenario (`tb/top/test_top_t2t_orders.py`),
 and check one host fire on the wire with scapy (`tb/top/test_top_t2t.py`).
 
+The feed trigger takes the MAC's early window, aligned stream, classification and FCS verdict
+from `FEED_PORT`. The separate `feed_rx` decode stays available on the top's ports.
+A hit that passes the gates starts the emitter through registered `go`. Port 0's line mux
+and flow stamper pass the order to the low-latency MAC, which can still spoil the FCS on
+the emitter's last beat.
+
+`tb/top/test_top_t2t_trigger.py` programs the RTL over AXI-Lite and the card model with
+the same rule and flow. It sends one message per frame through the receive SerDes, 66 cycles
+apart, on each feed port, in both modes and on both start lanes. Five credits cover one
+commit of each tapped type. Between commits, a bad ingress FCS poisons an order in either
+mode. An out-of-range price poisons a speculative order and stops a confirmed one. The
+final Add Order finds no credit.
+
+The test decodes port 0's transmit words and compares every order byte and the FCS result
+with the model. Scapy checks IPv4 and TCP checksums on every commit, along with SEQ, IP ID
+and token progression. The driver reads back all eight records per run. The test aligns
+the model's clock to the first frame and accounts for the lane-4 byte shift below when
+checking `fire` and `order_end`. The first speculative Add Order on port 0, lane 0, took
+[18 cycles (111.708 ns) from start block to start block](latency_budget.md#the-feed-trigger-in-rtl).
+
 A reset of the line side alone resets the block but not the crossing. An access that the reset cuts
 after the block has taken it, and before the block has answered, is answered SLVERR
 (`axil_reset_answer`): it may or may not have taken effect, as with the accesses the crossing's

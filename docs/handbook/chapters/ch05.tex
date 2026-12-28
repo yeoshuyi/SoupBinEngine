@@ -612,16 +612,26 @@ Frames must be at least a cycle apart, which the MAC's inter-frame gap and pream
 The last beat's \sig{tuser} (bad FCS) keeps the session entry where it was.
 The records do not wait for the verdict; whatever acts on them holds them against it.
 \file{rtl/top/top\_feed.sv} is \module{nic\_core} with \module{feed\_rx} on \sig{hot\_rx[FEED\_PORT]} (a build parameter, 0 by default).
-The session table's ports and the events and records are plain ports: the trading block's
-trigger reads the taps itself and does not use them (\cref{sec:t2t-trigger}).
-It is a simulation top: no build script targets it.
+This simulation top exposes the session table's ports, events and records to the testbench.
 The module header gives 16\,013 LUTs and 3\,981 flip-flops for \module{feed\_rx} with four sessions.
+
+In \module{top\_t2t}, \sig{FEED\_PORT} also selects the MAC taps for the trigger
+(\cref{sec:t2t-trigger}).
+The decode above runs in parallel.
+On the MAC's aligned stream, \module{line\_classify} applies the same match table and
+\module{itch\_trig\_rx} locates each message.
+The trigger can compare the last Order Book ID byte in the early window and start an order
+on port~0 before the feed frame ends.
+If the feed fails its FCS, the transmit MAC spoils the order's FCS.
 
 \paragraph{Tests.}
 \file{tb/l4\_proto/test\_moldudp64\_rx.py} sends 800 packets over five session names, one unknown, against a Python model of the rules.
 \file{tb/l4\_proto/test\_sgx\_titan\_itch\_taps.py} sends 1\,400 packets of random messages at every byte alignment, and each record must match the host decoder's, in order and in the expected cycle.
 \file{tb/top/test\_top\_feed.py} checks the decode log of the whole NIC against the host software, with \sig{FEED\_PORT} 0 and 1: gaps, duplicates, reordering, heartbeats and unrelated frames.
 \file{tb/top/sim\_wrap\_feed.sv} replays beats from a file and writes the log itself, so it runs a million messages per port in about 10 minutes; CI runs 100\,000.
+
+\file{tb/top/test\_top\_t2t\_trigger.py} sends the feed into each receive SerDes in turn,
+on lanes 0 and 4, and decodes the orders from port~0's transmit words.
 
 \section{SoupBinTCP}\label{sec:mkt-soup}
 

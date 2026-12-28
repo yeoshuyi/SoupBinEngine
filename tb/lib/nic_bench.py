@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -68,9 +69,9 @@ def feed_and_mixed_frames(rng: random.Random) -> tuple[list[bytes], list[bytes]]
     return feed, other
 
 
-async def start_nic_core(dut: Any) -> SimBus:
-    """Clocks, reset, a cable between nic_core's cages and a SYSMON on the DRP; returns once both
-    cages have block lock."""
+async def start_nic_core(dut: Any, *, rx_driver: Coroutine[Any, Any, None] | None = None) -> SimBus:
+    """Clocks, reset and SYSMON, returning once both cages have block lock. By default a cable
+    connects the cages. A supplied driver owns both receive lanes instead."""
     Clock(dut.clk, 6206, unit="ps").start()
     cocotb.start_soon(both_rx_clocks(dut))
     Clock(dut.host_clk, 10, unit="ns").start()
@@ -91,7 +92,9 @@ async def start_nic_core(dut: Any) -> SimBus:
     dut.rst.value = dut.host_rst.value = 1
     dut.rx_rst.value = 0b11
     master = AxiLiteMaster(AxiLiteBus.from_prefix(dut, "s_axil"), dut.host_clk, dut.host_rst)
-    cocotb.start_soon(cable(dut.clk, dut.serdes_tx_data, dut.serdes_rx_data, (13, 41)))
+    if rx_driver is None:
+        rx_driver = cable(dut.clk, dut.serdes_tx_data, dut.serdes_rx_data, (13, 41))
+    cocotb.start_soon(rx_driver)
     cocotb.start_soon(sysmon_drp(dut, dict(SYSMON_CODES)))
     await ClockCycles(dut.host_clk, 4)
     dut.rst.value = dut.host_rst.value = 0

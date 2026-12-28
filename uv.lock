@@ -112,6 +112,19 @@ wheels = [
 ]
 
 [[package]]
+name = "cocotb-coverage"
+version = "2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cocotb" },
+    { name = "python-constraint" },
+    { name = "pyyaml" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ae/cf/c49f7a475f2d0303007f8a5aaf9e3cbe098179c6bb956d770e881e88735a/cocotb_coverage-2.0-py3-none-any.whl", hash = "sha256:1f65a15f7431b254bcb5f5a5d1b4676c5e89919546de4faaa4dbfda86f8300cb", size = 21423, upload-time = "2025-10-03T14:14:58.891Z" },
+]
+
+[[package]]
 name = "cocotbext-axi"
 version = "0.1.28"
 source = { registry = "https://pypi.org/simple" }
@@ -171,48 +184,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/01/e1/2069291243c926a2ff1cd706c7f3eeb9b62144bf60f77c9fb9ff2fb26bd3/iniconfig-2.3.1.tar.gz", hash = "sha256:67f4b9c50da0dedf52af349e7749a80a9057a5031199791b906c3bb3ae878960", size = 21209, upload-time = "2026-10-06T22:48:38.076Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl", hash = "sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7", size = 7552, upload-time = "2026-10-06T22:48:36.959Z" },
-]
-
-[[package]]
-name = "soupbinengine"
-version = "0.1.0"
-source = { virtual = "." }
-default-groups = ["dev", "sim"]
-
-[package.dev-dependencies]
-dev = [
-    { name = "mypy" },
-    { name = "ruff" },
-    { name = "shellcheck-py" },
-    { name = "types-pyyaml" },
-]
-sim = [
-    { name = "cocotb" },
-    { name = "cocotbext-axi" },
-    { name = "cocotbext-eth" },
-    { name = "pytest" },
-    { name = "pytest-xdist" },
-    { name = "pyyaml" },
-    { name = "scapy" },
-]
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "mypy", specifier = ">=1.13" },
-    { name = "ruff", specifier = ">=0.8" },
-    { name = "shellcheck-py", specifier = ">=0.10" },
-    { name = "types-pyyaml", specifier = ">=6" },
-]
-sim = [
-    { name = "cocotb", specifier = ">=2.0,<3" },
-    { name = "cocotbext-axi", specifier = ">=0.1.28" },
-    { name = "cocotbext-eth", specifier = ">=0.1.28" },
-    { name = "pytest", specifier = ">=8" },
-    { name = "pytest-xdist", specifier = ">=3.6" },
-    { name = "pyyaml", specifier = ">=6" },
-    { name = "scapy", specifier = ">=2.6" },
 ]
 
 [[package]]
@@ -448,6 +419,15 @@ wheels = [
 ]
 
 [[package]]
+name = "python-constraint"
+version = "1.3.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/56/2a/16da19a97dc66c2b8f8df6b8a6fd891a417fb2bb01c14f248e624a5d47c6/python-constraint-1.3.1.tar.bz2", hash = "sha256:936df450be4e535f3499ec9f392f12850855d2f31a15759852bbf54bb4a2e554", size = 18410, upload-time = "2017-03-31T08:33:27.391Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c7/c7/cd77b2992c565ff70e9cd9b2d29f4b83cc754aab9936f9d1937a980b459c/python_constraint-1.3.1-py2.py3-none-any.whl", hash = "sha256:973583372775fe93aa06e1ae5d2ce26458569abd35e7da4eacd1a4bdb4723e6b", size = 26861, upload-time = "2017-03-31T08:33:29.471Z" },
+]
+
+[[package]]
 name = "pyyaml"
 version = "6.0.4"
 source = { registry = "https://pypi.org/simple" }
@@ -555,6 +535,50 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/61/ac/2a84c37171c0cf5a10ea4b0a27d43eb0a1d29bd98b49c2c5ffe17ad24bbe/shellcheck_py-0.11.0.1-py2.py3-none-macosx_11_0_arm64.whl", hash = "sha256:6b88d0a244c82ed07e06a53e444da841f69330ca59ae15d4a66c391655dae7a0", size = 11381835, upload-time = "2025-08-09T17:53:36.852Z" },
     { url = "https://files.pythonhosted.org/packages/96/55/250e0e3367613a5c22bd82e33b16b889287d81ab0f7dda67e6514a4cccf4/shellcheck_py-0.11.0.1-py2.py3-none-manylinux1_x86_64.manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_5_x86_64.whl", hash = "sha256:1b274df81de5b000ff78db433e7328b87e52e3c38481c60f8e488c3095beef05", size = 3800600, upload-time = "2025-08-09T17:53:38.643Z" },
     { url = "https://files.pythonhosted.org/packages/15/5b/bb14c0a7474463b1aa3c09e866cb172dffc66ed2993b7ea8f1db581e86ee/shellcheck_py-0.11.0.1-py2.py3-none-win_amd64.whl", hash = "sha256:784156289ecb17e91c692cd783ab5152333309588cabb10032a047331c63e759", size = 8027541, upload-time = "2025-08-09T17:53:40.889Z" },
+]
+
+[[package]]
+name = "soupbinengine"
+version = "0.1.0"
+source = { virtual = "." }
+default-groups = ["dev", "sim"]
+
+[package.dev-dependencies]
+dev = [
+    { name = "cocotb-coverage" },
+    { name = "mypy" },
+    { name = "ruff" },
+    { name = "shellcheck-py" },
+    { name = "types-pyyaml" },
+]
+sim = [
+    { name = "cocotb" },
+    { name = "cocotbext-axi" },
+    { name = "cocotbext-eth" },
+    { name = "pytest" },
+    { name = "pytest-xdist" },
+    { name = "pyyaml" },
+    { name = "scapy" },
+]
+
+[package.metadata]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "cocotb-coverage", specifier = ">=2.0" },
+    { name = "mypy", specifier = ">=1.13" },
+    { name = "ruff", specifier = ">=0.8" },
+    { name = "shellcheck-py", specifier = ">=0.10" },
+    { name = "types-pyyaml", specifier = ">=6" },
+]
+sim = [
+    { name = "cocotb", specifier = ">=2.0,<3" },
+    { name = "cocotbext-axi", specifier = ">=0.1.28" },
+    { name = "cocotbext-eth", specifier = ">=0.1.28" },
+    { name = "pytest", specifier = ">=8" },
+    { name = "pytest-xdist", specifier = ">=3.6" },
+    { name = "pyyaml", specifier = ">=6" },
+    { name = "scapy", specifier = ">=2.6" },
 ]
 
 [[package]]

@@ -53,6 +53,9 @@ from sw.hal.t2t import (
 from tb.l5_t2t.test_t2t_top import HeldBus, flow_table, frame
 from tb.lib import trig_feed as feed
 from tb.lib.eth import LaneStream, with_fcs
+from tb.lib.trig_feed import deciding_byte as deciding_byte
+from tb.lib.trig_feed import lane4_delay as lane4_delay
+from tb.lib.trig_feed import trigger_message as message
 from tb.runner import ROOT, run
 
 EARLY = 2  # from a frame's sof to the early view's block 0
@@ -64,49 +67,6 @@ LENGTHS = (171, 58, 240, 171)
 ENTRIES = ((100, 0, 0x1F), (101, 1, 0x1F), (102, 2, 0x01), (103, 3, 0x1F))
 PRICE_MAX = 1000
 PRICED = "ACP"  # the types with a price, which a price above PRICE_MAX fails
-
-
-def message(kind: str, book: int, price: int = 500, length: int = 0) -> bytes:
-    """A feed message of its type's usual length (or `length`), for `book`."""
-    out = bytearray(length or feed.LENGTHS[kind])
-    out[0] = ord(kind)
-
-    def put(at: int, value: int, size: int) -> None:
-        if at + size <= len(out):
-            out[at : at + size] = value.to_bytes(size, "big")
-
-    if kind == "O":
-        put(5, book, 4)
-        return bytes(out)
-    tap = TAPS[ord(kind)]
-    put(tap.order_book_id, book, 4)
-    out[tap.side] = ord("B")
-    if tap.quantity is not None:
-        put(tap.quantity, 10, 8)
-    if tap.price is not None:
-        put(tap.price, price, 4)
-    return bytes(out)
-
-
-def deciding_byte(kind: int, at: int, confirmed: bool) -> int:
-    """Frame offset of the last field needed to decide a tapped message."""
-    tap = TAPS[kind]
-    if not confirmed:
-        return at + tap.order_book_id + 3
-    last = at + tap.side
-    for offset, size in ((tap.quantity, 8), (tap.price, 4)):
-        if offset is not None:
-            last = max(last, at + offset + size - 1)
-    return last
-
-
-def lane4_delay(at: int, last: int) -> int:
-    """Extra cycles on a gapless lane-4 frame, relative to the model's byte position."""
-    # Bytes 4..7 move to the next block. The first head comes from the early window.
-    # Later heads register one cycle after the aligned type beat, itself two cycles behind
-    # the early view (test_itch_trig_rx). Both the head and the field must be ready.
-    head = 0 if at == 64 else beat(at) + 3
-    return max(beat(last + 4), head) - beat(last)
 
 
 @dataclass

@@ -156,6 +156,13 @@ must read the same messages and trigger fields.
   cycle. Three sessions (one not in the session table), frames with a bad FCS, TCP and other frames
   share the feed port; another feed on the other port must not be decoded. `FEED_MESSAGES` sets
   the length: 1,000,000 by default, about 10 minutes per port; CI runs 100,000.
+- `tb/top/test_top_t2t_golden.py` runs the feed scenarios through both MACs in speculative and
+  confirmed mode. `GOLDEN_SYNTH_EVENTS` overrides the event count for each synthetic feed. The
+  scenarios specify 300 or 600 events by default and CI uses 150. This bench shortens the
+  token bucket and poison limiter periods and their matching waits to 10,000 cycles in both
+  the RTL and the reference model. Set `GOLDEN_FULL_WAITS=1` for nightly runs with the original
+  100,000 and 1,000,000 cycles respectively. `tb/lib/test_golden.py` always uses the original
+  scenario values.
 
 `tb/l4_proto/test_feed_rx.py` drives `feed_rx` alone with gaps between beats and also checks that
 each event comes 4 cycles after the beat holding the MoldUDP64 header's last byte.

@@ -9,7 +9,7 @@ driver and rule-set compiler, the stream is played into it, and what the model d
 from __future__ import annotations
 
 import ipaddress
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, fields
 from enum import Enum
 from itertools import islice
@@ -413,9 +413,19 @@ class _Run:
         )
 
 
-def run(image: TableImage, stream: Iterable[Event]) -> Result:
-    """What the card does with `stream` once `image` is programmed."""
+def run(
+    image: TableImage,
+    stream: Iterable[Event],
+    *,
+    extra_delay: Callable[[int, int], int] | None = None,
+) -> Result:
+    """What the card does with `stream` once `image` is programmed.
+
+    A bench can pass the receive path's extra cycles from the message type
+    and deciding byte offsets to MockT2t's timing hook.
+    """
     session = _Run(image)
+    session.block.extra_delay = extra_delay
     for event in stream:
         session.step(event)
     return session.finish()

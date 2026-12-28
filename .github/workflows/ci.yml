@@ -37,5 +37,9 @@ jobs:
         run: make sim
         env:
           FEED_MESSAGES: "100000"  # the feed decode's long run; 1,000,000 by default
+          # The board top uses 300 or 600 events per synthetic feed by default.
+          # CI uses 10,000-cycle limiter waits. GOLDEN_FULL_WAITS=1 restores the
+          # 100,000-cycle bucket and 1,000,000-cycle poison waits for nightly runs.
+          GOLDEN_SYNTH_EVENTS: "150"
       - name: Tool and host software tests
         run: make test-sw

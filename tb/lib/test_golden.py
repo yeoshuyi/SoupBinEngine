@@ -380,6 +380,15 @@ def test_decisions_give_their_distance_from_the_timing_boundaries() -> None:
     assert (fired.busy_slack, fired.deadline_slack) == (line + 100 - (first + hold), None)
 
 
+def test_extra_delay_moves_fire_across_the_deadline() -> None:
+    case, base = scenario_run("deadline_one_cycle_late")
+    delay = 1
+    shifted = golden.run(case.image, case.stream, extra_delay=lambda a, b: delay)
+    assert shifted.records[0].fire == base.records[0].fire + delay
+    assert base.records[0].reason is Reason.DEADLINE
+    assert shifted.records[0].reason is Reason.COMMITTED
+
+
 def test_a_stop_before_the_line_gates_has_no_distance() -> None:
     result = golden.run(TableImage.from_dict(IMAGE), [golden.Kill(), golden.Fire(0)])
     (stopped,) = result.decisions

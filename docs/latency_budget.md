@@ -46,7 +46,7 @@ The recovered and transmit clocks run in phase, with no host traffic. The 100 ns
 applies to the shorter **fabric** span in the table above.
 
 The test selects the board setting `SYNC_STAGES=1`. Like `nic_core`, the generic `top_t2t`
-defaults to two stages. The board flow constrains and checks the settling time for one
+defaults to two stages. The NIC board build constrains and checks the settling time for one
 stage [as described below](#one-flop-synchroniser-mtbf). The default out-of-context flow
 checks timing within each clock domain and omits that sign-off.
 

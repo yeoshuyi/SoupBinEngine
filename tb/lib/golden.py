@@ -23,6 +23,7 @@ from sw.apps.t2tctl.image import Card, compile_image, validate
 from sw.apps.t2tctl.ruleset import RuleSet
 from sw.apps.t2tsession.session import TOKEN
 from sw.flow.packet import ACK, FIN, PSH, RST, Segment, build_segment
+from sw.hal.csr import CsrBus
 from sw.hal.flows import Flow, FlowTag
 from sw.hal.mock_nic import MockNic, SentFrame
 from sw.hal.mock_t2t import GO_DELAY, busy_end, feed_packet, poison_at
@@ -134,7 +135,7 @@ def _order_frame(profile: Profile, flow: int, packet: bytes) -> bytes:
     return _to_exchange(profile, flow, PSH | ACK, packet[:at] + bytes(width) + packet[at + width :])
 
 
-def apply(image: TableImage, card: MockNic) -> T2t:
+def apply(image: TableImage, card: CsrBus) -> T2t:
     """Program the card as the host does: match table, flows, then the block through its driver."""
     nic, profile = Nic(card), image.profile()
     apply_port_roles(nic, profile)

@@ -129,11 +129,20 @@ on them holds them against it.
 
 `rtl/top/top_feed.sv` is `nic_core` with `feed_rx` on `hot_rx[FEED_PORT]`. `FEED_PORT` is a build
 parameter, 0 by default; the match table decides which frames of that port reach the hot path, and
-the other port's hot stream is unused. The session table's write and read ports and the decode's
-events and records are plain ports, for the trigger that follows. In `rtl/top/top_t2t.sv`, the same parameter
-selects the decoder input and supplies the `feed_port` register (`csr/t2t.yaml`). The decoder
-outputs are still exposed as ports. A host write can fire an order, but feed events cannot yet
-fire one in RTL.
+the other port's hot stream is unused. The session table's ports, events and records are
+exposed for the testbench.
+
+In `rtl/top/top_t2t.sv`, `FEED_PORT` also selects the trigger taps and supplies the
+`feed_port` register. The decode above runs alongside the trigger. On the same port,
+`line_classify` applies the match table to the MAC's aligned stream. For a hot feed packet,
+`itch_trig_rx` uses that stream to locate the messages and the MAC's early window to compare
+the Order Book ID as its last byte arrives. The [trading block](t2t.md) can start an order
+on port 0 while the feed frame is still arriving. A bad ingress FCS poisons the order's FCS.
+
+`tb/top/test_top_t2t_trigger.py` drives each feed port's receive SerDes in turn, with
+starts on lanes 0 and 4. In speculative mode, a lane-0 Add Order on port 0 took
+[18 cycles (111.708 ns)](latency_budget.md#the-feed-trigger-in-rtl) from its start block
+to the order's start block in simulation.
 
 **Tests.** `tb/top/test_top_feed.py` checks the decode log against the host software: for every
 packet, the event the MoldUDP64 sequence model gives, and for every message, the record built from

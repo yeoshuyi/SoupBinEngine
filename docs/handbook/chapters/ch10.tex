@@ -204,6 +204,16 @@ The harness also runs the BSP's MAC and PCS under the same traffic, so the savin
 Beyond the limits, the harness asserts that every matching frame fires exactly once, and that the eligible ingress length of 237 bytes does not shrink.
 The helper \texttt{span()} in \file{tb/lib/stats.py} returns the (min, max) of a list of cycle counts and refuses an empty list, so a test that measured nothing fails instead of passing on an empty set.
 
+The same wire boundary is measured through the full RTL in
+\file{tb/top/test\_top\_t2t\_trigger.py}.
+With a lane-0 Add Order on port~0 and the clocks in phase, the speculative path takes
+18 cycles (\qty{111.708}{ns}) from the word holding the first bit of the feed start block
+to the word holding the first bit of the order start block.
+The test writes \file{latency.json} in the simulation build directory.
+It selects the board's one-flop synchroniser explicitly.
+The generic \module{top\_t2t} defaults to two flops because the out-of-context timing
+check omits the board's settling-time sign-off (\cref{sec:ver-mtbf}).
+
 \section{Reference models}\label{sec:ver-models}
 
 A test compares the RTL against something that was written independently.

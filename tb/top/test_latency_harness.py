@@ -47,7 +47,7 @@ from tb.lib.baser import (
     idle_block,
     words_of,
 )
-from tb.lib.eth import LaneStream, with_fcs
+from tb.lib.eth import LaneStream, RxFrame, parse_chars, with_fcs
 from tb.runner import build_dir_for, run
 
 RX_PS = 6206
@@ -152,17 +152,21 @@ async def _record_tx(dut: Any, clk: Any, r: Run) -> None:
         r.tx_edge_ns.append(_now() - 0.001)
 
 
-def _order_start_words(words: list[int]) -> list[int]:
-    """Indices of the TX words holding the first bit of each start block."""
+def decode_tx(words: list[int]) -> tuple[list[int], list[RxFrame]]:
+    """Recover TX frames and the indices of the words holding their start blocks' first bits."""
     bits = bits_from_words(words)
     offset = next(o for o in range(66) if all(h in (1, 2) for h, _ in blocks_of(bits[o:])[:-1]))
-    blocks = blocks_of(bits[offset:])
     descramble = Descrambler()
-    return [
-        (offset + 66 * i) // 64
-        for i, (h, p) in enumerate(blocks)
-        if decode(h, descramble(p))[0] == (START, 1) and i > 0
-    ]
+    chars = []
+    starts = []
+    for i, (h, p) in enumerate(blocks_of(bits[offset:])):
+        block = decode(h, descramble(p))
+        if i == 0:  # the first block brings the descrambler into step
+            continue
+        if (START, 1) in block:
+            starts.append((offset + 66 * i) // 64)
+        chars.extend(block)
+    return starts, parse_chars(chars)
 
 
 class TxDriver:
@@ -317,8 +321,13 @@ async def bsp_harness(dut: Any) -> None:
     _report(dut, feed, r, "bsp", clk_ps)
 
 
+def write_latency(kind: str, clk_ps: int, rows: list[dict[str, float]]) -> None:
+    out = Path(os.environ[RESULTS_ENV])
+    out.write_text(json.dumps({"kind": kind, "clk_ps": clk_ps, "rows": rows}))
+
+
 def _report(dut: Any, feed: Feed, r: Run, kind: str, clk_ps: int) -> None:
-    starts = _order_start_words(r.tx_words)
+    starts, _ = decode_tx(r.tx_words)
     assert len(starts) == len(r.orders), f"{len(starts)} orders on the wire, {len(r.orders)} fired"
     triggered = [i for i, t in enumerate(feed.triggers) if t]
     assert [o.trigger_frame for o in r.orders] == triggered, "every matching frame fires once"
@@ -338,8 +347,7 @@ def _report(dut: Any, feed: Feed, r: Run, kind: str, clk_ps: int) -> None:
         else:
             row["fabric"] = o.fabric_end_ns - r.fabric_start_ns[f]
         rows.append(row)
-    out = Path(os.environ[RESULTS_ENV])
-    out.write_text(json.dumps({"kind": kind, "clk_ps": clk_ps, "rows": rows}))
+    write_latency(kind, clk_ps, rows)
     in_spec = clk_ps <= RX_PS + 2
     for key, limit in LIMITS[(kind, in_spec)].items():
         vals = [row[key] / CYCLE_NS for row in rows]

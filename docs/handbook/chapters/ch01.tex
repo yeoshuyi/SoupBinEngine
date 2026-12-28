@@ -490,6 +490,10 @@ The numbers are with the one-flop synchroniser and exclude the transceivers.
   \end{tabularx}
 \end{table}
 
+The full RTL simulation in \cref{sec:t2t-trigger} measures the same wire span for one
+speculative Add Order. From the feed start block to the order start block it takes
+18 cycles (111.708 ns) on port~0, lane~0, with the clocks in phase.
+
 On hardware, the loop latency of the MAC and PCS through both transceivers in near-end PMA loopback was measured over about 143 million frames per variant (\file{docs/evidence/latency\_loop.log}).
 With the transceiver buffers bypassed and the one-flop synchroniser it was 13 or 14 cycles (80.7 to 86.9 ns) on SFP0, a mean of 13.54 cycles (84.0 ns).
 \Cref{sec:ver-evidence} lists all three runs.

@@ -10,8 +10,9 @@ The chapter explains how the connection changes hands, how a frame built by eith
 A note on what exists.
 The flow table, the stamper, the host command path, the retransmit ring and, in the tick-to-trade block, the tables, the risk controls, the host fire, the order stream and the event log are RTL with cocotb tests.
 The feed decode is RTL too (\cref{sec:mkt-feedrtl}).
-The trigger that connects the decode to the block and fires on a feed message is RTL too, and
-the block is not in a board bitstream.
+The feed trigger reads the MAC's early window alongside the decode.
+Simulation exercises the whole path through \module{top\_t2t}. The board bitstreams still
+leave out the trading block.
 The reference for the trigger is a Python model (\file{sw/hal/mock\_t2t.py}) whose constants
 follow a latency harness that models the decision stages register by register
 (\file{tb/top/test\_latency\_harness.py}).
@@ -1057,6 +1058,11 @@ All three exclude the GTY transceiver's own latency, which has to be measured on
 These numbers come from a model with the real MAC and PCS RTL, not from the board.
 The figures use the one-flop synchroniser. With two flops the same harness measures 15--17 fabric cycles, 6.9--8.6 from the trigger and 18.9--21 on the wire (\file{docs/latency\_budget.md}).
 
+With the RTL trigger in place, the first speculative Add Order on port~0, lane~0,
+takes \textbf{18 cycles (\qty{111.708}{ns})} on the wire in simulation.
+This point uses the board's \sig{SYNC\_STAGES=1}, with the recovered clock in phase with
+the transmit clock. The \qty{100}{ns} target applies to the shorter fabric span.
+
 \subsection{The speculation deadline}
 
 A committed order must not leave before the ingress frame's FCS has been checked.
@@ -1114,6 +1120,17 @@ Every transaction the driver makes is also given to a \module{MockT2t} in the ca
 \file{tb/l5\_t2t/test\_t2t\_top\_trigger.py} plays feed frames into \module{t2t\_top} through
 the receive MAC's deframer and compares the orders and log records with the model's.
 Each part also has its own test in \file{tb/l5\_t2t}.
+
+\file{tb/top/test\_top\_t2t\_trigger.py} drives the same flow and rule into the card model
+and the RTL through the host driver.
+For each feed port, start lane and send mode, five credits buy one commit per tapped type.
+A bad ingress FCS poisons an order in either mode.
+A price above the limit poisons a speculative order and stops a confirmed one.
+The last Add Order finds no credit.
+The test compares the transmitted bytes, FCS outcomes and all eight log records with the model,
+including the lane-4 adjustment to fire and order end.
+Scapy checks the IPv4 and TCP checksums on each commit, and the test follows SEQ, IP ID
+and the Order Token across the poisons.
 
 \section{Risk controls}\label{sec:t2t-risk}
 

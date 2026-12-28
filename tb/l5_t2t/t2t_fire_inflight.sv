@@ -68,7 +68,7 @@ module t2t_fire_inflight #(
         .trig_take(1'b0), .trig_entry('0), .trig_flow('0), .trig_sof('0), .trig_line('0), .busy,
         .rules_fail(1'b0), .fcs_valid(1'b0), .fcs_bad(1'b0), .emit_last(1'b0), .tx_poison(),
         .hot_tx_end, .hot_tx_poisoned, .commit, .poison, .end_reason, .end_entry, .end_flow,
-        .end_sof, .end_order_end
+        .end_sof, .end_order_end, .end_feed()
     );
 
 endmodule

@@ -78,7 +78,8 @@ module t2t_inflight (
     output logic [5:0]  end_entry,
     output logic [3:0]  end_flow,
     output logic [63:0] end_sof,
-    output logic [5:0]  end_order_end
+    output logic [5:0]  end_order_end,
+    output logic        end_feed       // the order that ends is the trigger's
 );
 
     localparam logic [4:0] COMMITTED = 5'd1, POISON_RULE = 5'd2, POISON_FCS = 5'd3;
@@ -158,6 +159,7 @@ module t2t_inflight (
     // ------------------------------------------------------------------ the end
     wire no_good_verdict = feed && !(seen && !bad);
 
+    assign end_feed   = feed;
     assign commit     = last && !hot_tx_poisoned;
     assign poison     = last && hot_tx_poisoned;
     assign end_reason = !hot_tx_poisoned ? COMMITTED

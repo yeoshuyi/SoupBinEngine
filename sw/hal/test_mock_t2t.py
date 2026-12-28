@@ -337,6 +337,18 @@ def test_one_hot_frame_in_flight_per_flow() -> None:
     assert len(card.sent()) == 1
 
 
+def test_a_host_fire_as_the_trigger_decides_waits_a_cycle() -> None:
+    card = Card(credits=5)
+    decision = card.model.cycles + 1000 + (14 + 20 + 8 + 20 + 2 + 13 + 4 - 1) // 8 + FIRE_DELAY
+    card.feed(add(), settle=0)
+    card.model.cycles = decision
+    card.t2t.fire(0)
+    card.model.cycles += 1000
+    stopped, order = card.t2t.read_log()
+    assert (stopped.reason, stopped.sof) == (Reason.BUSY, decision + 1)
+    assert (order.reason, order.sof + order.fire) == (Reason.COMMITTED, decision)
+
+
 def test_the_fcs_deadline() -> None:
     length = len(order_frame())
     fire = (14 + 20 + 8 + 20 + 2 + 13 + 4 - 1) // BYTES_PER_CYCLE + FIRE_DELAY

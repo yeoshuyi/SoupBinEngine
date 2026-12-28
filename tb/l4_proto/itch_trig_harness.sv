@@ -29,7 +29,7 @@ module itch_trig_harness (
     logic [31:0] in_word;
     logic [5:0]  in_kind;
     logic [7:0]  msg_type, rec_type, rec_side;
-    logic [15:0] msg_idx, rec_idx;
+    logic [15:0] msg_idx, rec_idx, ip_total_len;
     logic [11:0] msg_id_blk, msg_last_blk, rec_id_blk, rec_last_blk;
     logic        rec_valid, rec_has_quantity, rec_has_price, mold_valid, mold_dup;
     logic [63:0] rec_quantity, mold_seq, mold_ts, pkt_seq, pkt_ts, mold_next;

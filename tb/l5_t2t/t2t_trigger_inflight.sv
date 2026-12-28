@@ -121,7 +121,7 @@ module t2t_trigger_inflight #(
         .host_sof(now), .host_line, .trig_decide(decide), .trig_take(go), .trig_entry(entry),
         .trig_flow(flow), .trig_sof(sof), .trig_line(line), .busy, .rules_fail, .fcs_valid,
         .fcs_bad, .emit_last, .tx_poison, .hot_tx_end, .hot_tx_poisoned, .commit, .poison,
-        .end_reason, .end_entry, .end_flow, .end_sof, .end_order_end
+        .end_reason, .end_entry, .end_flow, .end_sof, .end_order_end, .end_feed()
     );
 
 endmodule

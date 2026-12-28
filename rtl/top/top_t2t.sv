@@ -3,14 +3,14 @@
 // the NIC's register window at 0x120000, its 512 bytes repeating through the window. The block
 // runs in clk, so the window crosses into it (axil_cdc), held back while the block is busy. Port
 // 0's hot input is the block's; port 1's is tied off. The session table's ports and the decode's
-// events and records are plain ports in clk, for the trigger that follows (and the testbench). The
-// window's crossing resets on both sides together, on a host reset (ring_reset_bridge), so a line
-// reset alone leaves it in step; the block itself resets with rst, as port 0's line side does.
+// events and records are plain ports in clk, for the testbench. Port FEED_PORT's trigger taps
+// (nic_port's trig_*) feed the block's trigger. The window's crossing resets on both sides
+// together, on a host reset (ring_reset_bridge), so a line reset alone leaves it in step; the block
+// itself resets with rst, as port 0's line side does.
 // axil_reset_answer, between the two, answers SLVERR for an access that rst takes from the block
 // (it may or may not have taken effect) and holds new ones back while rst lasts, so the host's
 // access completes without a host reset. The block's clock (now) is a ts_counter of its own on
-// rst, so it counts as nic_core's does and compares with the flow ends' stamps. Port FEED_PORT's
-// trigger taps (nic_port's trig_*) stop here for now: nothing uses them yet.
+// rst, so it counts as nic_core's does and compares with the flow ends' stamps.
 // Parameters : SYNC_STAGES, FLOWS (port 0's flows, 1..16), FEED_PORT (0 or 1),
 //              S (MoldUDP64 sessions)
 // Latency    : receive: nic_port's path to hot_rx, then feed_rx. A host fire: axil_cdc's request,
@@ -217,25 +217,6 @@ module top_t2t
         .h_rd_idx, .h_rd_expected, .h_rd_valid, .h_rd_learn
     );
 
-    // ------------------------------------------------------------------ the feed port's taps
-    // Selected here, not yet used: the block doesn't trigger from the feed yet.
-    wire        feed_trig_early_valid     = trig_early_valid[FEED_PORT];
-    wire [63:0] feed_trig_early_bytes     = trig_early_bytes[FEED_PORT];
-    wire [63:0] feed_trig_early_prev      = trig_early_prev[FEED_PORT];
-    wire [11:0] feed_trig_early_blk       = trig_early_blk[FEED_PORT];
-    wire        feed_trig_early_shift     = trig_early_shift[FEED_PORT];
-    wire        feed_trig_early_last      = trig_early_last[FEED_PORT];
-    wire [2:0]  feed_trig_early_n         = trig_early_n[FEED_PORT];
-    wire [63:0] feed_trig_rx_tdata        = trig_rx_tdata[FEED_PORT];
-    wire [7:0]  feed_trig_rx_tkeep        = trig_rx_tkeep[FEED_PORT];
-    wire        feed_trig_rx_tvalid       = trig_rx_tvalid[FEED_PORT];
-    wire        feed_trig_rx_tlast        = trig_rx_tlast[FEED_PORT];
-    wire        feed_trig_fcs_valid       = trig_fcs_valid[FEED_PORT];
-    wire        feed_trig_fcs_bad         = trig_fcs_bad[FEED_PORT];
-    wire        feed_trig_sof             = trig_sof[FEED_PORT];
-    wire        feed_trig_class_valid     = trig_class_valid[FEED_PORT];
-    wire        feed_trig_class_hot       = trig_class_hot[FEED_PORT];
-
     // ------------------------------------------------------------------ the trading block
     logic host_ring_rst, line_ring_rst;
     ring_reset_bridge u_window_rst (
@@ -307,6 +288,16 @@ module top_t2t
         .s_axil_bready(t_bready), .s_axil_araddr(t_araddr), .s_axil_arvalid(t_arvalid),
         .s_axil_arready(t_arready), .s_axil_rdata(t_rdata), .s_axil_rresp(t_rresp),
         .s_axil_rvalid(t_rvalid), .s_axil_rready(t_rready), .busy(t_busy),
+        .trig_early_valid(trig_early_valid[FEED_PORT]),
+        .trig_early_bytes(trig_early_bytes[FEED_PORT]),
+        .trig_early_prev(trig_early_prev[FEED_PORT]), .trig_early_blk(trig_early_blk[FEED_PORT]),
+        .trig_early_shift(trig_early_shift[FEED_PORT]),
+        .trig_early_last(trig_early_last[FEED_PORT]), .trig_early_n(trig_early_n[FEED_PORT]),
+        .trig_rx_tdata(trig_rx_tdata[FEED_PORT]), .trig_rx_tkeep(trig_rx_tkeep[FEED_PORT]),
+        .trig_rx_tvalid(trig_rx_tvalid[FEED_PORT]), .trig_rx_tlast(trig_rx_tlast[FEED_PORT]),
+        .trig_fcs_valid(trig_fcs_valid[FEED_PORT]), .trig_fcs_bad(trig_fcs_bad[FEED_PORT]),
+        .trig_sof(trig_sof[FEED_PORT]), .trig_class_valid(trig_class_valid[FEED_PORT]),
+        .trig_class_hot(trig_class_hot[FEED_PORT]),
         .hot_tx_tdata(tx_tdata), .hot_tx_tkeep(tx_tkeep), .hot_tx_tvalid(tx_tvalid),
         .hot_tx_tready(tx_tready[0]), .hot_tx_tlast(tx_tlast), .hot_tx_tuser(tx_tuser),
         .hot_tx_tstart(tx_tstart), .hot_tx_started(tx_started[0]), .hot_tx_flow(tx_flow),
@@ -317,13 +308,14 @@ module top_t2t
     );
 
     // the other port's streams and feedback, the timestamps, and the window's upper address bits
-    wire unused_ok = &{1'b0, feed_trig_early_valid, feed_trig_early_bytes, feed_trig_early_prev,
-                       feed_trig_early_blk, feed_trig_early_shift, feed_trig_early_last,
-                       feed_trig_early_n, feed_trig_rx_tdata, feed_trig_rx_tkeep,
-                       feed_trig_rx_tvalid, feed_trig_rx_tlast, feed_trig_fcs_valid,
-                       feed_trig_fcs_bad, feed_trig_sof, feed_trig_class_valid, feed_trig_class_hot,
-                       hot_rx_ts, hot_rx_tdata, hot_rx_tkeep, hot_rx_tvalid, hot_rx_tlast,
+    wire unused_ok = &{1'b0, hot_rx_ts, hot_rx_tdata, hot_rx_tkeep, hot_rx_tvalid, hot_rx_tlast,
                        hot_rx_tuser, tx_tready[1], tx_started[1], tx_end[1], tx_poisoned[1],
+                       trig_early_valid[1 - FEED_PORT], trig_early_bytes[1 - FEED_PORT], trig_early_prev[1 - FEED_PORT],
+                       trig_early_blk[1 - FEED_PORT], trig_early_shift[1 - FEED_PORT], trig_early_last[1 - FEED_PORT],
+                       trig_early_n[1 - FEED_PORT], trig_rx_tdata[1 - FEED_PORT], trig_rx_tkeep[1 - FEED_PORT],
+                       trig_rx_tvalid[1 - FEED_PORT], trig_rx_tlast[1 - FEED_PORT], trig_fcs_valid[1 - FEED_PORT],
+                       trig_fcs_bad[1 - FEED_PORT], trig_sof[1 - FEED_PORT], trig_class_valid[1 - FEED_PORT],
+                       trig_class_hot[1 - FEED_PORT],
                        w_awaddr[16:T2T_AW], w_araddr[16:T2T_AW], 1'b0};
 
 endmodule

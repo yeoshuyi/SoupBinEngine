@@ -1,16 +1,17 @@
-// The tick-to-trade block (docs/t2t.md): its registers, tables, risk controls, host fire, order
-// stream and event log. A host fire (fire.entry) goes through the risk gates and BUSY and, if it
-// passes, out of hot_tx as the flow's header row and the entry's template, for the order port's
-// stamper. There is no feed trigger yet: the CAM's compare inputs are tied off, the rules' row
-// and masks are left open, and mold_next reads 0. ctrl.deadline_margin, flow_mode and FEED_PORT
-// are only held and read back. The card model is sw/hal/mock_t2t.py. The order in flight is
-// t2t_inflight's, whose trigger side is tied off too. Wiring only, apart from two decodes of the
-// AXI-Lite handshakes that the register block has no strobe for (a tbl_rdata read and a write of
-// risk_status) and the decode of the emitter's last beat.
+// The tick-to-trade block (docs/t2t.md): its registers, tables, risk controls, feed trigger, host
+// fire, order stream and event log. A feed message that hits the CAM (itch_trig_rx on the feed
+// port's trig_* taps, t2t_trigger) and a host fire (fire.entry) both go through the risk gates and
+// BUSY and, if they pass, out of hot_tx as the flow's header row and the entry's template, for the
+// order port's stamper. The one order in flight is t2t_inflight's, which also gives the poison
+// level of a trigger's order. The card model is sw/hal/mock_t2t.py. Wiring only, apart from two
+// decodes of the AXI-Lite handshakes that the register block has no strobe for (a tbl_rdata read
+// and a write of risk_status), the decode of the emitter's last beat, the CAM's take and the
+// choice between the two requesters' signals.
 //
-// Everything is in clk, block_lock and the NIC's feedback included. The AXI-Lite slave takes one
-// access at a time (axil_cdc), and busy holds the next one back while the table port works: wire
-// it to axil_cdc's dst_hold. A swap waits for the frame being sent, so busy does too.
+// Everything is in clk, block_lock, the NIC's feedback and the feed port's taps included. The
+// AXI-Lite slave takes one access at a time (axil_cdc), and busy holds the next one back while the
+// table port works: wire it to axil_cdc's dst_hold. A swap waits for the feed frame the trigger is
+// working on (t2t_feed_open) and for the order being sent, so busy does too.
 //
 // The order port (nic_port): hot_tx_tstart is held until the MAC reports the frame's start
 // (hot_tx_started). tx_seq_valid is a pulse with the SEQ the stamper put into the card's
@@ -20,12 +21,15 @@
 // abandons a frame there then clears the wait here. The tables keep their contents through rst.
 //
 // Parameters : FEED_PORT (the port the trigger listens to, 0 or 1), FLOWS (flows built, 1..16)
-// Latency    : hot_tx beat 0 and tstart are valid 3 cycles after the later of a fire write's AW
-//              and W handshakes (2 to the fire decision), then one beat a cycle while
-//              hot_tx_tready is high; a commit or poison lands in the hot_tx_end cycle
+// Latency    : a host fire: hot_tx beat 0 and tstart are valid 3 cycles after the later of a fire
+//              write's AW and W handshakes (2 to the fire decision). A trigger: in the fire
+//              cycle, which is, for speculative mode, 1 after the early view's block with the
+//              Order Book ID's last byte, and for confirmed, 2 after the block with the last rule
+//              byte (t2t_trigger). Then one beat a cycle while hot_tx_tready is high; a commit or
+//              poison lands in the hot_tx_end cycle
 // Back-press.: hot_tx_tready; busy for the host
-// Resources  : the parts' (t2t_tables, t2t_risk, t2t_log, t2t_fire, t2t_inflight,
-//              t2t_emit, t2t_csr)
+// Resources  : the parts' (itch_trig_rx, t2t_tables, t2t_risk, t2t_log, t2t_fire, t2t_trigger,
+//              t2t_inflight, t2t_emit, t2t_feed_open, t2t_csr)
 
 `default_nettype none
 
@@ -56,6 +60,24 @@ module t2t_top #(
     output logic        s_axil_rvalid,
     input  wire         s_axil_rready,
     output logic        busy,
+
+    // port FEED_PORT's trigger taps (nic_port's trig_*)
+    input  wire         trig_early_valid,
+    input  wire  [63:0] trig_early_bytes,
+    input  wire  [63:0] trig_early_prev,
+    input  wire  [11:0] trig_early_blk,
+    input  wire         trig_early_shift,
+    input  wire         trig_early_last,
+    input  wire  [2:0]  trig_early_n,
+    input  wire  [63:0] trig_rx_tdata,
+    input  wire  [7:0]  trig_rx_tkeep,
+    input  wire         trig_rx_tvalid,
+    input  wire         trig_rx_tlast,
+    input  wire         trig_fcs_valid,
+    input  wire         trig_fcs_bad,
+    input  wire         trig_sof,
+    input  wire         trig_class_valid,
+    input  wire         trig_class_hot,
 
     // the order port's hot input (nic_port)
     output logic [63:0] hot_tx_tdata,
@@ -103,6 +125,9 @@ module t2t_top #(
 
     // ------------------------------------------------------------------ the register block
     logic               ctrl_arm_all;
+    logic [7:0]         ctrl_deadline_margin;
+    logic [15:0]        flow_mode_confirmed;
+    logic [63:0]        mold_next;
     logic               bank_swap, bank_wr, bank_active;
     logic [7:0]         tbl_addr_word;
     logic [9:0]         tbl_addr_row;
@@ -141,12 +166,12 @@ module t2t_top #(
         .s_axil_wvalid, .s_axil_wready, .s_axil_bresp, .s_axil_bvalid, .s_axil_bready,
         .s_axil_araddr, .s_axil_arvalid, .s_axil_arready, .s_axil_rdata, .s_axil_rresp,
         .s_axil_rvalid, .s_axil_rready,
-        .ctrl_arm_all, .ctrl_deadline_margin(), .flow_mode_confirmed(),
+        .ctrl_arm_all, .ctrl_deadline_margin, .flow_mode_confirmed,
         .bank_swap, .bank_active, .bank_wr,
         .tbl_addr_word, .tbl_addr_row, .tbl_addr_table, .tbl_addr_autoinc,
         .tbl_addr_from_active, .tbl_addr_wr, .tbl_wdata, .tbl_wdata_wr, .tbl_rdata,
         .credit_cmd_entry, .credit_cmd_value, .credit_cmd_add, .credit_cmd_wr, .credit_sel,
-        .credit, .log_head, .log_tail, .mold_next_lo(32'd0), .mold_next_hi(32'd0),
+        .credit, .log_head, .log_tail, .mold_next_lo(mold_next[31:0]), .mold_next_hi(mold_next[63:32]),
         .tbl_cursor_word, .tbl_cursor_row, .tbl_cursor_table, .tbl_cursor_autoinc,
         .tbl_cursor_from_active, .tbl_status_range_error(),
         .tbl_status_range_error_set(range_error_set),
@@ -189,6 +214,38 @@ module t2t_top #(
 
     assign poison_clear = wr && aw_risk && w_one;
 
+    // ------------------------------------------------------------------ the feed's messages
+    logic        in_valid, in_first, in_last;
+    logic [3:0]  in_mask;
+    logic [31:0] in_word;
+    logic [5:0]  in_kind;
+    logic [7:0]  msg_type, msg_rec_type, rec_side;
+    logic [15:0] msg_idx, rec_idx, ip_total_len;
+    logic        msg_fields, msg_has_quantity, msg_has_price;
+    logic [63:0] rec_quantity;
+    logic [31:0] rec_price;
+    logic        mold_valid, mold_dup;
+    logic [63:0] mold_seq, mold_ts, pkt_seq, pkt_ts;
+
+    itch_trig_rx u_front (
+        .clk, .rst, .now, .trig_early_valid, .trig_early_bytes, .trig_early_prev, .trig_early_blk,
+        .trig_early_shift, .trig_early_last, .trig_early_n, .trig_rx_tdata, .trig_rx_tkeep,
+        .trig_rx_tvalid, .trig_rx_tlast, .trig_fcs_valid, .trig_fcs_bad, .trig_sof,
+        .trig_class_valid, .trig_class_hot, .in_valid, .in_first, .in_last, .in_mask, .in_word,
+        .in_kind, .msg_type, .msg_idx, .msg_id_blk(), .msg_last_blk(), .rec_valid(msg_fields),
+        .rec_type(msg_rec_type), .rec_idx, .rec_side, .rec_quantity, .rec_price,
+        .rec_has_quantity(msg_has_quantity), .rec_has_price(msg_has_price), .rec_id_blk(),
+        .rec_last_blk(), .mold_valid, .mold_dup, .mold_seq, .mold_ts, .pkt_seq, .pkt_ts,
+        .ip_total_len, .mold_next
+    );
+
+    logic feed_open;
+
+    t2t_feed_open u_feed_open (
+        .clk, .rst, .early_valid(trig_early_valid), .early_blk(trig_early_blk),
+        .rx_tvalid(trig_rx_tvalid), .rx_tlast(trig_rx_tlast), .open(feed_open)
+    );
+
     // ------------------------------------------------------------------ tables
     logic [CAM_ENTRIES-1:0]      live_valid;
     logic [CAM_ENTRIES-1:0][3:0] live_flow;
@@ -205,6 +262,19 @@ module t2t_top #(
     logic [3:0]                  log_rd_word;
     logic [31:0]                 log_rd_data;
     logic                        swap_ok;
+    logic [CAM_ENTRIES-1:0]      take, match;
+    logic [5:0]                  hit_idx;
+    logic [3:0]                  hit_flow;
+    logic [5:0]                  hit_slot;
+    logic [7:0][31:0]            rule_row;
+    logic [CAM_ENTRIES-1:0][6:0] rule_masks;
+
+    // an entry takes the message if its rule takes the type; every entry an Order Book State
+    always_comb begin
+        for (int i = 0; i < CAM_ENTRIES; i++) begin
+            take[i] = in_kind[5] || (rule_masks[i][4:0] & in_kind[4:0]) != '0;
+        end
+    end
 
     t2t_tables #(
         .N(CAM_ENTRIES), .SLOTS(TPL_SLOTS), .F(FLOWS), .LOG_RECORDS(LOG_RECORDS)
@@ -215,10 +285,8 @@ module t2t_top #(
         .tbl_cursor_word, .tbl_cursor_row, .tbl_cursor_table, .tbl_cursor_autoinc,
         .tbl_cursor_from_active, .range_error_set, .bank_swap, .bank_wr, .active(bank_active),
         .busy, .swap_ok,
-        .in_valid(1'b0), .in_first(1'b0), .in_last(1'b0), .in_mask('0), .in_word('0), .take('0),
-        .match(), .hit(), .hit_idx(), .hit_flow(), .hit_slot(), .live_valid, .live_flow,
-        .live_slot,
-        .rule_row(), .rule_masks(),
+        .in_valid, .in_first, .in_last, .in_mask, .in_word, .take, .match, .hit(), .hit_idx,
+        .hit_flow, .hit_slot, .live_valid, .live_flow, .live_slot, .rule_row, .rule_masks,
         .tpl_rd_en, .tpl_rd_addr, .tpl_rd_data,
         .hdr_len, .hdr_ok, .hdr_sel, .hdr_head,
         .log_rd_en, .log_rd_row, .log_rd_word, .log_rd_data
@@ -238,6 +306,13 @@ module t2t_top #(
     logic [3:0]                  rec_flow;
     logic [31:0]                 rec_obid, count_up;
     logic [63:0]                 rec_seq, rec_ts;
+    logic [CAM_ENTRIES-1:0][4:0] reasons;
+    logic                        state_valid;
+    logic [31:0]                 state_obid;
+    logic [63:0]                 state_seq;
+    logic                        fire_take, fire_stop, trig_go, trig_stop;
+    logic [3:0]                  fire_take_flow;
+    logic [4:0]                  fire_stop_reason, trig_stop_reason;
 
     t2t_risk #(.N(CAM_ENTRIES), .F(FLOWS)) u_risk (
         .clk, .rst, .now,
@@ -249,10 +324,11 @@ module t2t_top #(
         .outstanding_cmd_flow, .outstanding_cmd_done, .bucket_level, .outstanding_count,
         .cam_valid(live_valid), .cam_flow(live_flow), .header_ok(hdr_ok),
         .flow_owned(flow_owned[FLOWS-1:0]), .block_lock, .flow_end_valid, .flow_end_flow,
-        .flow_end_ts,
+        .flow_end_ts, .mold_valid, .mold_dup, .mold_seq, .mold_ts, .state_valid,
+        .state_book(match), .state_type(8'h4F), .state_obid, .state_seq, .state_ts(pkt_ts),
         .sel(fire_entry), .allow, .reason, .fire(bucket_take), .fire_flow(bucket_flow), .stop,
         .stop_reason, .commit, .commit_entry(end_entry), .commit_flow(end_flow), .poison,
-        .credits, .reasons(),
+        .credits, .reasons,
         .rec_valid, .rec_reason, .rec_entry, .rec_flow, .rec_type, .rec_obid, .rec_seq, .rec_ts,
         .rec_lost(), .count_up
     );
@@ -273,34 +349,81 @@ module t2t_top #(
 
     wire [3:0] cam_flow = live_flow[fire_entry];
 
-    logic          go, emit_idle, swap_hold;
-    logic          host_fire, inflight_busy, tx_poison;
+    logic          fire_go, emit_idle, swap_hold;
+    logic          host_fire, inflight_busy, tx_poison, end_feed;
     logic [5:0]    order_end;
-    logic [FW-1:0] go_flow;
-    logic [SW-1:0] go_slot;
-    logic [7:0]    go_len;
+    logic [FW-1:0] fire_go_flow;
+    logic [SW-1:0] fire_go_slot;
+    logic [7:0]    fire_go_len;
+
+    // the trigger's order, or its stop
+    logic          decide, rules_fail;
+    logic [5:0]    trig_entry, trig_slot, trig_line;
+    logic [3:0]    trig_flow;
+    logic [7:0]    trig_len;
+    logic [63:0]   trig_sof_at;
+
+    logic          trec_valid, trec_confirmed, ord_confirmed;
+    logic [5:0]    trec_entry;
+    logic [3:0]    trec_flow;
+    logic [7:0]    trec_credit, trec_type, ord_type;
+    logic [31:0]   trec_obid, trec_price, ord_obid, ord_price;
+    logic [63:0]   trec_seq, trec_sof, trec_quantity, ord_seq, ord_quantity;
+    logic [13:0]   trec_fire, trec_verdict, ord_fire, ord_verdict;
+    logic [14:0]   trec_order_end, ord_order_end;
+
+    t2t_trigger #(.N(CAM_ENTRIES), .F(FLOWS)) u_trigger (
+        .clk, .rst, .now, .cam_valid(in_valid), .cam_kind(in_kind), .cam_word(in_word), .msg_type,
+        .msg_idx, .rec_valid(msg_fields), .rec_type(msg_rec_type), .rec_idx, .rec_side,
+        .rec_quantity, .rec_price, .rec_has_quantity(msg_has_quantity),
+        .rec_has_price(msg_has_price), .mold_valid, .pkt_seq, .pkt_ts, .ip_total_len,
+        .fcs_valid(trig_fcs_valid), .match, .hit_idx, .hit_flow, .hit_slot, .live_flow, .rule_row,
+        .flow_len, .reasons, .credits, .flow_confirmed(flow_mode_confirmed),
+        .deadline_margin(ctrl_deadline_margin), .busy(inflight_busy), .decide, .go(trig_go),
+        .entry(trig_entry), .flow(trig_flow), .slot(trig_slot), .len(trig_len),
+        .sof(trig_sof_at), .line(trig_line), .rules_fail, .stop(trig_stop),
+        .stop_reason(trig_stop_reason), .state_valid, .state_obid, .state_seq, .trec_valid,
+        .trec_reason(), .trec_entry, .trec_flow, .trec_credit, .trec_confirmed, .trec_type,
+        .trec_obid, .trec_seq, .trec_sof, .trec_fire, .trec_order_end, .trec_verdict, .trec_price,
+        .trec_quantity, .ord_confirmed, .ord_type, .ord_obid, .ord_seq, .ord_fire,
+        .ord_order_end, .ord_verdict, .ord_price, .ord_quantity
+    );
+
+    // A host fire is never decided in a cycle the trigger decides, and a trigger's order leaves
+    // the host's next one BUSY, so at most one of the two goes or stops in a cycle. The host's go
+    // is a register, so it makes the choice for the emitter.
+    wire          go      = fire_go || trig_go;
+    wire [FW-1:0] go_flow = fire_go ? fire_go_flow : FW'(trig_flow);
+    wire [SW-1:0] go_slot = fire_go ? fire_go_slot : SW'(trig_slot);
+    wire [7:0]    go_len  = fire_go ? fire_go_len : trig_len;
+
+    assign bucket_take = fire_take || trig_go;
+    assign bucket_flow = trig_go ? trig_flow : fire_take_flow;
+    assign stop        = fire_stop || trig_stop;
+    assign stop_reason = trig_stop ? trig_stop_reason : fire_stop_reason;
 
     t2t_fire #(.F(FLOWS), .SLOTS(TPL_SLOTS)) u_fire (
         .clk, .rst, .fire_wr(host_fire), .fire_entry, .allow, .reason,
         .cam_valid(live_valid[fire_entry]), .cam_flow, .cam_slot(live_slot[fire_entry]),
         .len(flow_len[cam_flow]), .header_ok(flow_header_ok[cam_flow]), .busy(inflight_busy),
-        .emit_idle, .go, .go_flow, .go_slot, .go_len, .bucket_take, .bucket_flow, .stop,
-        .stop_reason, .stop_entry, .stop_flow, .order_end, .swap_hold
+        .emit_idle, .go(fire_go), .go_flow(fire_go_flow), .go_slot(fire_go_slot),
+        .go_len(fire_go_len), .bucket_take(fire_take), .bucket_flow(fire_take_flow),
+        .stop(fire_stop), .stop_reason(fire_stop_reason), .stop_entry, .stop_flow, .order_end,
+        .swap_hold
     );
 
-    // The trigger's side is tied off until there is one: no requests, rules or verdict.
     t2t_inflight u_inflight (
         .clk, .rst,
-        .fire_wr, .host_fire, .host_take(bucket_take), .host_entry(fire_entry),
+        .fire_wr, .host_fire, .host_take(fire_take), .host_entry(fire_entry),
         .host_flow(cam_flow), .host_sof(now), .host_line(order_end),
-        .trig_decide(1'b0), .trig_take(1'b0), .trig_entry('0), .trig_flow('0), .trig_sof('0),
-        .trig_line('0), .busy(inflight_busy), .rules_fail(1'b0), .fcs_valid(1'b0),
-        .fcs_bad(1'b0), .emit_last(hot_tx_tvalid && hot_tx_tready && hot_tx_tlast), .tx_poison,
-        .hot_tx_end, .hot_tx_poisoned, .commit, .poison, .end_reason, .end_entry, .end_flow,
-        .end_sof, .end_order_end
+        .trig_decide(decide), .trig_take(trig_go), .trig_entry, .trig_flow, .trig_sof(trig_sof_at),
+        .trig_line, .busy(inflight_busy), .rules_fail, .fcs_valid(trig_fcs_valid),
+        .fcs_bad(trig_fcs_bad), .emit_last(hot_tx_tvalid && hot_tx_tready && hot_tx_tlast),
+        .tx_poison, .hot_tx_end, .hot_tx_poisoned, .commit, .poison, .end_reason, .end_entry,
+        .end_flow, .end_sof, .end_order_end, .end_feed
     );
 
-    assign swap_ok = emit_idle && !swap_hold;
+    assign swap_ok = !feed_open && emit_idle && !swap_hold;
 
     t2t_emit #(.F(FLOWS), .SLOTS(TPL_SLOTS)) u_emit (
         .clk, .rst, .go, .go_flow, .go_slot, .go_len, .busy(), .idle(emit_idle),
@@ -314,9 +437,13 @@ module t2t_top #(
     t2t_log #(.N(CAM_ENTRIES), .SLOTS(LOG_RECORDS)) u_log (
         .clk, .rst, .now,
         .rec_valid, .rec_reason, .rec_entry, .rec_flow, .rec_type, .rec_obid, .rec_seq, .rec_ts,
-        .count_up, .bucket_take, .stop, .stop_reason, .stop_entry, .stop_flow,
-        .stop_order_end(order_end),
-        .commit, .poison, .end_reason, .end_entry, .end_flow, .end_sof, .end_order_end,
+        .count_up, .bucket_take, .stop(fire_stop), .stop_reason(fire_stop_reason), .stop_entry,
+        .stop_flow, .stop_order_end(order_end),
+        .commit, .poison, .end_reason, .end_entry, .end_flow, .end_sof, .end_order_end, .end_feed,
+        .trig_stop, .trig_stop_reason, .trec_valid, .trec_entry, .trec_flow, .trec_credit,
+        .trec_confirmed, .trec_type, .trec_obid, .trec_seq, .trec_sof, .trec_fire,
+        .trec_order_end, .trec_verdict, .trec_price, .trec_quantity, .ord_confirmed, .ord_type,
+        .ord_obid, .ord_seq, .ord_fire, .ord_order_end, .ord_verdict, .ord_price, .ord_quantity,
         .credits, .tx_seq_valid, .tx_seq, .log_tail, .log_head, .count,
         .log_rd_en, .log_rd_row, .log_rd_word, .log_rd_data
     );

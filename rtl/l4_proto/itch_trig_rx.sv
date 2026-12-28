@@ -19,7 +19,8 @@
 // inputs. pkt_seq and pkt_ts are the packet's sequence number and the cycle the early view
 // showed its block 0, less 2 (the model's sof); a message's sequence number is pkt_seq + its
 // index. Both change the cycle after the header's beat of a feed packet, and no other frame
-// touches them.
+// touches them. ip_total_len is the IPv4 Total Length of the last parsed header: a feed packet's
+// holds while its messages are decided, long before the next frame's header.
 //
 // Parameters : none
 // Latency    : in cycles from the one in which the early view shows the block with the last byte
@@ -95,6 +96,7 @@ module itch_trig_rx (
     output logic [63:0] mold_ts,
     output logic [63:0] pkt_seq,
     output logic [63:0] pkt_ts,
+    output logic [15:0] ip_total_len,
     output logic [63:0] mold_next
 );
 
@@ -226,6 +228,8 @@ module itch_trig_rx (
         .rec_valid, .rec_type, .rec_idx, .rec_side, .rec_quantity, .rec_price,
         .rec_has_quantity, .rec_has_price, .rec_id_blk, .rec_last_blk
     );
+
+    assign ip_total_len = ipv4.total_len;
 
     // The ID comes whole, in one cycle.
     assign in_valid = cam_valid;

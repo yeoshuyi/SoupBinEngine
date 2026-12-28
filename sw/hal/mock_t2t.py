@@ -266,6 +266,7 @@ class MockT2t:
         self.observer: Callable[[LogRecord, int | None], None] | None = None
         self.mold_next = 0  # 0: take the first sequence number seen
         self.busy_until = -1  # the last card cycle that is BUSY for the last hot frame
+        self.decisions: set[int] = set()  # card cycles in which the feed trigger decides
         self.cursor = 0  # the table port's cursor, laid out as tbl_addr
         self.range_error = False
         self.killed = False
@@ -553,6 +554,10 @@ class MockT2t:
         now = self._now()
         if entry >= TABLE_ROWS[Table.CAM]:
             return
+        # the card takes one order a cycle: a fire written as the trigger decides waits for it
+        self.decisions = {c for c in self.decisions if c >= now}
+        while now in self.decisions:
+            now += 1
         cam = CamEntry.from_words(self.banks[self.active][Table.CAM][entry])
         self._attempt(entry, cam, 0, Order(sof=now, feed=False, valid=cam.valid))
 
@@ -564,6 +569,8 @@ class MockT2t:
         end = order_end(fire, length)
         sof = order.sof
         now = sof + fire
+        if order.feed:
+            self.decisions.add(now)
         # The card works the risk gates out the cycle before fire, from registers, so they see
         # that cycle's state, without a commit or poison landing in it; the line's gates (rules,
         # busy, deadline) are checked at fire.

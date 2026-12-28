@@ -44,9 +44,9 @@ All three exclude the GTY transceiver's own latency, which is measured on hardwa
 | TX gearbox register: the start block is in the transmitted word (+1 on a gearbox pause) | 1 |
 
 The order emitter (`t2t_emit`) gives the early start: it drives `tstart` and beat 0 in the cycle
-it gets `go`, without a register of its own, and holds `tstart` until the MAC starts. The fire
-condition that will drive `go` from the feed is not built yet. The host fire registers `go`, so on
-a quiet line its start block leaves 1 cycle after the fire decision (`docs/t2t.md`).
+it gets `go`, without a register of its own, and holds `tstart` until the MAC starts. The feed
+trigger's `go` comes from the CAM's match register in the same cycle (`t2t_trigger`). The host fire
+registers `go`, so on a quiet line its start block leaves 1 cycle after the fire decision (`docs/t2t.md`).
 
 Compared with the BSP path, the changes are:
 - the descrambler has no register of its own;

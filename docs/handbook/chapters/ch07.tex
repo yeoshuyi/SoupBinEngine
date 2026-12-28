@@ -10,8 +10,8 @@ The chapter explains how the connection changes hands, how a frame built by eith
 A note on what exists.
 The flow table, the stamper, the host command path, the retransmit ring and, in the tick-to-trade block, the tables, the risk controls, the host fire, the order stream and the event log are RTL with cocotb tests.
 The feed decode is RTL too (\cref{sec:mkt-feedrtl}).
-The trigger that connects the decode to the block and fires on a feed message is not yet RTL in this repository, and the block is not in a board bitstream.
-What stands in for the trigger is a Python model (\file{sw/hal/mock\_t2t.py}) whose constants follow a latency harness that models the decision stages register by register (\file{tb/top/test\_latency\_harness.py}).
+The trigger that connects the decode to the block and fires on a feed message is RTL too, and the block is not in a board bitstream.
+The reference for the trigger is a Python model (\file{sw/hal/mock\_t2t.py}) whose constants follow a latency harness that models the decision stages register by register (\file{tb/top/test\_latency\_harness.py}).
 Where this chapter gives cycle counts for the trigger, it names that source, and it says so when a number is a contract rather than a measurement.
 
 \section{What tick-to-trade means}\label{sec:t2t-meaning}
@@ -760,7 +760,7 @@ The block has its own window of the card's address map: \qty{128}{KB} at \hex{12
 Its 512-byte register block (\file{csr/t2t.yaml}, \reg{id} \hex{54325431}, ASCII ``T2T1'') repeats through the window.
 \Cref{fig:t2t-e2e} shows where the block sits between the feed and the order port.
 In RTL, \module{t2t\_top} (\file{rtl/l5\_t2t}) holds the registers, the tables, the risk controls, the host fire, the order emitter and the log, and its test checks it against the card model through the driver.
-The CAM's compare inputs are tied off and the rules' whole-row read and type masks are left open, \reg{mold\_next} reads 0, and \reg{ctrl.deadline\_margin} and \reg{flow\_mode} are only held and read back: they belong to the feed trigger, which is not built.
+It also holds the feed trigger: the receive front end (\module{itch\_trig\_rx}), which reads the feed port's taps, and \module{t2t\_trigger}, which decides each message's order.
 In simulation the host can ask the block to send an order (\cref{sec:t2t-fire}).
 
 \subsection{What it does}
@@ -912,7 +912,7 @@ The Order Book ID of an \texttt{A}, \texttt{E}, \texttt{C}, \texttt{D} or \textt
 The lowest valid entry with that ID whose rule takes the message type is the match.
 In RTL the CAM is \module{obid\_cam}: 64 register entries that compare the ID's bytes in the cycle they arrive, so the match is known one cycle after the last byte, with no RAM read on the way.
 The message type comes first, so the entries whose rule takes it are known by then.
-The decode that feeds it exists (\cref{sec:mkt-feedrtl}) and is not yet connected.
+The decode that feeds it is \module{itch\_trig\_rx}, built from the same parts as the feed decode of \cref{sec:mkt-feedrtl}.
 \item \textbf{Risk gate.}
 The first gate that applies stops the trigger (\cref{sec:t2t-risk}).
 \item \textbf{Send.}
@@ -930,7 +930,7 @@ In \emph{confirmed} mode it waits for the rule fields, so only a bad ingress FCS
 \subsection{Cycle-level timing}
 
 \cref{tab:t2t-times} lists the model's trigger-path constants, counted in card cycles from the ingress frame's first beat.
-The fire times follow the latency harness (\file{docs/latency\_budget.md}), and the trigger RTL's tests are to confirm them; the verdict and the emitter's last beat are measured on the MAC and the block.
+The fire times follow the latency harness (\file{docs/latency\_budget.md}), and the block's tests check them against the RTL; the verdict and the emitter's last beat are measured on the MAC and the block.
 
 \begin{table}[tb]
 \centering
@@ -1082,6 +1082,7 @@ A record's \texttt{tcp\_seq} is the SEQ the stamper wrote, which the NIC reports
 Every transaction the driver makes is also given to a \module{MockT2t} in the card's cycle, and every read (registers, table words, log records) must give the model's answer; the model's commit is moved to the card's \sig{hot\_tx\_end}.
 \file{tb/top/test\_top\_t2t\_orders.py} runs a host-fired order scenario (\file{tb/lib/t2t\_orders.py}) on the whole \module{top\_t2t}, with the exchange behind port 1's host rings, and compares everything it observes with the model's run of the same scenario.
 \file{tb/top/test\_top\_t2t.py} fires once through the host bus, with \sig{FEED\_PORT} 0 and 1, and scapy reads the frame on the other port as the flow's next segment with good checksums.
+\file{tb/l5\_t2t/test\_t2t\_top\_trigger.py} plays feed frames into \module{t2t\_top} through the receive MAC's deframer and compares the orders and log records with the model's.
 Each part also has its own test in \file{tb/l5\_t2t}.
 
 \section{Risk controls}\label{sec:t2t-risk}
@@ -1220,7 +1221,7 @@ Two cycles' records can wait in its queue; a cycle that finds it full still clea
 \draw[->,dashed] (host) -- (tbl);
 \draw[->,dashed] (host.north) -- ++(0,0.8) -| (cam.south);
 \end{tikzpicture}
-\caption{The data path from a feed frame to an order, as designed. Solid arrows are the hot path; dashed arrows are host writes made ahead of time. The connection from the decode to the CAM and the gate is not yet built.}
+\caption{The data path from a feed frame to an order, as designed. Solid arrows are the hot path; dashed arrows are host writes made ahead of time.}
 \label{fig:t2t-e2e}
 \end{figure}
 

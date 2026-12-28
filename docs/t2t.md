@@ -231,6 +231,7 @@ early view of the frame, and differs from the model in these cases:
 | `flow_mode` write during a frame | mode when the model is given the frame | mode at the match |
 | MoldUDP64 or `O` disarm | at `sof` | at the packet header or the `O` compare |
 | stopped trigger | logged at decision | logged when price and quantity arrive |
+| pre-empted host frame | whole unstamped slot marked bad | transmitted prefix followed by a MAC error block, with no FCS |
 
 On a lane-4 frame, bytes in lanes 4 to 7 of each frame-relative beat arrive one block later.
 This applies even to the first message. A speculative `P` needs the last ID byte at offset 93,
@@ -612,7 +613,10 @@ that must match exactly clear of the boundaries.
 
 - The model does not place a pre-emption's cut: the stream says which host frame is cut. In
   `preempted_host_frame` the test must put that host frame on the line so that it is still going
-  out when the following trigger fires.
+  out when the following trigger fires. The board test compares the whole slot at the ring
+  reader and checks the prefix and error block on the wire. Neither side advances the flow.
+  The cut adds four cycles to the trigger's start on this gearbox phase. The probe checks
+  that depth and applies the quiet-line budget to the span before the four-cycle delay.
 - A host write takes effect at once in the model. On the card it crosses a clock domain, so between
   back-to-back feed frames the test must see each write land before it sends the next frame.
 - A scenario runs in the mode its rules give. A full-path test covers both by setting `mode` on

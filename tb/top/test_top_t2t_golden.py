@@ -1,6 +1,6 @@
 """Golden feed scenarios through the RX and TX MACs of top_t2t in each send mode.
 
-Place the feed first and timestamp writes at the card's strobes. Replay those
+Timestamp writes, link changes, session ends and host TX starts on the card. Replay those
 times through golden, including RX gearbox gaps before a decision. The log's
 verdict is predicted from IPv4 length, while Probe checks the actual verdict.
 """
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import xml.etree.ElementTree as ET
 from dataclasses import replace
 from typing import Any
 
@@ -20,10 +21,20 @@ from cocotb.triggers import ClockCycles, Event, FallingEdge, RisingEdge, Timer, 
 from sw.apps.t2tctl.image import enter_order
 from sw.hal.mock_nic import _PREAMBLE_FCS_GAP
 from sw.hal.mock_t2t import GO_DELAY, TCP_PAYLOAD_AT, busy_end, feed_packet, poison_at
+from sw.hal.nic import (
+    HEADER_BYTES,
+    SLOT_BYTES,
+    FrameHeader,
+    Ring,
+    bytes_to_words,
+    int_to_words,
+    window,
+)
+from sw.hal.regmaps.nic import BLOCK as NIC_BLOCK
 from sw.hal.t2t import TAPS, LogRecord, Reason, T2t
 from tb.lib import golden, golden_scenarios
 from tb.lib.baser import MASK64, Scrambler, idle_block
-from tb.lib.eth import LaneStream, fcs_ok, with_fcs
+from tb.lib.eth import LaneStream, RxFrame, fcs_ok, with_fcs
 from tb.lib.fabric_probe import CLK_PS, Probe
 from tb.lib.feed_log import H_PORTS
 from tb.lib.nic_bench import start_nic_core
@@ -34,23 +45,7 @@ from tb.top.test_latency_harness import decode_tx
 from tb.top.test_top_flow import Model, check_flow
 from tb.top.test_top_t2t_trigger import DATA_WORD, START_BLOCK, encode
 
-HOST_EVENTS = {
-    "preempted_host_frame",
-    "disarm_session_rst",
-    "disarm_session_fin",
-    "disarm_session_end_of_session",
-    "watchdog",
-    "disarm_link_loss",
-    "host_fire",
-    "host_fire_busy",
-    "host_fire_on_the_last_busy_cycle",
-    "host_fire_after_busy",
-}
-CASES = {
-    s["name"]: s
-    for s in golden_scenarios.specs()
-    if s["tier"] == "T0" and s["name"] not in HOST_EVENTS
-}
+CASES = {s["name"]: s for s in golden_scenarios.specs() if s["tier"] == "T0"}
 BLOCKS = 32  # exactly 33 transceiver words
 PARAMS = {"SYNC_STAGES": 1, "FEED_PORT": 0, "FLOWS": 2}
 FULL_WAITS = os.environ.get("GOLDEN_FULL_WAITS") == "1"
@@ -60,6 +55,26 @@ SHORT_PERIOD = 10_000
 # takes 3 edges (two synchronizers and dst_valid), csr_axil latches AW/W on the
 # next edge and t2t_csr registers *_wr on the last. axil_reset_answer adds none.
 WRITE_STROBE_CYCLES = (6, 7)
+# flow_watch registers the stripped beat, flushes the walk, then registers end_valid.
+FLOW_END_CYCLES = 3
+# From the tx_head handshake: CSR write, index follower and Gray encoder
+# take three host clocks (4 or 5 clk edges), then 3 to cross and decode,
+# 4 for ring_reader and 1 for line_mux. Both slots start clear of a TX pause.
+HOST_START_CYCLES = (12, 13)
+# line_preempt abort, dummy last, gap and the next start after the cut request.
+CUT_CYCLES = 4
+# From the start block: eight data/FCS blocks, /T/, deframe and FCS strip.
+SESSION_LAST_CYCLES = 8 + 1 + 1 + 3
+# Break at word 5, ten bits before header 5. Sixteen bad headers need 17
+# words. After 4 * 66 slips the gearbox is aligned again. Each further slip
+# takes five blocks (four settling, one invalid), and 66 slips eat a block.
+BREAK_WORD = 5
+SLIPS = 4 * 66
+BREAK_BLOCKS = 16 + (SLIPS - 1) * 5 + 4 + SLIPS // 66
+BREAK_WORDS = (BREAK_WORD * 66 % 64 + BREAK_BLOCKS * 66) // 64
+# The completing word enters the gearbox, then lock registers and crosses two flops.
+LOCK_FALL_CYCLES = 17 + 1 + 2
+LOCK_RISE_CYCLES = 66 + 1 + 2  # 64 good headers in 66 words
 
 
 def pauses(_at: int, last: int) -> int:
@@ -118,18 +133,26 @@ def idle_words(scramble: Scrambler) -> list[int]:
 
 
 class Feed:
-    """Keep both cages locked, placing each frame at the same gearbox phase."""
+    """Drive both cages, placing frames and line breaks at fixed gearbox phases."""
 
     def __init__(self, dut: Any) -> None:
         self.dut = dut
         self.pending: golden.FeedFrame | None = None
         self.sent = Event()
+        self.first = Event()
+        self.head = 0
         self.sof = 0
+        self.break_port: int | None = None
+        self.broken = Event()
+        self.restored = Event()
+        self.change = 0
+        self.lock = 3
 
     async def drive(self) -> None:
         rx_clk = self.dut.u_nic.g_port[0].port_i.mac_i.rx_i.rx_clk
         feed, other = Scrambler(), Scrambler()
         idle = [idle_block()] * BLOCKS
+        remaining = 0
         while True:
             frame = self.pending
             if frame:
@@ -143,19 +166,168 @@ class Feed:
                 words, quiet = idle_words(feed), idle_words(other)
             for j, (word, q) in enumerate(zip(words, quiet, strict=True)):
                 await FallingEdge(rx_clk)
+                if self.break_port is not None:
+                    if not self.broken.is_set() and j == BREAK_WORD:
+                        remaining = BREAK_WORDS
+                        self.change = int(self.dut.u_t2t.now.value)
+                        self.broken.set()
+                    if remaining:
+                        if self.break_port == 0:
+                            word = 0
+                        else:
+                            q = 0
+                        remaining -= 1
+                    elif self.broken.is_set():
+                        self.change = int(self.dut.u_t2t.now.value)
+                        self.restored.set()
+                        self.break_port = None
                 self.dut.serdes_rx_data.value = word | q << 64
                 if frame and not j:
                     self.sof = int(self.dut.u_t2t.now.value) + 1 + DATA_WORD
+                    self.first.set()
             if frame:
                 self.pending = None
                 self.sent.set()
 
-    async def play(self, stream: list[golden.Event], card: T2t) -> list[golden.Event]:
+    async def link(self, event: golden.Link) -> int:
+        if event.up:
+            assert self.break_port == event.port
+            await self.restored.wait()
+            delay = LOCK_RISE_CYCLES
+        else:
+            self.broken.clear()
+            self.restored.clear()
+            self.break_port = event.port
+            await self.broken.wait()
+            delay = LOCK_FALL_CYCLES
+        assert bool(self.lock & (1 << event.port)) != event.up
+        self.lock ^= 1 << event.port
+        for _ in range(delay):
+            await FallingEdge(self.dut.clk)
+            if int(self.dut.block_lock.value) == self.lock:
+                break
+        now = int(self.dut.u_t2t.now.value)
+        assert int(self.dut.block_lock.value) == self.lock and now == self.change + delay, (
+            f"{event}: line={self.change} lock={int(self.dut.block_lock.value)} "
+            f"at {now}, expected {self.lock} at +{delay}"
+        )
+        return now
+
+    async def session_end(
+        self, event: golden.OrderPort, image: golden.TableImage
+    ) -> tuple[int, int]:
+        port = self.dut.u_nic.g_port[0].port_i
+        core = self.dut.u_t2t
+        self.sent.clear()
+        self.pending = golden.FeedFrame(event.frame(image).ljust(60, b"\0"))
+        last = None
+        while True:
+            await FallingEdge(core.clk)
+            now = int(core.now.value)
+            if int(port.rx_tvalid.value) and int(port.rx_tlast.value):
+                last = now
+            if int(core.flow_end_valid.value):
+                assert last is not None and now - last == FLOW_END_CYCLES, (
+                    f"{event}: last={last} flow_end={now} expected +{FLOW_END_CYCLES}"
+                )
+                assert int(core.flow_end_flow.value) == event.flow
+                # The disarm takes effect now but its record carries line_ts's start stamp.
+                stamp = int(core.flow_end_ts.value)
+                assert stamp == self.sof + 1 and last == stamp + SESSION_LAST_CYCLES
+                await self.sent.wait()
+                return stamp, now
+
+    async def host_send(
+        self,
+        event: golden.HostSend,
+        case: golden_scenarios.Scenario,
+        card: T2t,
+        overlap: golden.FeedFrame | None,
+    ) -> int:
+        # Stage the slot before the feed. Only the tx_head write hands it to the card.
+        bus = card.regs.bus
+        data = event.frame(case.image)
+        header = FrameHeader(len(data), flow=event.flow, stamp=True).pack()
+        await bridge(bus.write_words)(
+            window(0, Ring.TX_DATA) + self.head * SLOT_BYTES, bytes_to_words(data)
+        )
+        await bridge(bus.write_words)(
+            window(0, Ring.TX_HEADER) + self.head * HEADER_BYTES,
+            int_to_words(header, HEADER_BYTES // 4),
+        )
+        self.head += 1
+        if overlap:
+            self.sent.clear()
+            self.first.clear()
+            self.pending = overlap
+            await self.first.wait()
+            # The Add triggers three cycles later in confirmed mode.
+            confirmed = case.image.rules.rules[0].mode == "confirmed"
+            await ClockCycles(self.dut.clk, 4 if confirmed else 2)
+        port = self.dut.u_nic.g_port[0].port_i
+        task = cocotb.start_soon(
+            bridge(bus.write32)(NIC_BLOCK.register("tx_head").address(0), self.head)
+        )
+        submit = await self.handshake()
+        await task
+        while True:
+            await FallingEdge(self.dut.clk)
+            if int(port.tx_started.value):
+                assert not int(self.dut.u_t2t.hot_tx_started.value)
+                start = int(self.dut.u_t2t.now.value)
+                assert start - submit in HOST_START_CYCLES, (
+                    f"{event}: submit={submit} start={start} expected +{HOST_START_CYCLES}"
+                )
+                return start
+
+    async def play(self, case: golden_scenarios.Scenario, card: T2t) -> list[golden.Event]:
         placed: list[golden.Event] = []
         cycle = 0
+        # Back-to-back writes are 12 host clocks apart. Four more span
+        # 25 or 26 card cycles in total. Pick the initial phase so the first
+        # order avoids a TX pause, then check the actual strobe spacing.
+        phase = {"host_fire_on_the_last_busy_cycle": 5, "host_fire_after_busy": 4}
+        spacing = None
+        if case.name in phase:
+            await ClockCycles(self.dut.host_clk, phase[case.name])
+        stream = iter(case.stream)
         for event in stream:
             if isinstance(event, golden.Wait):
-                await Timer(event.cycles * CLK_PS, unit="ps")
+                if case.name in phase:
+                    spacing = event.cycles
+                    await ClockCycles(self.dut.host_clk, 4)
+                else:
+                    await Timer(event.cycles * CLK_PS, unit="ps")
+            elif isinstance(event, golden.HostSend):
+                overlap = None
+                if event.cut:
+                    idle = next(stream)
+                    assert isinstance(idle, golden.Wait)
+                    await Timer(idle.cycles * CLK_PS, unit="ps")
+                    following = next(stream)
+                    assert isinstance(following, golden.FeedFrame)
+                    overlap = following
+                start = await with_timeout(self.host_send(event, case, card, overlap), 10, "us")
+                if overlap is None:
+                    assert start >= cycle
+                    placed.append(replace(event, at=start))
+                    cycle = start
+                    continue
+                await self.sent.wait()
+                assert cycle <= self.sof < start
+                placed.append(replace(event, at=start))
+                placed.append(replace(overlap, at=self.sof))
+                cycle = self.sof + (len(overlap.data) + _PREAMBLE_FCS_GAP + 7) // 8
+            elif isinstance(event, golden.OrderPort):
+                stamp, end = await with_timeout(self.session_end(event, case.image), 5, "us")
+                # MockNic dates the disarm at the frame stamp and consumes
+                # the frame's wire time. Resume the stream at flow_end.
+                duration = (len(event.frame(case.image)) + _PREAMBLE_FCS_GAP + 7) // 8
+                assert stamp >= cycle and end >= stamp + duration
+                placed.extend(
+                    (golden.Wait(stamp - cycle), event, golden.Wait(end - stamp - duration))
+                )
+                cycle = end
             elif isinstance(event, golden.FeedFrame):
                 self.sent.clear()
                 self.pending = event
@@ -165,7 +337,12 @@ class Feed:
                 # MockNic advances through preamble, FCS and interframe gap.
                 cycle = self.sof + (len(event.data) + _PREAMBLE_FCS_GAP + 7) // 8
             else:
-                strobe = await self.write(card, event)
+                if isinstance(event, golden.Link):
+                    strobe = await with_timeout(self.link(event), 20, "us")
+                else:
+                    strobe = await self.write(card, event)
+                if spacing is not None:
+                    assert strobe - cycle == spacing
                 assert strobe >= cycle
                 placed.extend((golden.Wait(strobe - cycle), event))
                 cycle = strobe
@@ -191,6 +368,12 @@ class Feed:
             case golden.Done(flow, orders):
                 signal = core.outstanding_cmd_wr
                 write = bridge(card.report_done)(flow, orders)
+            case golden.Fire(entry):
+                signal = core.fire_wr
+                write = bridge(card.fire)(entry)
+            case golden.Kick():
+                signal = core.hb_wr
+                write = bridge(card.kick)()
             case golden.Kill(on):
                 signal = core.kill_wr
                 write = bridge(card.kill if on else card.unkill)()
@@ -218,28 +401,104 @@ class Capture:
         self.records: list[LogRecord] = []
         self.tx: list[int] = []
         self.starts: list[int] = []
+        self.commits: list[bool] = []
+        self.host: list[tuple[int, int]] = []
+        self.slots: list[bytes] = []
+        self.locks: list[int] = []
         self.probe = Probe(dut, CLK_PS)
 
     async def monitor(self) -> None:
+        lock = 3
         log = self.dut.u_t2t.u_log
         tx = self.dut.u_nic.g_port[0].port_i.mac_i.tx_i.frame_i
         while True:
             await FallingEdge(self.dut.clk)
-            assert int(self.dut.block_lock.value) == 3
+            if int(self.dut.block_lock.value) != lock:
+                lock = int(self.dut.block_lock.value)
+                self.locks.append(lock)
             # Capture before the log ring drops records past its 128 slots.
             if int(log.log_valid.value):
                 bits = int(log.log_record.value)
                 self.records.append(
                     LogRecord.from_words([(bits >> (32 * i)) & 0xFFFFFFFF for i in range(16)])
                 )
+            core = self.dut.u_t2t
+            if int(core.commit.value) or int(core.poison.value):
+                self.commits.append(bool(core.commit.value))
             if int(tx.started.value):
-                self.starts.append(len(self.tx))
+                if int(core.hot_tx_started.value):
+                    self.starts.append(len(self.tx))
+                else:
+                    self.host.append((len(self.tx), len(self.starts)))
             self.tx.append(int(self.dut.serdes_tx_data.value) & MASK64)
+
+    async def capture_slots(self) -> None:
+        port = self.dut.u_nic.g_port[0].port_i
+        data = bytearray()
+        while True:
+            await FallingEdge(self.dut.clk)
+            if int(port.host_tx_tvalid.value) and int(port.host_tx_tready.value):
+                n = int(port.host_tx_tkeep.value).bit_count()
+                data.extend(int(port.host_tx_tdata.value).to_bytes(8, "little")[:n])
+                if int(port.host_tx_tlast.value):
+                    self.slots.append(bytes(data))
+                    data.clear()
+
+    def wire(self, start: int) -> RxFrame:
+        # Allow a preceding cut or the following hot start in the decoder window.
+        starts, frames = decode_tx(self.tx[start - 6 : start + 34])
+        (frame,) = [f for i, f in zip(starts, frames, strict=True) if i in (8, 9)]
+        assert frame.preamble_ok
+        return frame
+
+    def check_hosts(
+        self,
+        image: golden.TableImage,
+        placed: list[golden.Event],
+        want: golden.Result,
+        commits: dict[int, list[tuple[int, bytes]]],
+    ) -> set[int]:
+        hosts = [e for e in placed if isinstance(e, golden.HostSend)]
+        cuts = set()
+        for event, slot, (start, after), expected in zip(
+            hosts, self.slots, self.host, want.host_frames, strict=True
+        ):
+            frame = self.wire(start)
+            assert slot == event.frame(image)
+            if event.cut:
+                # The model retains the full, unstamped slot. The MAC aborts
+                # before the first stamped field, with an error instead of FCS.
+                assert frame.error and not fcs_ok(frame.data)
+                hot = self.starts[after]
+                # Each cycle from the host start to the request sends one beat.
+                beats = hot - CUT_CYCLES - start
+                assert 1 <= beats <= 2 and frame.data == slot[: 8 * beats], frame
+                cuts.add(hot)
+                actual = golden.HostFrame(slot, True, after)
+            else:
+                assert not frame.error and fcs_ok(frame.data)
+                assert frame.data[:-4] == expected.data.ljust(60, b"\0")
+                payload = frame.data[: len(slot)]
+                commits[event.flow].append((start, payload))
+                actual = golden.HostFrame(payload, False, after)
+            assert actual == expected
+        return cuts
 
     def compare(
         self, image: golden.TableImage, placed: list[golden.Event], want: golden.Result
     ) -> None:
-        frames = [f for f in placed if isinstance(f, golden.FeedFrame)]
+        frames = []
+        lock = 3
+        changes = iter(self.locks)
+        for event in placed:
+            if isinstance(event, golden.Link):
+                lock ^= 1 << event.port
+                assert next(changes) == lock
+            elif isinstance(event, golden.OrderPort) or (
+                isinstance(event, golden.FeedFrame) and lock & (1 << image.feed.port)
+            ):
+                frames.append(event)
+        assert next(changes, None) is None
         offsets = {}
         rules = image.rules.rules
         lengths = [0] * PARAMS["FLOWS"]
@@ -252,6 +511,9 @@ class Capture:
             r.order_book_id: sum(1 << TAPS[ord(kind)].bit for kind in r.types) for r in rules
         }
         for feed, frame in zip(frames, self.probe.frames, strict=True):
+            if isinstance(feed, golden.OrderPort):
+                assert frame.lane == 0 and frame.verdict >= 0 and not frame.bad
+                continue
             assert frame.sof == feed.at and frame.lane == 0
             assert frame.verdict >= 0 and frame.bad == feed.bad
             for i, edge in enumerate(frame.blocks):
@@ -266,11 +528,29 @@ class Capture:
                 data=feed.data,
                 orders=sum(p.sof == frame.sof for p in self.probe.orders),
             )
+        # Session, link and host-fire records have no feed packet to sample.
+        isolated = [
+            r
+            for r in self.records
+            if (r.order_end and not r.msg_type)
+            or r.reason in (Reason.DISARM_LINK, Reason.DISARM_SESSION)
+        ]
+        if isolated:
+            order_rx = next(
+                (e.frame(image) for e in placed if isinstance(e, golden.OrderPort)), b""
+            )
+            COVERAGE.sample(
+                part,
+                isolated,
+                data=b"",
+                orders=len(self.starts) - len(self.probe.orders),
+                order_rx=order_rx,
+            )
         for got, expected in zip(self.records, want.records, strict=True):
             assert got == expected
         assert [r for r in self.records if not r.order_end] == want.events
-        assert not want.host_frames
-        commits: dict[int, list[bytes]] = {f.flow: [] for f in image.flows}
+        commits: dict[int, list[tuple[int, bytes]]] = {f.flow: [] for f in image.flows}
+        cuts = self.check_hosts(image, placed, want, commits)
         decisions = [r for r in self.records if r.order_end]
         # A stop can be logged ahead of an earlier message's commit. Compute
         # the slacks in decision order, then compare in log order.
@@ -281,51 +561,63 @@ class Capture:
             busy = deadline = None
             if r.reason in (*sent, Reason.BUSY, Reason.DEADLINE):
                 if previous is not None:
-                    busy = r.sof + r.fire - GO_DELAY - previous
-                deadline = poison_at(r.fire, lengths[r.flow]) - r.verdict - margin
+                    busy = r.sof + r.fire - (GO_DELAY if r.msg_type else 0) - previous
+                if r.msg_type:
+                    deadline = poison_at(r.fire, lengths[r.flow]) - r.verdict - margin
             if r.reason in sent:
-                previous = r.sof + busy_end(r.fire, lengths[r.flow], host=False)
+                previous = r.sof + busy_end(r.fire, lengths[r.flow], host=not r.msg_type)
             slacks[r] = busy, deadline
-        orders = iter(zip(self.probe.orders, self.starts, strict=True))
+        pulses = iter(self.probe.orders)
+        orders = iter(zip(self.starts, self.commits, strict=True))
         for r, decision in zip(decisions, want.decisions, strict=True):
-            frame, at, index = offsets[r.sof, r.sequence]
+            msg = None
+            if r.msg_type:
+                frame, at, index = offsets[r.sof, r.sequence]
+                msg = (r.sequence, index)
             data = None
             outcome = golden.Outcome.SUPPRESS
             if r.reason in sent:
-                pulse, start = next(orders)
-                self.probe.check(frame, pulse, r, deciding_byte(r.msg_type, at, r.confirmed))
-                # Six words of idle give the decoder sync. From the falling edge
-                # with started to the wire takes two words, three with a TX pause.
-                starts, wire = decode_tx(self.tx[start - 6 : start + 34])
-                (order,) = wire
-                assert starts in ([8], [9]), starts
-                assert order.preamble_ok and not order.error
-                assert fcs_ok(order.data) == pulse.committed == (not decision.fcs_bad)
+                start, committed = next(orders)
+                if r.msg_type:
+                    self.probe.check(
+                        frame,
+                        next(pulses),
+                        r,
+                        deciding_byte(r.msg_type, at, r.confirmed),
+                        cut_cycles=CUT_CYCLES if start in cuts else 0,
+                    )
+                order = self.wire(start)
+                assert not order.error
+                assert fcs_ok(order.data) == committed == (not decision.fcs_bad)
                 data = order.data[:-4]
-                outcome = golden.Outcome.COMMIT if pulse.committed else golden.Outcome.POISON
-                if pulse.committed:
-                    commits[r.flow].append(data)
-            assert (
-                golden.Decision((r.sequence, index), r.entry, outcome, r.reason, data, *slacks[r])
-                == decision
-            )
+                outcome = golden.Outcome.COMMIT if committed else golden.Outcome.POISON
+                if committed:
+                    commits[r.flow].append((start, data))
+            assert golden.Decision(msg, r.entry, outcome, r.reason, data, *slacks[r]) == decision
         assert next(orders, None) is None
+        assert next(pulses, None) is None
         for f in image.flows:
-            check_flow(commits[f.flow], Model(f.seq, f.ip_id, f.token))
+            check_flow(
+                [data for _, data in sorted(commits[f.flow])], Model(f.seq, f.ip_id, f.token)
+            )
 
 
 @cocotb.test(timeout_time=12, timeout_unit="ms")
 @cocotb.parametrize(name=[cocotb.Param(s, name=s) for s in CASES])
 async def feed_scenario(dut: Any, name: str) -> None:
     mode = os.environ["GOLDEN_MODE"]
-    if name == next(iter(CASES)):
-        dut._log.info("golden excluded HOST_EVENTS=%s", sorted(HOST_EVENTS))
     case = scenario(name, mode)
     if not FULL_WAITS:
         case = scale_waits(case)
     image = case.image
     for port in H_PORTS:
         getattr(dut, port).value = 0
+    # A preceding test can leave any clock high. Pin the first rising edge
+    # counted by reset. For the packed feed, count from the next host edge
+    # so the speculative go from block 25 misses the TX gearbox pause.
+    dut.clk.value = dut.rx_clk.value = 0
+    dut.host_clk.value = int(name == "synth_packed")
+    await Timer(1, unit="ps")
     feed = Feed(dut)
     bus = await start_nic_core(dut, rx_driver=feed.drive())
     for channel in (bus.master.write_if, bus.master.read_if):
@@ -333,7 +625,9 @@ async def feed_scenario(dut: Any, name: str) -> None:
     card = await bridge(golden.apply)(image, bus)
     capture = Capture(dut)
     monitor = cocotb.start_soon(capture.monitor())
-    placed = await feed.play(case.stream, card)
+    if image.preempt:
+        cocotb.start_soon(capture.capture_slots())
+    placed = await feed.play(case, card)
     monitor.cancel()
     want = golden.run(image, placed, extra_delay=pauses)
     capture.compare(image, placed, want)
@@ -346,7 +640,7 @@ async def feed_scenario(dut: Any, name: str) -> None:
         Slice(mode == "confirmed", 0), build_dir_for("top_t2t", PARAMS, tag=build_tag(mode))
     )
     commits = want.counters[Reason.COMMITTED]
-    orders = len(capture.probe.orders)
+    orders = len(capture.starts)
     dut._log.info(
         "golden %s %s synth_events=%s waits=%s orders=%d records=%d commits=%d poisons=%d",
         mode,
@@ -375,3 +669,9 @@ def test_scaled_waits_preserve_reasons(name: str, mode: str) -> None:
 def test_top_t2t_golden(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GOLDEN_MODE", mode)
     run("top_t2t", __file__, PARAMS, tag=build_tag(mode))
+    results = build_dir_for("top_t2t", PARAMS, tag=build_tag(mode)) / "results.xml"
+    tests = ET.parse(results).findall(".//testcase")
+    assert all(t.find("skipped") is None for t in tests)
+    assert [t.attrib["name"].removeprefix("feed_scenario/name=") for t in tests] == [
+        s["name"] for s in golden_scenarios.specs() if s["tier"] == "T0"
+    ]

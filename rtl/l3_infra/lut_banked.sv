@@ -1,4 +1,4 @@
-// A table in two banks: the hot path reads the live one, the host fills the other and swaps.
+// A table in two banks. The host fills the shadow bank and swaps.
 //
 // The host side runs one command at a time in its own clock: write a word of the shadow bank,
 // read a word of either bank, or swap. Its fields need only be valid in the cycle of h_go.
@@ -8,10 +8,9 @@
 // live becomes the shadow with its old contents, and the host writes a whole image before each
 // swap. Tables that must change together need one swap for all of them, not a command each, or
 // a frame could see one table's new image with another's old one.
-// The hot path owns the live bank's read port. A host read of the live bank takes a cycle in
-// which rd_en is low, and holds the command channel (swaps included) until it gets one, so the
-// hot path must leave gaps, as it does between frames. A host read of the shadow bank and every
-// host write use the shadow bank's ports, which the hot path never touches.
+// The hot path reads the live bank unless rd_shadow selects the previous image after a swap.
+// A host read of the same bank waits for a cycle without a hot read there. The caller must
+// keep writes out of the shadow bank while an order still uses it.
 // rd_data is valid exactly 1 + OUT_REG cycles after rd_en and may change in any other cycle.
 // Parameters : W (bits per word), DEPTH (words per bank), STYLE (ram_sdp's), OUT_REG (ram_sdp's)
 // Latency    : rd_data 1 + OUT_REG cycles after rd_en. For a write, h_busy reads low 4 to 5 clk
@@ -33,10 +32,11 @@ module lut_banked #(
     input  wire           clk,
     input  wire           rst,
     input  wire           rd_en,
+    input  wire           rd_shadow,
     input  wire  [AW-1:0] rd_addr,
     output logic [W-1:0]  rd_data,
     input  wire           swap_ok,   // between frames: a swap may happen in this cycle
-    output logic          live,      // the bank the hot path reads
+    output logic          live,      // the active bank
     output logic          swapped,   // one cycle: live changed
 
     // host clock: one command at a time
@@ -85,8 +85,8 @@ module lut_banked #(
     logic          read_bank;          // the bank that read went to
 
     wire  hit_live   = op == OP_READ_LIVE;
-    // the live bank's read port is the hot path's unless it is idle this cycle
-    wire  can_read   = !hit_live || !rd_en;
+    wire  hot_bank   = live ^ rd_shadow;
+    wire  can_read   = !rd_en || hit_live == rd_shadow;
     wire  issue_read = pending && (op == OP_READ_SHADOW || hit_live) && can_read;
     wire  do_write   = pending && op == OP_WRITE;
     wire  do_swap    = pending && op == OP_SWAP && swap_ok;
@@ -120,7 +120,7 @@ module lut_banked #(
         ram_sdp #(.W(W), .DEPTH(DEPTH), .STYLE(STYLE), .OUT_REG(OUT_REG)) u_ram (
             .clk(clk),
             .wr_en(do_write && !is_live), .wr_addr(addr), .wr_data(wdata),
-            .rd_en(host_rd || (rd_en && is_live)),
+            .rd_en(host_rd || (rd_en && hot_bank == 1'(b))),
             .rd_addr(host_rd ? addr : rd_addr),
             .rd_data(word[b])
         );
@@ -129,7 +129,7 @@ module lut_banked #(
     // each read's bank travels with it, so a read just before a swap still comes from its bank
     logic [LAT-1:0] rd_bank;
     always_ff @(posedge clk) begin
-        rd_bank[0] <= live;
+        rd_bank[0] <= hot_bank;
         reading[0] <= issue_read && !rst;
         for (int i = 1; i < LAT; i++) begin
             rd_bank[i] <= rd_bank[i-1];

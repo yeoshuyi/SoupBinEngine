@@ -9,7 +9,7 @@
 // price_valid and quantity_valid say whether the message's type has the field: a bound on a field
 // it lacks passes. A type that is not tapped, or a side that is not B or S, never passes. type_ok
 // apart from the rest tells a rule that does not take the message's type (no match, so no
-// trigger) from a rule that fails. Not wired into t2t_top yet: the feed trigger will use it.
+// trigger) from a rule that fails. t2t_trigger uses it.
 //
 // Parameters : none
 // Latency    : 1 cycle: pass and the *_ok outputs are those of the inputs of the cycle before

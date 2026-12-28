@@ -1,13 +1,13 @@
 // The feed trigger's receive front end: from the NIC port's trigger taps to the Order Book ID
 // for obid_cam, the rule fields of each message and the MoldUDP64 sequence events.
 //
-// The aligned stream (FCS included) goes through hdr_parse_l2l4, msg_framer and msg_head, as in
-// feed_rx; itch_trig_win places the fields on the early window, and mold_next_track follows the
-// sequence numbers. A frame is a feed packet if it is IPv4 without options (no VLAN tag, not a
-// fragment), UDP with a payload that holds the MoldUDP64 header, and the port's match table sends
-// it to the hot path (trig_class_*). Messages past the header's count, duplicates and messages
-// too short for their type's fields give nothing. Nothing here waits for the FCS verdict: the
-// trigger does.
+// The aligned stream (FCS included) goes through hdr_parse_l2l4 and msg_framer, as in
+// feed_rx. The framer marks the length ends by lane. itch_trig_win places the fields on the
+// early window. mold_next_track follows the sequence numbers. A feed packet uses IPv4
+// without options (no VLAN tag or fragmentation) and UDP with room for a MoldUDP64 header.
+// The port's match table sends it to the hot path (trig_class_*). Messages past the header's
+// count, duplicates and messages too short for their type's fields give nothing.
+// Nothing here waits for the FCS verdict. The trigger does.
 //
 // Where it differs from the card model (docs/t2t.md): the message list and the MoldUDP64 header end
 // by the UDP length, the model's by the frame's bytes; an O message is compared late (see
@@ -19,7 +19,8 @@
 // inputs. pkt_seq and pkt_ts are the packet's sequence number and the cycle the early view
 // showed its block 0, less 2 (the model's sof); a message's sequence number is pkt_seq + its
 // index. Both change the cycle after the header's beat of a feed packet, and no other frame
-// touches them.
+// touches them. ip_total_len is the IPv4 Total Length of the last parsed header: a feed packet's
+// holds while its messages are decided, long before the next frame's header.
 //
 // Parameters : none
 // Latency    : in cycles from the one in which the early view shows the block with the last byte
@@ -32,15 +33,10 @@
 //              mold_valid for a gap or duplicate at the first message is at t0 + 9 (lane 0) or
 //              t0 + 10 (lane 4), before the first ID's match.
 // Back-press.: none; every input may have gaps
-// Resources  : hdr_parse_l2l4, msg_framer, msg_head, itch_trig_win, mold_next_track (3,138 LUTs,
-//              1,401 FFs)
-// Timing     : +0.422 ns slack at 161.13 MHz out of context. in_word and in_valid are
-//              combinational from the heads and the early window.
-//              Before the framer supported four records per beat, a routed wrapper with a
-//              64-entry obid_cam behind itch_trig_rx had +0.091 ns slack (Vivado 2025.1,
-//              xcku3p-1, scripts/ooc_timing.tcl). It used 3 ns of input delay on the early
-//              window's FIFO-read signals (bytes, valid, last, n). blk, prev and shift
-//              were registered.
+// Resources  : 2,380 LUTs, 1,340 FFs (default OOC)
+// Timing     : +0.997 ns WNS at 161.13 MHz (default OOC, Vivado 2025.1, XCKU3P-1).
+//              The longest path runs from trig_rx_tdata to the framed message count.
+//              Each lane's type and length decode runs alongside the framer.
 
 `default_nettype none
 
@@ -95,6 +91,7 @@ module itch_trig_rx (
     output logic [63:0] mold_ts,
     output logic [63:0] pkt_seq,
     output logic [63:0] pkt_ts,
+    output logic [15:0] ip_total_len,
     output logic [63:0] mold_next
 );
 
@@ -130,7 +127,7 @@ module itch_trig_rx (
 
     // ------------------------------------------------------------------ messages
     logic [3:0]       r_valid;
-    logic [3:0][15:0] r_start, r_len;
+    logic [7:0]       accepted;
 
     msg_framer #(
         .HDR_SKIP(MOLD_HEADER),
@@ -140,46 +137,40 @@ module itch_trig_rx (
         .s_axis_tvalid(trig_rx_tvalid), .s_axis_tlast(trig_rx_tlast),
         .pay_valid(feed), .pay_off, .pay_len,
         .lane_msg(), .lane_off(), .lane_idx(),
-        .rec_valid(r_valid), .rec_start(r_start), .rec_len(r_len), .rec_idx(), .error()
+        .rec_valid(r_valid), .rec_start(), .rec_len(), .rec_idx(), .accepted, .error()
     );
 
-    logic [1:0]       head_valid;
-    logic [1:0][15:0] head_pos, head_len;
-    logic [1:0][7:0]  head_byte;
-
-    // Tiny messages count toward sequence numbers but cannot hold any trigger fields.
-    // Skip them before selecting two heads so they cannot crowd out a following Add.
-    logic [3:0] head_candidates;
-    for (genvar i = 0; i < 4; i++) begin : g_candidate
-        assign head_candidates[i] = r_valid[i] && r_len[i] >= 16'd4;
+    // Decode type and length at each fixed lane in parallel with the framer. A length
+    // ending in lane 7 selects lane 0 of the next valid beat, even across a gap.
+    logic [15:0] tail;
+    logic        pending;
+    always_ff @(posedge clk) begin
+        if (trig_rx_tvalid) begin
+            beat_at <= trig_rx_tlast ? '0 : beat_at + 16'd8;
+            tail    <= trig_rx_tdata[63:48];
+            pending <= !trig_rx_tlast && accepted[7];
+        end
+        if (rst) begin
+            beat_at <= '0;
+            pending <= 1'b0;
+        end
     end
 
-    msg_head u_head (
-        .clk, .rst, .s_axis_tdata(trig_rx_tdata), .s_axis_tkeep(trig_rx_tkeep),
-        .s_axis_tvalid(trig_rx_tvalid), .s_axis_tlast(trig_rx_tlast),
-        .rec_valid(head_candidates), .rec_start(r_start), .rec_len(r_len),
-        .beat_at, .head_valid, .head_pos, .head_len, .head_byte, .lost()
-    );
+    wire [7:0] head_valid = {accepted[6:0], pending} & trig_rx_tkeep & {8{trig_rx_tvalid}};
+    wire [79:0] window = {trig_rx_tdata, tail};
+    logic [7:0][15:0] head_len;
+    for (genvar i = 0; i < 8; i++) begin : g_len
+        assign head_len[i] = {window[8*i +: 8], window[8*i+8 +: 8]};
+    end
 
-    // The heads and the message count, a cycle later: the framer's length decode and the window
-    // logic don't fit in one cycle together.
-    logic [1:0]       hq_valid;
-    logic [1:0][15:0] hq_pos, hq_len;
-    logic [1:0][7:0]  hq_byte;
-    logic [15:0]      msgs;
+    // The window registers the decoded head alongside this count.
+    logic [15:0] msgs;
 
     always_ff @(posedge clk) begin
-        hq_valid <= head_valid;
-        hq_pos   <= head_pos;
-        hq_len   <= head_len;
-        hq_byte  <= head_byte;
         if (trig_rx_tvalid) begin
             msgs <= (beat_at == '0 ? 16'd0 : msgs) + 16'($countones(r_valid));
         end
-        if (rst) begin
-            hq_valid <= '0;
-            msgs     <= '0;
-        end
+        if (rst) msgs <= '0;
     end
 
     // ------------------------------------------------------------------ the MoldUDP64 header
@@ -219,13 +210,15 @@ module itch_trig_rx (
     itch_trig_win u_win (
         .clk, .rst, .early_valid(trig_early_valid), .early_bytes(trig_early_bytes),
         .early_prev(trig_early_prev), .early_blk(trig_early_blk), .early_shift(trig_early_shift),
-        .head_valid(hq_valid), .head_pos(hq_pos), .head_len(hq_len), .head_byte(hq_byte),
+        .head_valid, .beat_at, .head_len, .head_byte(trig_rx_tdata),
         .msgs, .count, .dup_msgs,
         .cam_valid, .cam_word(in_word), .cam_kind(in_kind),
         .msg_type, .msg_idx, .msg_id_blk, .msg_last_blk,
         .rec_valid, .rec_type, .rec_idx, .rec_side, .rec_quantity, .rec_price,
         .rec_has_quantity, .rec_has_price, .rec_id_blk, .rec_last_blk
     );
+
+    assign ip_total_len = ipv4.total_len;
 
     // The ID comes whole, in one cycle.
     assign in_valid = cam_valid;
@@ -236,7 +229,7 @@ module itch_trig_rx (
     // The taps come as the NIC port gives them. The verdict and the start are the trigger's to
     // use, and a frame's end shows in the streams themselves.
     wire unused_ok = &{1'b0, trig_early_last, trig_early_n, trig_fcs_valid, trig_fcs_bad,
-                       trig_sof, eth_valid, eth, ipv4_valid, ipv4, l4, 1'b0};
+                       window[79:72], trig_sof, eth_valid, eth, ipv4_valid, ipv4, l4, 1'b0};
 
 endmodule
 

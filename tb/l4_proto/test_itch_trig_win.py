@@ -1,10 +1,10 @@
-"""cocotb tests for itch_trig_win, with the early window and msg_head's heads driven directly:
+"""cocotb tests for itch_trig_win, with the early window and per-lane candidates driven directly:
 every type at every alignment on both start lanes, with and without gaps between blocks, short
 messages, messages past the count and duplicates, against the model's tapped fields.
 
 A block n of a frame with start lane 4 * s holds frame bytes 8n - 4s on. Its aligned beat j
-comes a cycle after block j + s, and a head is registered one cycle after that, with the count of
-the records framed so far.
+comes a cycle after block j + s. Drive heads with that beat and msgs through the previous beat.
+The window registers each selected head internally.
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ class Bench:
         dut.rst.value = 1
         dut.early_valid.value = dut.early_bytes.value = dut.early_prev.value = 0
         dut.early_blk.value = dut.early_shift.value = 0
-        dut.head_valid.value = dut.head_pos.value = dut.head_len.value = dut.head_byte.value = 0
+        dut.head_valid.value = dut.beat_at.value = dut.head_len.value = dut.head_byte.value = 0
         dut.msgs.value = dut.count.value = dut.dup_msgs.value = 0
         for _ in range(3):
             await FallingEdge(dut.clk)
@@ -85,11 +85,11 @@ class Bench:
         cycles += [Cycle() for _ in range(8)]
 
         def beat(j: int) -> int:
-            return arrival[j + shift] + 1 if j + shift < len(arrival) else len(cycles) - 1
+            return arrival[j + shift] + 1 if j + shift < len(arrival) else len(cycles)
 
         heads: dict[int, list[tuple[int, int, int]]] = {}
         for at, m in zip(ats, messages, strict=True):
-            heads.setdefault(beat(at // 8) + 1, []).append((at, len(m), m[0]))
+            heads.setdefault(beat(at // 8), []).append((at, len(m), m[0]))
         framed = [beat((at - 1) // 8) + 1 for at in ats]  # when msgs counts each record
 
         header = beat(7) if len(arrival) > 7 + shift else len(cycles)
@@ -108,11 +108,11 @@ class Bench:
                 dut.early_bytes.value, dut.early_blk.value = word, now.block
                 dut.early_shift.value = shift
                 self.prev = word
-            here = heads.get(c, [])[:2]
-            dut.head_valid.value = (1 << len(here)) - 1
-            dut.head_pos.value = sum(h[0] << 16 * i for i, h in enumerate(here))
-            dut.head_len.value = sum(h[1] << 16 * i for i, h in enumerate(here))
-            dut.head_byte.value = sum(h[2] << 8 * i for i, h in enumerate(here))
+            here = heads.get(c, [])
+            dut.head_valid.value = sum(1 << (at % 8) for at, _, _ in here)
+            dut.beat_at.value = here[0][0] & ~7 if here else 0
+            dut.head_len.value = sum(n << (16 * (at % 8)) for at, n, _ in here)
+            dut.head_byte.value = sum(t << (8 * (at % 8)) for at, _, t in here)
             dut.msgs.value = sum(1 for f in framed if f <= c)
             await Timer(1, unit="ns")
             self.sample(start)

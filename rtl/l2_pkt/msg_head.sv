@@ -54,7 +54,9 @@ module msg_head (
             logic rec;
             logic in_beat;
             rec          = s_axis_tvalid && rec_valid[k] && rec_len[k] != '0;
-            in_beat      = rec_start[k] < beat_at + 16'd8;
+            // The length ends in this beat, so the first byte is in lanes 1..7
+            // or in lane 0 of the next beat. Only its lane matters here.
+            in_beat      = rec_start[k][2:0] != '0;
             here[k + 1]  = rec && in_beat && s_axis_tkeep[rec_start[k][2:0]];
             later[k]     = rec && !in_beat;
             c_pos[k + 1] = rec_start[k];

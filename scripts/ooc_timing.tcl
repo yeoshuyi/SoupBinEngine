@@ -1,5 +1,6 @@
 # Out-of-context synthesis, place and route of one module, to check its timing in isolation.
-#   vivado -mode batch -source scripts/ooc_timing.tcl -tclargs <top> <out_dir> [clk_port ...]
+#   vivado -mode batch -source scripts/ooc_timing.tcl -tclargs <top> <out_dir> \
+#       [-impl explore|timing] [clk_port ...]
 # Every listed clock port gets the 161.13 MHz period. Inputs and outputs are constrained as if a
 # register sat on the other side with INPUT_DELAY / OUTPUT_DELAY of routing, against the clocks of
 # the registers each port reaches (inputs) or comes from (outputs), so paths through the ports are
@@ -9,6 +10,15 @@
 set top     [lindex $argv 0]
 set out_dir [file normalize [lindex $argv 1]]
 set clocks  [lrange $argv 2 end]
+set placement ""
+if {[lindex $clocks 0] eq "-impl"} {
+    switch -- [lindex $clocks 1] {
+        explore { set placement Explore }
+        timing  { set placement ExtraTimingOpt }
+        default { error "OOC: expected -impl explore or -impl timing" }
+    }
+    set clocks [lrange $clocks 2 end]
+}
 if {[llength $clocks] == 0} { set clocks {clk} }
 
 set root    [file normalize [file join [file dirname [info script]] ..]]
@@ -66,8 +76,17 @@ foreach name [concat $data_in $data_out] {
 if {[llength $unclocked]} { puts "OOC: ports reaching no register (untimed): [lsort $unclocked]" }
 
 opt_design
-place_design
-route_design
+if {$placement eq ""} {
+    place_design
+    route_design
+} else {
+    place_design -directive $placement
+    phys_opt_design -directive AggressiveExplore
+    route_design -directive AggressiveExplore
+    if {[get_property SLACK [get_timing_paths -max_paths 1 -setup]] < 0} {
+        phys_opt_design -directive AggressiveExplore
+    }
+}
 report_timing_summary -max_paths 10 -file [file join $out_dir timing.rpt]
 report_utilization -file [file join $out_dir utilization.rpt]
 set wns [get_property SLACK [get_timing_paths -max_paths 1 -setup]]

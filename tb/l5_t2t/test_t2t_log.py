@@ -78,6 +78,14 @@ INPUTS = (
     "log_rd_row",
     "log_rd_word",
     "now",
+    "end_feed",
+    "trig_stop",
+    "trig_stop_reason",
+    "trec_valid",
+    *(f"trec_{n}" for n in ("entry", "flow", "credit", "confirmed", "type", "obid", "seq", "sof")),
+    *(f"trec_{n}" for n in ("fire", "order_end", "verdict", "price", "quantity")),
+    *(f"ord_{n}" for n in ("confirmed", "type", "obid", "seq", "fire", "order_end")),
+    *(f"ord_{n}" for n in ("verdict", "price", "quantity")),
 )
 
 
@@ -117,8 +125,9 @@ class Bench:
         card's credits are driven too."""
         record = self.records.pop(self.now, deque([{}]))[0]
         strobes = dict.fromkeys(
-            ("rec_valid", "count_up", "bucket_take", "stop", "commit", "poison", "tx_seq_valid"), 0
-        )
+            ("rec_valid", "count_up", "bucket_take", "stop", "commit", "poison", "tx_seq_valid",
+             "trig_stop", "trec_valid", "end_feed"), 0
+        )  # fmt: skip
         packed = sum(c << 8 * e for e, c in enumerate(self.card_credits))
         self.drive(**{**strobes, "now": self.now, "credits": packed, **record, **values})
         await FallingEdge(self.dut.clk)
@@ -402,6 +411,131 @@ async def reports_that_overflow_the_queue_count_as_log_drops(dut: Any) -> None:
     assert counts >> 32 * Reason.KILL & 0xFFFFFFFF == sent
     assert counts >> 32 * Reason.LOG_DROP & 0xFFFFFFFF == sent - queue
     assert bench.head() == sent + 3 + queue
+
+
+def message(rng: random.Random, reason: Reason, sof: int) -> LogRecord:
+    """A record of a feed message's trigger, every field its own."""
+    return LogRecord(
+        reason, rng.randrange(ENTRIES), rng.randrange(16), rng.random() < 0.5,
+        rng.choice(b"AECDP"), rng.getrandbits(32), rng.getrandbits(64), sof,
+        rng.getrandbits(14), rng.getrandbits(15), rng.getrandbits(14),
+        rng.getrandbits(31) - (1 << 30), rng.getrandbits(64), 0, rng.randrange(256),
+    )  # fmt: skip
+
+
+def fields(prefix: str, r: LogRecord) -> dict[str, int]:
+    """The record's message fields, as t2t_trig_record gives them (trec_* or ord_*)."""
+    out = {
+        "confirmed": int(r.confirmed), "type": r.msg_type, "obid": r.order_book_id,
+        "seq": r.sequence, "fire": r.fire, "order_end": r.order_end, "verdict": r.verdict,
+        "price": r.price & 0xFFFFFFFF, "quantity": r.quantity,
+    }  # fmt: skip
+    return {f"{prefix}_{name}": value for name, value in out.items()}
+
+
+def trec(r: LogRecord) -> dict[str, int]:
+    return {
+        "trec_valid": 1, "trec_entry": r.entry, "trec_flow": r.flow, "trec_credit": r.credit,
+        "trec_sof": r.sof, **fields("trec", r),
+    }  # fmt: skip
+
+
+def trig(r: LogRecord) -> dict[str, int]:
+    return {"trig_stop": 1, "trig_stop_reason": r.reason}
+
+
+def expect(bench: Bench, *records: LogRecord) -> None:
+    """The model counts and logs them, in this order."""
+    for r in records:
+        bench.model._count(r.reason)
+        bench.model._log(r)
+
+
+def feed_end(bench: Bench, r: LogRecord) -> dict[str, int]:
+    """The commit of a trigger's order with r's fields; ord_* hold them in its cycle."""
+    bench.card_credits[r.entry] = r.credit
+    return {
+        "commit": 1, "end_feed": 1, "end_reason": r.reason, "end_entry": r.entry,
+        "end_flow": r.flow, "end_sof": r.sof, **fields("ord", r),
+    }  # fmt: skip
+
+
+@cocotb.test()
+async def a_triggers_records_keep_their_place_and_carry_the_message(dut: Any) -> None:
+    bench = Bench(dut, seed=3)
+    await bench.start()
+    rng = bench.rng
+
+    # its fields a few cycles after the stop, a commit between: the stop was first
+    stopped = message(rng, Reason.BUSY, 100)
+    order = message(rng, Reason.COMMITTED, 90)
+    expect(bench, stopped, order)
+    await bench.step(**trig(stopped))
+    await bench.step(**feed_end(bench, order))
+    await bench.idle(3)
+    assert bench.head() == 0, "the commit waits for the stop's record"
+    await bench.step(**trec(stopped))
+    await bench.idle(20)
+    await bench.check()
+
+    # in one cycle with a commit: a line gate's stop after it, another gate's before it
+    for reason in (Reason.BUSY, Reason.DEADLINE, Reason.RULE_MISS, Reason.NO_CREDIT, Reason.KILL):
+        stopped = message(rng, reason, 200)
+        order = message(rng, Reason.COMMITTED, 190)
+        first, second = (stopped, order) if reason in (Reason.KILL, Reason.NO_CREDIT) else (
+            order, stopped)  # fmt: skip
+        expect(bench, first, second)
+        await bench.step(**trig(stopped), **feed_end(bench, order))
+        await bench.step(**trec(stopped))
+        await bench.idle(20)
+        await bench.check()
+
+    # a host fire's stop behind a waiting one, then a host order's end: none of its fields
+    stopped = message(rng, Reason.NO_CREDIT, 300)
+    expect(bench, stopped)
+    await bench.step(**trig(stopped))
+    host = bench.stop(Reason.KILL)
+    await bench.step(**host)
+    await bench.idle(5)
+    await bench.step(**trec(stopped))
+    await bench.idle(20)
+    await bench.check()
+    await bench.step(**bench.end(Reason.COMMITTED, bench.order(), 7), tx_seq_valid=1, tx_seq=7)
+    await bench.idle(20)
+    await bench.check()
+
+
+@cocotb.test()
+async def a_disarm_passes_a_waiting_stop_and_a_lost_stop_takes_its_record(dut: Any) -> None:
+    bench = Bench(dut, seed=4)
+    await bench.start()
+    rng, queue = bench.rng, int(dut.Q.value)
+    disarm = {"rec_valid": 1, "rec_reason": Reason.WATCHDOG, "count_up": 1 << Reason.WATCHDOG}
+    watchdog = LogRecord(Reason.WATCHDOG, 0, 0, False, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+    # disarm records without a gap fill the queue with stops; the last two find no place
+    stops = [message(rng, Reason.NO_CREDIT, 100 + i) for i in range(queue + 2)]
+    for r in stops:
+        expect(bench, watchdog)
+        await bench.step(**disarm, **trig(r))
+        expect(bench, watchdog)
+        await bench.step(**disarm, **trec(r))
+    for r in stops[:queue]:
+        expect(bench, r)
+    bench.model.counts[Reason.NO_CREDIT] += 2
+    bench.model.counts[Reason.LOG_DROP] += 2
+    await bench.idle(30)
+    await bench.check()
+
+    # a stop after that has its own record
+    stopped = message(rng, Reason.BUSY, 400)
+    expect(bench, watchdog, stopped)
+    await bench.step(**trig(stopped))
+    await bench.step(**disarm)
+    await bench.idle(4)
+    await bench.step(**trec(stopped))
+    await bench.idle(20)
+    await bench.check()
 
 
 @pytest.mark.parametrize("parameters", [{"N": ENTRIES, "SLOTS": LOG_SIZE}])

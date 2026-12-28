@@ -49,10 +49,11 @@ from sw.hal.t2t import (
 
 BYTES_PER_CYCLE = 8
 # from the beat with the Order Book ID's last byte to a speculative fire: FIFO write, synchroniser,
-# match register
-FIRE_DELAY = 3
+# CAM match and registered go. Host fire records still date the decision itself.
+GO_DELAY = 1
+FIRE_DELAY = 3 + GO_DELAY
 # from the beat with the last rule byte to a confirmed fire: one more, for the rules' compare
-CONFIRMED_DELAY = 4
+CONFIRMED_DELAY = 4 + GO_DELAY
 TX_START = 1  # from fire to the preamble block in the transmitted word
 PORT_REPORT = 2  # from the emitter's last beat to the order port's report that the MAC took it
 PREAMBLE = 8
@@ -60,6 +61,7 @@ PREAMBLE = 8
 # verdict: the clock crossing, the deframer's register, the check's two and the poison's own, over
 # both start lanes
 VERDICT_DELAY = 7
+SWAP_ARM = 6  # cycles from the bank write strobe until all tables hold the swap
 FCS = 4
 UDP_PAYLOAD_AT = 14 + 20 + 8  # IPv4 without options
 TCP_AT = 14 + 20  # the TCP header, after an IPv4 header without options
@@ -112,14 +114,14 @@ def poison_at(fire: int, length: int) -> int:
 def hot_tx_end(fire: int, length: int, host: bool) -> int:
     """The cycle in which the card learns how an order fired at `fire` ended: the order port
     reports the emitter's last beat taken two cycles after it, on a quiet line with no gearbox
-    pause. The emitter starts in the fire's cycle for a trigger and a cycle later for a host
-    fire, whose go is registered."""
+    pause. Both starts are registered. A feed record dates the start, a host record the
+    decision one cycle earlier."""
     return poison_at(fire, length) + int(host) + PORT_REPORT
 
 
 def busy_end(fire: int, length: int, host: bool) -> int:
     """The last cycle that is BUSY after an order fired at `fire`. The commit or poison lands at
-    hot_tx_end (E), and the risk gate, which answers from registers, shows it from E + 2: a fire
+    hot_tx_end (E), and the risk gate, which answers from registers, shows it from E + 2. A decision
     in E + 1 would still see the credit and the outstanding count from before it."""
     return hot_tx_end(fire, length, host) + 1
 
@@ -256,6 +258,7 @@ class MockT2t:
         self._stored = {a: r.reset for a, r in self._regs.items()}
         self.banks = [self._empty(), self._empty()]
         self.active = 0
+        self.swap_ready: int | None = None
         self.credits = [0] * TABLE_ROWS[Table.CAM]
         self.counts = [0] * COUNTERS
         self.log: list[list[int]] = [[0] * ROW_WORDS[Table.LOG] for _ in range(LOG_SIZE)]
@@ -266,6 +269,7 @@ class MockT2t:
         self.observer: Callable[[LogRecord, int | None], None] | None = None
         self.mold_next = 0  # 0: take the first sequence number seen
         self.busy_until = -1  # the last card cycle that is BUSY for the last hot frame
+        self.decisions: set[int] = set()  # card cycles in which the feed trigger decides
         self.cursor = 0  # the table port's cursor, laid out as tbl_addr
         self.range_error = False
         self.killed = False
@@ -273,6 +277,7 @@ class MockT2t:
         self.expired = False
         self.locked = list(link())
         self.buckets = [Bucket() for _ in range(MAX_FLOWS)]
+        self.last_take: tuple[int, int] | None = None  # flow and decision cycle
         self.poisons = Bucket()
         self.poison_limited = False
         self.outstanding = [0] * MAX_FLOWS
@@ -326,7 +331,18 @@ class MockT2t:
         }
         return live[reg.name]() if reg.name in live else self._stored[offset]
 
-    def write32(self, offset: int, value: int) -> None:
+    def advance_swap(self, now: int, *, feed_open: bool) -> None:
+        """Apply a posted swap at the end of the first free cycle once all tables are ready.
+
+        A cycle-driven caller supplies the feed window (early block 6 through tlast + 3)
+        and holds later host accesses until completion. Any earlier host go precedes arming.
+        """
+        if self.swap_ready is not None and now >= self.swap_ready and not feed_open:
+            self.active ^= 1
+            self.swap_ready = None
+
+    def write32(self, offset: int, value: int, *, wait_for_swap: bool = True) -> None:
+        """Blocking bus access, or a strobe followed by advance_swap for a clocked caller."""
         reg = self._regs.get(offset)
         if reg is None:
             raise BusError(f"t2t offset {offset:#x}: SLVERR")
@@ -344,7 +360,9 @@ class MockT2t:
         if any(f.access is Access.RW for f in reg.fields):
             self._stored[offset] = word
         if reg.name == "bank" and value & 1:
-            self.active ^= 1
+            self.swap_ready = now + SWAP_ARM
+            if wait_for_swap:
+                self.advance_swap(self.swap_ready, feed_open=False)
         elif reg.name == "tbl_addr":  # the strobe loads the cursor
             self.cursor = value & 0x373FFFF  # tbl_addr's fields only
         elif reg.name == "tbl_status" and value & 1:
@@ -553,20 +571,26 @@ class MockT2t:
         now = self._now()
         if entry >= TABLE_ROWS[Table.CAM]:
             return
+        # the card takes one order a cycle: a fire written as the trigger decides waits for it
+        self.decisions = {c for c in self.decisions if c >= now}
+        while now in self.decisions:
+            now += 1
         cam = CamEntry.from_words(self.banks[self.active][Table.CAM][entry])
         self._attempt(entry, cam, 0, Order(sof=now, feed=False, valid=cam.valid))
 
     def _attempt(self, entry: int, cam: CamEntry, fire: int, order: Order) -> None:
-        """The gates, then the send, for entry at cycle order.sof + fire."""
+        """Check gates at decision. A feed record dates the registered go, even on a stop."""
         bank = self.banks[self.active]
         header = bank[Table.HEADERS][cam.flow] if cam.flow < self.flows else [0] * 13
         length = header[12]
         end = order_end(fire, length)
         sof = order.sof
-        now = sof + fire
-        # The card works the risk gates out the cycle before fire, from registers, so they see
+        now = sof + fire - (GO_DELAY if order.feed else 0)
+        if order.feed:
+            self.decisions.add(now)
+        # The registered gates are evaluated a cycle before the decision. They see
         # that cycle's state, without a commit or poison landing in it; the line's gates (rules,
-        # busy, deadline) are checked at fire.
+        # busy, deadline) are checked at decision.
         self._catch_up(now - 1, before=True)
 
         def outcome(reason: Reason, tcp_seq: int = 0, sent: int | None = None) -> None:
@@ -593,6 +617,8 @@ class MockT2t:
             Reason.OUTSTANDING: lambda: bool(max_out) and self.outstanding[cam.flow] >= max_out,
             Reason.BUCKET: lambda: (
                 bool(bucket_period)
+                # The gate samples last cycle's tokens before that cycle's take.
+                and self.last_take != (cam.flow, now - 1)
                 and bucket.refill(now - 1, bucket_period, self._field("limits", "bucket_burst"))
                 == 0
             ),
@@ -617,7 +643,7 @@ class MockT2t:
             if stops[gate]():
                 if gate is Reason.POISON_RATE:
                     self.poison_limited = True
-                # an end before the fire's cycle is logged already, ahead of this stop
+                # an end before the decision is logged already, ahead of this stop
                 self._last_beats(now - 1)
                 return outcome(gate)
         template = unpack_bytes(bank[Table.TEMPLATES][cam.slot])
@@ -629,6 +655,8 @@ class MockT2t:
         ended = sof + hot_tx_end(fire, length, host=not order.feed)
         self.busy_until = sof + busy_end(fire, length, host=not order.feed)
         bucket.take(bucket_period)
+        if bucket_period:
+            self.last_take = cam.flow, now
 
         def commit() -> None:
             # Never below 0: a disarm in an earlier or the same cycle wins, as on the card.

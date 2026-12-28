@@ -60,6 +60,7 @@ class Port:
         for name in ("tpl_rd_en", "tpl_rd_addr", "hdr_sel"):
             getattr(dut, name).value = 0
         dut.log_rd_data.value = 0
+        dut.emit_shadow.value = 0
         dut.swap_ok.value = 1
         dut.rst.value = 1
         await ClockCycles(dut.clk, 3)
@@ -263,6 +264,29 @@ def row_of(words: list[int]) -> int:
 
 def masks_of(rules: list[list[int]]) -> int:
     return sum((w[0] & 0x1F | (w[0] >> 8 & 3) << 5) << 7 * i for i, w in enumerate(rules))
+
+
+@cocotb.test()
+async def a_shadow_write_waits_for_the_order_using_that_bank(dut: Any) -> None:
+    port = Port(dut)
+    await port.start()
+    for table in (Table.HEADERS, Table.TEMPLATES):
+        await port.address(table, 0, 0)
+        await port.write(123)
+        dut.emit_shadow.value = 1
+        dut.tbl_wdata.value = 456
+        await port.strobe("tbl_wdata_wr")
+        # The port holds the write even between reads of a stalled order.
+        await ClockCycles(dut.clk, 30, rising=False)
+        assert int(dut.busy.value)
+        dut.tpl_rd_en.value = 1
+        await FallingEdge(dut.clk)
+        source = dut.hdr_head if table == Table.HEADERS else dut.tpl_rd_data
+        assert int(source.value) & 0xFFFFFFFF == 123
+        dut.tpl_rd_en.value = dut.emit_shadow.value = 0
+        port.model.write32(offset("tbl_wdata"), 456)
+        await port.idle()
+        assert await port.read() == 456
 
 
 @cocotb.test()

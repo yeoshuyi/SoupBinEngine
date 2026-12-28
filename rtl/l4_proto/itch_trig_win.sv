@@ -6,8 +6,9 @@
 // fields of that type; anything else is no trigger. The packet's first message is armed from the
 // early window itself, at its fixed place (length at frame byte 62, type at 64: IPv4 without
 // options, UDP, MoldUDP64), because the aligned stream is too late for it. The others are armed
-// from msg_head's heads, registered. A message is taken only if it is in the packet (msgs, the
-// records msg_framer has accepted, and the header's count) and is not a duplicate (dup_msgs).
+// from the aligned type lanes, registered after the framer selects them. A message must be
+// in the packet (msgs, the records msg_framer has accepted, and the header's count) and must
+// not be a duplicate (dup_msgs).
 //
 // Positions count from the first byte of the early view's block 0, so a lane-4 frame's bytes sit 4
 // further on. A field (at most 8 bytes) is picked whole from the block holding its last byte and
@@ -16,7 +17,6 @@
 //
 // One message is held at a time. The next head cannot come before the held one is done: it is
 // registered after the block with its own type byte, which follows the held message's last byte.
-// Parameters : none
 // Latency    : from the cycle the early view shows the block with the field's last byte, for a
 //              head that is registered by then:
 //                cam_valid  0 cycles
@@ -52,13 +52,13 @@ module itch_trig_win
     input  wire  [11:0]      early_blk,
     input  wire              early_shift,
 
-    // msg_head's heads, registered
-    input  wire  [1:0]       head_valid,
-    input  wire  [1:0][15:0] head_pos,   // the type byte's frame offset
-    input  wire  [1:0][15:0] head_len,
-    input  wire  [1:0][7:0]  head_byte,
+    // Candidate type bytes by lane, qualified by the framer's length completions
+    input  wire  [7:0]       head_valid,
+    input  wire  [15:0]      beat_at,
+    input  wire  [7:0][15:0] head_len,
+    input  wire  [7:0][7:0]  head_byte,
 
-    input  wire  [15:0]      msgs,       // records framed in this packet, with the heads
+    input  wire  [15:0]      msgs,       // records framed through the previous beat
     input  wire  [15:0]      count,      // the MoldUDP64 header's
     input  wire  [15:0]      dup_msgs,   // the first messages that are duplicates
 
@@ -126,7 +126,10 @@ module itch_trig_win
 
     // Whether a message of this kind and length is worth taking up.
     function automatic logic wanted(input logic [5:0] k, input logic [15:0] len);
-        return k != '0 && len > 16'(k[K_O] ? ID_END_O : last_end(k));
+        // Compare the fixed lengths in parallel with the type decode.
+        return (k[K_O] && len > 16'(ID_END_O)) || (k[K_D] && len > 16'(SIDE_END))
+            || (k[K_E] && len > 16'(QTY_END)) || (k[K_C] && len > 16'(PRICE_END_C))
+            || ((k[K_A] || k[K_P]) && len > 16'(PRICE_END));
     endfunction
 
     function automatic logic [63:0] bswap(input logic [63:0] x);
@@ -158,56 +161,65 @@ module itch_trig_win
     wire [15:0]  first_len = {first_win[8*len_i +: 8], first_win[8*(len_i + 4'd1) +: 8]};
     wire [7:0]   first_type = first_win[8*(len_i + 4'd2) +: 8];
 
-    logic       first_q;
-    logic [7:0] first_byte;
-
-    always_ff @(posedge clk) begin
-        first_q <= early_valid && early_blk == 12'd8
-                && wanted(kind_of(first_type), first_len);
-        first_byte <= first_type;
-        if (rst) first_q <= 1'b0;
-    end
-
     // ------------------------------------------------------------------ the message held
     typedef struct packed {
         logic [15:0] pos;
         logic [7:0]  typ;
         logic [5:0]  kind;
         logic        shift;
-        logic [15:0] num;    // its index in the packet, plus 1
+        logic [6:0]  id_at;  // ID's last byte relative to the aligned beat's start
     } msg_t;
 
-    // Two heads in a beat leave at most the later one wanted, and a wanted message is the last
-    // record framed: no other length fits in the beat after it. A head of record 1 is the first
-    // message, already armed.
-    logic [1:0] head_ok;
-    for (genvar i = 0; i < 2; i++) begin : g_head
-        assign head_ok[i] = head_valid[i] && wanted(kind_of(head_byte[i]), head_len[i])
-                         && msgs != 16'd1;
+    function automatic msg_t decode(input logic [15:0] pos, input logic [7:0] typ,
+                                    input logic shift);
+        msg_t m;
+        m.pos   = pos;
+        m.typ   = typ;
+        m.kind  = kind_of(typ);
+        m.shift = shift;
+        m.id_at = 7'(pos[2:0]) + id_end(m.kind) + (shift ? 7'd4 : 7'd0);
+        return m;
+    endfunction
+
+    wire first_ok = early_valid && early_blk == 12'd8 && wanted(kind_of(first_type), first_len);
+    wire msg_t first = decode(16'd64, first_type, early_shift);
+
+    // A wanted message is the last record framed in its beat: even the shortest spans more
+    // than a beat. Skip the fixed first position without waiting for the new message count.
+    msg_t head [8];
+    logic [7:0] head_ok;
+    for (genvar i = 0; i < 8; i++) begin : g_head
+        assign head[i] = decode({beat_at[15:3], 3'(i)}, head_byte[i], shift_q);
+        assign head_ok[i] = head_valid[i] && (i != 0 || beat_at != 16'd64)
+                         && wanted(head[i].kind, head_len[i]);
     end
 
-    msg_t fresh, held, cur;
-    logic is_fresh;
-    logic want_id, want_rec;  // of the held message, still to give
-
+    // At most one type qualifies. Only the one-hot mask waits for framing.
+    msg_t selected;
     always_comb begin
-        is_fresh    = first_q || head_ok != '0;
-        fresh.pos   = head_ok[1] ? head_pos[1] : head_pos[0];
-        fresh.typ   = head_ok[1] ? head_byte[1] : head_byte[0];
-        fresh.num   = msgs;
-        fresh.shift = shift_q;
-        if (first_q) begin
-            fresh.pos = 16'd64;
-            fresh.typ = first_byte;
-            fresh.num = 16'd1;
+        selected = '0;
+        for (int i = 0; i < 8; i++) begin
+            if (head_ok[i]) selected |= head[i];
         end
-        fresh.kind = kind_of(fresh.typ);
-        cur        = is_fresh ? fresh : held;
     end
 
+    msg_t cur;
+    logic is_fresh;
+    // Keep the selected message in place until the next one so even a late ID uses
+    // a registered select between the aligned beat and the CAM.
+    always_ff @(posedge clk) begin
+        is_fresh <= first_ok || |head_ok;
+        if (first_ok || |head_ok) cur <= first_ok ? first : selected;
+        if (rst) is_fresh <= 1'b0;
+    end
+
+    // msgs advances with the head register. The early first message can precede it.
+    logic [15:0] held_num;
+    wire [15:0] num = is_fresh ? (cur.pos == 16'd64 ? 16'd1 : msgs) : held_num;
+    logic want_id, want_rec;
     wire id_pending  = is_fresh || want_id;
-    wire rec_pending = is_fresh ? !fresh.kind[K_O] : want_rec;
-    wire ok          = msgs != '0 && cur.num <= count && cur.num > dup_msgs;
+    wire rec_pending = is_fresh ? !cur.kind[K_O] : want_rec;
+    wire ok          = msgs != '0 && num <= count && num > dup_msgs;
 
     // ------------------------------------------------------------------ where each field is
     typedef struct packed {
@@ -217,12 +229,14 @@ module itch_trig_win
         logic [11:0] blk;    // the block with its last byte
     } field_t;
 
-    function automatic field_t pick(input logic [6:0] last);
-        logic [6:0]   at;
+    function automatic logic [6:0] field_at(input logic [6:0] last);
+        return 7'(cur.pos[2:0]) + last + (cur.shift ? 7'd4 : 7'd0);
+    endfunction
+
+    function automatic field_t pick(input logic [6:0] at);
         logic [11:0]  delta, rel, rel_h;
         logic         due, age1, age2;
         logic [127:0] win;
-        at    = 7'(cur.pos[2:0]) + last + (cur.shift ? 7'd4 : 7'd0);
         delta = 12'(at[6:3]);
         rel   = early_blk - cur.pos[14:3];
         rel_h = lb - cur.pos[14:3];
@@ -240,11 +254,11 @@ module itch_trig_win
     field_t id, side, qty, price, last;
 
     always_comb begin
-        id    = pick(id_end(cur.kind));
-        side  = pick(SIDE_END);
-        qty   = pick(cur.kind[K_A] ? QTY_END_A : QTY_END);
-        price = pick(cur.kind[K_C] ? PRICE_END_C : PRICE_END);
-        last  = pick(last_end(cur.kind));
+        id    = pick(cur.id_at);
+        side  = pick(field_at(SIDE_END));
+        qty   = pick(field_at(cur.kind[K_A] ? QTY_END_A : QTY_END));
+        price = pick(field_at(cur.kind[K_C] ? PRICE_END_C : PRICE_END));
+        last  = pick(field_at(last_end(cur.kind)));
     end
 
     wire has_qty   = !cur.kind[K_D];
@@ -254,7 +268,7 @@ module itch_trig_win
     assign cam_word     = id.value[31:0];
     assign cam_kind     = cur.kind;
     assign msg_type     = cur.typ;
-    assign msg_idx      = cur.num - 16'd1;
+    assign msg_idx      = num - 16'd1;
     assign msg_id_blk   = id.blk;
     assign msg_last_blk = last.blk;
 
@@ -277,7 +291,7 @@ module itch_trig_win
     wire [31:0] price_now = take_price ? price.value[31:0] : price_q;
 
     always_ff @(posedge clk) begin
-        if (is_fresh) held <= fresh;
+        if (is_fresh) held_num <= num;
         want_id  <= id_pending && !cam_valid;
         want_rec <= rec_pending && !emit;
         if (rec_pending) begin
@@ -311,7 +325,7 @@ module itch_trig_win
         end
     end
 
-    wire unused_ok = &{1'b0, cur.pos[15], side.value[63:8], side.blk, price.value[63:32],
+    wire unused_ok = &{1'b0, side.value[63:8], side.blk, price.value[63:32],
                        price.blk, qty.blk, id.value[63:32], id.due, last.value, last.due, 1'b0};
 
 endmodule

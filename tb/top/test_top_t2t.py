@@ -31,6 +31,7 @@ from scapy.layers.l2 import Ether
 
 from sw.hal.mock_t2t import (
     FCS,
+    FIRE_DELAY,
     PREAMBLE,
     TX_START,
     beat,
@@ -43,13 +44,19 @@ from sw.hal.regmaps.t2t import BLOCK
 from sw.hal.t2t import (
     HEADER_BYTES,
     ROW_WORDS,
+    TAPS,
     CamEntry,
     Reason,
+    Rule,
     T2t,
     Table,
     header_words,
     pack_bytes,
 )
+from sw.hal.test_mock_t2t import EXCHANGE_MAC, add
+from sw.pktio.profile import Profile, apply_port_roles
+from sw.pktio.udp import Datagram, build, multicast_mac
+from sw.proto.moldudp64 import Packet
 from tb.lib.feed_log import H_PORTS
 from tb.lib.nic_bench import start_nic_core
 from tb.runner import run
@@ -239,6 +246,11 @@ class Watch:
         first, end = self.writes[fire] + START_BLOCK_AFTER, self.ends[fire]
         return [c for c in range(first, end) if c in self.pauses]
 
+    def trigger_paused(self, order: int) -> list[int]:
+        """The pauses from a trigger's order's fire, whose beat 0 is out in that cycle, to its
+        end."""
+        return [c for c in range(self.goes[order], self.ends[order]) if c in self.pauses]
+
 
 def order_payload(filler: int) -> bytes:
     """A SoupBinTCP 'U' message with an OUCH order: 18 bytes and the filler."""
@@ -252,6 +264,7 @@ def load_order(t2t: T2t, template: bytes, entry: int = 0, slot: int = SLOT) -> N
     tail = pack_bytes(template[HEADER_BYTES:], ROW_WORDS[Table.TEMPLATES])
     t2t.write_row(Table.TEMPLATES, slot, tail)
     t2t.write_row(Table.CAM, entry, CamEntry(BOOK + entry, 0, slot).words())
+    t2t.write_row(Table.RULES, entry, Rule().words())  # for a feed message's trigger
 
 
 def arm(t2t: T2t, entries: int) -> None:
@@ -327,6 +340,77 @@ async def a_host_fire_takes_the_stated_cycles(dut: Any) -> None:
         if not paused:
             unpaused.add(length % 8)
             assert end - last == 2, f"{length} bytes: end {end - last} after the last beat"
+    assert unpaused == set(range(8)), "every length class seen without a gearbox pause"
+
+
+@cocotb.test()
+async def a_triggers_order_ends_as_the_model_times_it(dut: Any) -> None:
+    """A feed frame from the other cage: the order's hot_tx_end and BUSY, counted from the fire,
+    are the model's but for the transmit gearbox's pauses, at every length modulo 8."""
+    for name in H_PORTS:
+        getattr(dut, name).value = 0
+    bus = await start_nic_core(dut)
+    watch = Watch(dut)
+    feed_port = int(dut.FEED_PORT.value)
+    profile = Profile(feed_port=feed_port)
+    rng = random.Random(189)
+    flow = make_flow(0, rng)
+    short = len(frame(flow, order_payload(0), 0, 0, 0))
+    lengths = [*range(short, short + 8), MAX_FRAME]
+    obid_end = 14 + 20 + 8 + 20 + 2 + TAPS[ord("A")].order_book_id + 4
+    fire_at = beat(obid_end - 1) + FIRE_DELAY  # a receive gearbox pause before it adds one
+
+    async def _wait(cycles: int) -> None:
+        await ClockCycles(dut.host_clk, cycles)
+
+    wait: Callable[[int], None] = resume(_wait)
+
+    @bridge
+    def host() -> list[tuple[int, int, int]]:
+        nic = Nic(bus)
+        t2t = T2t(bus)
+        apply_port_roles(nic, profile)
+        nic.flows().set_up(0, flow)
+        nic.flows().give(0)
+        arm(t2t, 1)
+        # the frame's verdict comes late in the shortest orders' time on the line
+        t2t.regs.update("ctrl", deadline_margin=0)
+        out: list[tuple[int, int, int]] = []  # each order's length, fire and go index
+        sequence = 1
+        for length in lengths:
+            load_order(t2t, frame(flow, order_payload(length - short), 0, 0, 0))
+            t2t.swap()
+            for _ in range(10):  # until one of them has no pause, on either side
+                payload = Packet("SESSION001", sequence, (add(obid=BOOK),)).encode()
+                sequence += 1
+                datagram = Datagram(
+                    EXCHANGE_MAC, multicast_mac(profile.feed_group), profile.exchange_ip,
+                    profile.feed_group, 50000, profile.feed_udp_port, payload,
+                )  # fmt: skip
+                nic.send(1 - feed_port, [build(datagram)])
+                wait(rng.randrange(120, 160))
+                [record] = t2t.read_log()
+                assert record.reason in (Reason.COMMITTED, Reason.POISON_FCS), record
+                nic.receive(1)
+                nic.receive(feed_port)
+                if record.reason == Reason.COMMITTED:
+                    out.append((length, record.fire, len(watch.goes) - 1))
+                    if record.fire == fire_at and not watch.trigger_paused(len(watch.goes) - 1):
+                        break
+        return out
+
+    fired = await host()
+    assert len(watch.goes) == len(watch.ends) == len(watch.busy_ends)
+    unpaused = set()
+    for length, fire, i in fired:
+        assert fire in (fire_at, fire_at + 1), f"{length} bytes: fired at {fire}"
+        go, paused = watch.goes[i], watch.trigger_paused(i)
+        end = watch.ends[i] - go - len(paused)
+        assert end == hot_tx_end(0, length, host=False), f"{length} bytes: hot_tx_end at {end}"
+        free = watch.busy_ends[i] - go - len(paused)
+        assert free == busy_end(0, length, host=False), f"{length} bytes: BUSY to {free}"
+        if not paused and fire == fire_at:
+            unpaused.add(length % 8)
     assert unpaused == set(range(8)), "every length class seen without a gearbox pause"
 
 

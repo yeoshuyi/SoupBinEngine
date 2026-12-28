@@ -1,6 +1,7 @@
 // The log fields of the feed trigger's messages: the record of a stopped trigger, and those of the
 // order that was sent, held until its commit or poison (t2t_trigger).
 //
+// Here go is the trigger's take, one cycle before emitter go.
 // The decision's fields (dec_*) come with go or stop. The message's price and quantity are its
 // last fields and can follow a speculative decision: have says dec_price and dec_quantity are the
 // message's own in the decision's cycle. If not, they are taken with fill, the message's field

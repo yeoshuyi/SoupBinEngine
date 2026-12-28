@@ -6,8 +6,8 @@ trigger a 171-byte order on the TX side. The decision stages between the two are
 cycle-accurately, as registers, exactly where the RTL will have them:
 
 - low-latency MAC/PCS (eth_mac_pcs_ll): the last byte is compared from the early view in the cycle
-  it leaves the clock crossing; a match register; then the fire condition, which also drives tstart
-  (the start block is registered with fire); beat 0 one cycle later.
+  it leaves the clock crossing; a match register, then registered go driving tstart.
+  The transmit mux delivers beat 0 to the MAC one cycle later.
 - BSP MAC/PCS (bsp_eth_mac_pcs), the reference: beat 10 of the RX AXI4-Stream crosses a 2-flop
   FIFO; then the Order Book ID register, the table read, fire, the TX multiplexer and the stamper,
   each one register, before the TX MAC sees tvalid.
@@ -62,14 +62,16 @@ RESULTS_ENV = "LATENCY_RESULTS"
 # 1 % fast to 320 ppm slow; at 0.5 % slow (beyond the +-200 ppm a link allows) the clock crossing
 # occasionally holds a block for one more cycle.
 LIMITS = {
-    ("ll", True): {"wire": 20.0, "trigger": 7.0, "fabric": 16.0},
-    ("ll", False): {"wire": 21.0, "trigger": 8.0, "fabric": 17.0},
+    ("ll1", True): {"wire": 20.0, "trigger": 7.0, "fabric": 16.0},
+    ("ll1", False): {"wire": 21.0, "trigger": 8.0, "fabric": 17.0},
+    ("ll", True): {"wire": 21.0, "trigger": 8.6, "fabric": 17.0},
+    ("ll", False): {"wire": 22.0, "trigger": 9.2, "fabric": 18.0},
     ("bsp", True): {"wire": 38.0, "trigger": 25.0, "fabric": 19.1},
     ("bsp", False): {"wire": 38.0, "trigger": 25.0, "fabric": 19.1},
 }
 # Ingress frames up to this length (FCS included) get their FCS verdict before a 171-byte order's
 # last beat, so speculation is safe for them.
-ELIGIBLE_INGRESS_BYTES = 229
+ELIGIBLE_INGRESS_BYTES = 237
 
 
 @dataclass
@@ -255,13 +257,13 @@ async def ll_harness(dut: Any) -> None:
                 fired.add(frame)
                 if bytes(seen[p] for p in window) == TARGET:
                     match_at.append((frame, cycle))  # compared this cycle, registered at its end
-        # The fire condition (from the match register) drives tstart in the next cycle.
-        while match_at and match_at[0][1] < cycle:
+        # One cycle to match, one to register go with the chosen order.
+        while match_at and match_at[0][1] + 2 <= cycle:
             r.orders.append(Order(match_at.pop(0)[0]))
             tx.queue.append(r.orders[-1])
         await tx.step(cycle)
     await ClockCycles(dut.clk, 50)
-    _report(dut, feed, r, "ll", clk_ps)
+    _report(dut, feed, r, str(cocotb.plusargs["kind"]), clk_ps)
 
 
 @cocotb.test()
@@ -328,7 +330,7 @@ def _report(dut: Any, feed: Feed, r: Run, kind: str, clk_ps: int) -> None:
             "wire": out_ns - r.rx_edge_ns[feed.sof_word[f]],
             "trigger": out_ns - r.rx_edge_ns[feed.trig_word[f]],
         }
-        if kind == "ll":
+        if kind != "bsp":
             row["fabric"] = o.fabric_end_ns - r.rx_edge_ns[feed.fab_word[f]]
             verdict = r.verdict_cycle.get(f, 10**9)
             row["deadline_slack"] = o.last_beat_cycle - verdict
@@ -343,7 +345,7 @@ def _report(dut: Any, feed: Feed, r: Run, kind: str, clk_ps: int) -> None:
         vals = [row[key] / CYCLE_NS for row in rows]
         dut._log.info("%s %s: %.2f..%.2f cycles", kind, key, min(vals), max(vals))
         assert max(vals) <= limit, f"{kind} {key} latency {max(vals):.2f} > {limit} cycles"
-    if kind == "ll":
+    if kind != "bsp":
         # Slack falls by one cycle per 8 ingress bytes; the worst frame sets the limit.
         worst = min(row["deadline_slack"] + row["ingress_len"] / 8 for row in rows)
         assert 8 * worst >= ELIGIBLE_INGRESS_BYTES, f"eligible ingress shrank to {8 * worst:.0f} B"
@@ -353,10 +355,12 @@ CLOCKS = [6144, 6206 - 2, 6206 + 2, 6238]  # 1 % fast, 320 ppm fast, 320 ppm slo
 
 
 @pytest.mark.parametrize("clk_ps", CLOCKS)
-@pytest.mark.parametrize("kind", ["ll", "bsp"])
+@pytest.mark.parametrize("kind", ["ll1", "ll", "bsp"])
 def test_latency_harness(kind: str, clk_ps: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    top = "eth_mac_pcs_ll" if kind == "ll" else "bsp_eth_mac_pcs"
-    params: dict[str, object] = {} if kind == "ll" else {"DATA_W": 64}
+    top = "bsp_eth_mac_pcs" if kind == "bsp" else "eth_mac_pcs_ll"
+    params: dict[str, object] = {"DATA_W": 64} if kind == "bsp" else {}
+    if kind == "ll1":
+        params["SYNC_STAGES"] = 1
     out = build_dir_for(top, params, f"lat{clk_ps}") / "latency.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv(RESULTS_ENV, str(out))
@@ -365,6 +369,6 @@ def test_latency_harness(kind: str, clk_ps: int, monkeypatch: pytest.MonkeyPatch
         __file__,
         params,
         tag=f"lat{clk_ps}",
-        plusargs=[f"+clk_ps={clk_ps}", "+seed=1", "+count=40"],
-        test_filter=f"{kind}_harness",
+        plusargs=[f"+kind={kind}", f"+clk_ps={clk_ps}", "+seed=1", "+count=40"],
+        test_filter="bsp_harness" if kind == "bsp" else "ll_harness",
     )

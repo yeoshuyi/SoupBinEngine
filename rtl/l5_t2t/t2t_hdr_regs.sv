@@ -7,7 +7,7 @@
 // image). The host port is in this clock; h_row must be below F and h_word below 13.
 // header_ok says the flow has a row an order can use: a length above the 48 header bytes.
 // head is the sel flow's first 48 bytes as six 64-bit beats (beat k is words 2k and 2k+1), for
-// the emitter to stream; sel must be below F.
+// the emitter to stream from the bank it started on. Only head follows head_shadow.
 // The banks keep their contents through rst and live returns to bank 0, as in lut_banked: the
 // card's tables must share one reset to stay aligned.
 // Parameters : F (flows, up to 16)
@@ -39,6 +39,7 @@ module t2t_hdr_regs #(
     // the live bank
     output logic [F-1:0][31:0]  len,
     output logic [F-1:0]        header_ok,
+    input  wire                 head_shadow,
     input  wire  [FW-1:0]       sel,
     output logic [5:0][63:0]    head
 );
@@ -61,8 +62,9 @@ module t2t_hdr_regs #(
         assign header_ok[f] = len[f] > HEADER_BYTES;
     end
 
+    wire head_bank = live ^ head_shadow;
     for (genvar k = 0; k < 6; k++) begin : g_beat
-        assign head[k] = {bank[live][sel][2*k+1], bank[live][sel][2*k]};
+        assign head[k] = {bank[head_bank][sel][2*k+1], bank[head_bank][sel][2*k]};
     end
 
 endmodule

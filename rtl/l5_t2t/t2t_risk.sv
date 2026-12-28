@@ -82,6 +82,19 @@ module t2t_risk #(
     input  wire  [3:0]        flow_end_flow,
     input  wire  [63:0]       flow_end_ts,
 
+    // the feed's disarms (disarm_events' inputs): a MoldUDP64 gap or duplicate, and an Order Book
+    // State message with the entries holding its book
+    input  wire               mold_valid,
+    input  wire               mold_dup,
+    input  wire  [63:0]       mold_seq,
+    input  wire  [63:0]       mold_ts,
+    input  wire               state_valid,
+    input  wire  [N-1:0]      state_book,
+    input  wire  [7:0]        state_type,
+    input  wire  [31:0]       state_obid,
+    input  wire  [63:0]       state_seq,
+    input  wire  [63:0]       state_ts,
+
     // the fire logic
     input  wire  [5:0]        sel,
     output logic              allow,
@@ -156,14 +169,12 @@ module t2t_risk #(
         .commit_entry(8'(commit_entry)), .clr, .clr_mask, .credits, .armed
     );
 
-    // The feed's disarms (MoldUDP64 gaps and duplicates, Order Book State) have no source yet.
     disarm_events #(.N(N)) u_disarm (
         .clk, .rst, .now, .armed, .cam_valid, .cam_flow, .wd_expire(expire), .lock(block_lock),
         .disarm_ports(limits_disarm_ports), .sess_valid(flow_end_valid),
-        .sess_flow(flow_end_flow), .sess_ts(flow_end_ts), .mold_valid(1'b0), .mold_dup(1'b0),
-        .mold_seq(64'd0), .mold_ts(64'd0), .state_valid(1'b0), .state_book('0),
-        .state_type(8'd0), .state_obid(32'd0), .state_seq(64'd0), .state_ts(64'd0), .clr,
-        .clr_mask, .rec_valid, .rec_reason, .rec_entry, .rec_flow, .rec_type, .rec_obid,
+        .sess_flow(flow_end_flow), .sess_ts(flow_end_ts), .mold_valid, .mold_dup, .mold_seq,
+        .mold_ts, .state_valid, .state_book, .state_type, .state_obid, .state_seq, .state_ts,
+        .clr, .clr_mask, .rec_valid, .rec_reason, .rec_entry, .rec_flow, .rec_type, .rec_obid,
         .rec_seq, .rec_ts, .lost(rec_lost)
     );
 

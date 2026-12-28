@@ -10,7 +10,8 @@
 //   lane_off   its offset in that message (0 is the first byte, e.g. an ITCH message type);
 //   lane_idx   the record's index in the payload, from 0.
 // rec_valid[k] announces a record whose length completed in this beat (k = 0 first), with the
-// frame offset of its first message byte, its length and index. A record that runs past the
+// frame offset of its first message byte, its length and index. accepted marks the lanes
+// where those lengths end. A record that runs past the
 // payload sets error for the rest of the frame and stops framing. Earlier lanes stay marked.
 //
 // Each possible last byte of a length selects a fixed window of the input. Decode these windows
@@ -54,6 +55,7 @@ module msg_framer #(
     output logic [SLOTS-1:0][FW-1:0] rec_start,
     output logic [SLOTS-1:0][FW-1:0] rec_len,
     output logic [SLOTS-1:0][7:0]  rec_idx,
+    output logic [7:0]       accepted,
     output logic             error
 );
 
@@ -107,7 +109,6 @@ module msg_framer #(
     dist_t ends [8];
     logic [7:0] lands, over;
     logic [SLOTS-1:0][7:0] hit;  // hit[k][j]: slot k finishes its length in lane j
-    logic [7:0] accepted;
     logic overflow;
 
     always_comb begin

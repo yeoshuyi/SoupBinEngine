@@ -18,8 +18,7 @@
 // The order's length is the flow header row's (header and template). The send mode is in fire:
 // speculative fires after the Order Book ID, confirmed after the last rule field. A header length
 // above 240 bytes is cut to 240, the frame t2t_emit sends, as in t2t_fire. A host fire has no
-// ingress frame, so this gate is not for it. Not wired into t2t_top yet: the feed trigger will use
-// it.
+// ingress frame, so this gate is not for it. t2t_trigger has one for each flow.
 //
 // Parameters : FIRE_W (bits of the fire cycle; 14 covers any IPv4 Total Length)
 // Latency    : 1 cycle: late, verdict and order_end are those of the inputs of the cycle before

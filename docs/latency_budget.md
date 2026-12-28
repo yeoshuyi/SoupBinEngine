@@ -20,17 +20,17 @@ All three exclude the GTY transceiver's own latency, which is measured on hardwa
 
 ## Results (clock offsets within ±320 ppm and 1 % fast)
 
-| Boundary | Low-latency MAC/PCS | BSP MAC/PCS | Saved |
+| Boundary | Low-latency, one flop | Low-latency, two flops | BSP MAC/PCS |
 |---|---|---|---|
-| wire | 18.0–20.0 cycles (112–124 ns) | 34.0–37.9 cycles (211–235 ns) | about 16–18 cycles (≈ 105 ns) |
-| trigger | 6.0–7.0 cycles (37–43 ns) | 22.0–24.9 cycles (137–155 ns) | about 16–18 cycles |
-| fabric | 14.0–16.0 cycles (87–99 ns) | 17.0–19.0 cycles (106–118 ns) | 3 cycles, plus the MAC stages the boundary no longer hides |
+| wire | 18.0–20.0 cycles (112–124 ns) | 18.9–21.0 (118–130 ns) | 34.0–37.9 (211–235 ns) |
+| trigger | 6.0–7.0 cycles (37–43 ns) | 6.9–8.6 (43–53 ns) | 22.0–24.9 (137–155 ns) |
+| fabric | 14.0–16.0 cycles (87–99 ns) | 15.0–17.0 (93–105 ns) | 17.0–19.0 (106–118 ns) |
 
-- **At the fabric boundary the target of under 100 ns is met**, with the safe two-flop synchroniser.
-- **About 11 cycles of every wire figure are the 88 bytes up to the trigger byte arriving on the
-  line.** No design can remove those.
-- **Beyond spec, with a read clock 0.5 % slow:** the clock crossing occasionally holds a block one
-  extra cycle. The low-latency limits are 21 cycles on the wire, 8 from the trigger and 17 in the fabric.
+The one-flop synchroniser keeps fabric latency under 100 ns with registered `go`.
+About 11 cycles of the wire time cover the first 88 bytes up to the trigger.
+The TX gearbox can pause on a different cycle when the synchroniser depth changes.
+With a read clock 0.5 % slow, beyond spec, the harness caps wire, trigger and fabric
+at 21, 8 and 17 cycles with one flop, and 22, 9.2 and 18 cycles with two.
 
 ## Where the trigger-path cycles go (low-latency path)
 
@@ -38,22 +38,24 @@ All three exclude the GTY transceiver's own latency, which is measured on hardwa
 |---|---|
 | RX gearbox registers the block holding byte 80 (the reference point) | 0 |
 | Descramble (combinational) and write into the clock-crossing FIFO | 1 (receive clock) |
-| Two-flop synchroniser on the write pointer, phase dependent | 1–2 |
+| Write pointer synchroniser, phase dependent | 0–1 (one flop) or 1–2 (two flops) |
 | Compare the last byte straight from the FIFO's early view, match register | 1 |
-| Fire condition drives `tstart`; start block into the scrambler register | 1 |
+| Select the lowest hit, check gates and register `go`, flow, slot and length | 1 |
+| Registered `go` drives `tstart`; start block into the scrambler register | 1 |
 | TX gearbox register: the start block is in the transmitted word (+1 on a gearbox pause) | 1 |
 
 The order emitter (`t2t_emit`) gives the early start: it drives `tstart` and beat 0 in the cycle
-it gets `go`, without a register of its own, and holds `tstart` until the MAC starts. The fire
-condition that will drive `go` from the feed is not built yet. The host fire registers `go`, so on
-a quiet line its start block leaves 1 cycle after the fire decision (`docs/t2t.md`).
+it gets `go`, without a register of its own, and holds `tstart` until the MAC starts. The feed
+trigger registers `go` one cycle after deciding. Its log dates that `go` as fire, four cycles
+after the ID beat or five after the last rule beat in confirmed mode. The host still dates
+fire at its decision. See [trigger timing](t2t.md) for the two time bases.
 
 Compared with the BSP path, the changes are:
 - the descrambler has no register of its own;
 - there is no XGMII decode, no hold-for-FCS and no FCS-delay stages on receive;
 - no table read after the match costs a cycle: the flow and template slot come from the CAM's
   registers, and the rule row is read from distributed RAM in the same cycle (`t2t_rule_tbl`);
-- the preamble block goes out the same cycle `fire` is decided;
+- the emitter requests the preamble as soon as it presents beat 0;
 - one register stands between a transmit beat and the gearbox.
 
 ## Speculation deadline
@@ -64,8 +66,8 @@ A committed order must not leave before the ingress frame's FCS has been checked
   use it a cycle later, 7 cycles after that beat;
 - the poison decision is made on the emitter's last beat, ceil(length / 8) - 1 cycles after fire;
 - with a 171-byte order in speculative mode, for an Add Order first in its packet, ingress frames
-  of up to **224 bytes including FCS** pass the `DEADLINE` gate with `deadline_margin` 0, and up
-  to **208 bytes** with the default margin of 2. Confirmed mode fires 3 cycles later for the same
+  of up to **232 bytes including FCS** pass the `DEADLINE` gate with `deadline_margin` 0, and up
+  to **216 bytes** with the default margin of 2. Confirmed mode fires 3 cycles later for the same
   message, so its limits are 24 bytes higher.
 
 A later message in the packet fires later, so its frame may be that much longer. Every cycle
@@ -73,8 +75,8 @@ saved on the trigger path moves the emitter's last beat earlier, so it shrinks t
 8 bytes.
 
 The harness measures the boundary on its modelled pipeline, gearbox pauses included, and asserts
-that frames of up to 229 bytes get the verdict before the order's last beat is handed to the MAC.
-A registered poison needs it a cycle earlier, which takes 8 bytes off that: 221. The gate counts
+that frames of up to 237 bytes get the verdict before the order's last beat is handed to the MAC.
+A registered poison needs it a cycle earlier, which takes 8 bytes off that: 229. The gate counts
 no receive pause, so the last bytes under its margin 0 limit are not guaranteed; the default
 margin keeps clear of them (see `docs/t2t.md`).
 
@@ -89,8 +91,7 @@ Two levers are now taken, after measuring them on the board (`docs/mac.md`):
   receive pair; phase alignment completes cleanly on both cages.
 - **One-flop synchroniser** (`SYNC_STAGES = 1`): 1.0 cycle (6.2 ns) less; MTBF signed off below.
 
-The figures above are fabric only, with the two-flop synchroniser; the board measurements add
-the transceivers.
+The harness excludes the transceivers for both synchroniser depths.
 
 ## One-flop synchroniser MTBF
 

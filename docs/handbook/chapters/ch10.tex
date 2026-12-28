@@ -165,18 +165,20 @@ The tick-to-trade budget spans several modules, so \file{tb/top/test\_latency\_h
 It instantiates the real MAC and PCS on both sides, models the decision stages register by register in Python, feeds frames at the line rate, and records three spans per trigger.
 The span definitions are in the test's own docstring and in \file{docs/latency\_budget.md}: \emph{wire}, \emph{trigger} and \emph{fabric}.
 Each run repeats at four read-clock offsets against the recovered receive clock (1\,\% fast, $\pm$320 ppm, 0.5\,\% slow).
-The test asserts the measured maxima against a table of limits:
+The test checks the maxima for the one-flop (\texttt{ll1}) and two-flop (\texttt{ll}) synchronisers against these limits.
 
 \begin{lstlisting}[language=Python,caption={[Latency bounds asserted by the harness]Latency bounds that fail the build when a register is added (\file{tb/top/test\_latency\_harness.py}).},label=lst:ver-limits]
 LIMITS = {
-    ("ll", True): {"wire": 20.0, "trigger": 7.0, "fabric": 16.0},
-    ("ll", False): {"wire": 21.0, "trigger": 8.0, "fabric": 17.0},
+    ("ll1", True): {"wire": 20.0, "trigger": 7.0, "fabric": 16.0},
+    ("ll1", False): {"wire": 21.0, "trigger": 8.0, "fabric": 17.0},
+    ("ll", True): {"wire": 21.0, "trigger": 8.6, "fabric": 17.0},
+    ("ll", False): {"wire": 22.0, "trigger": 9.2, "fabric": 18.0},
     ("bsp", True): {"wire": 38.0, "trigger": 25.0, "fabric": 19.1},
     ("bsp", False): {"wire": 38.0, "trigger": 25.0, "fabric": 19.1},
 }
 # Ingress frames up to this length (FCS included) get their FCS verdict before a 171-byte order's
 # last beat, so speculation is safe for them.
-ELIGIBLE_INGRESS_BYTES = 229
+ELIGIBLE_INGRESS_BYTES = 237
 \end{lstlisting}
 
 \Cref{tab:ver-limits} restates them in time.
@@ -190,14 +192,16 @@ The harness also runs the BSP's MAC and PCS under the same traffic, so the savin
     \toprule
     MAC/PCS & Read clock & wire & trigger & fabric \\
     \midrule
-    Low-latency & within spec & 20.0 (124 ns) & 7.0 (43 ns) & 16.0 (99 ns) \\
-    Low-latency & 0.5\,\% slow & 21.0 (130 ns) & 8.0 (50 ns) & 17.0 (105 ns) \\
+    One flop & within spec & 20.0 (124 ns) & 7.0 (43 ns) & 16.0 (99 ns) \\
+    One flop & 0.5\,\% slow & 21.0 (130 ns) & 8.0 (50 ns) & 17.0 (105 ns) \\
+    Two flops & within spec & 21.0 (130 ns) & 8.6 (53 ns) & 17.0 (105 ns) \\
+    Two flops & 0.5\,\% slow & 22.0 (137 ns) & 9.2 (57 ns) & 18.0 (112 ns) \\
     BSP & either & 38.0 (236 ns) & 25.0 (155 ns) & 19.1 (119 ns) \\
     \bottomrule
   \end{tabular}
 \end{table}
 
-Beyond the limits, the harness asserts that every matching frame fires exactly once, and that the eligible ingress length of 229 bytes does not shrink.
+Beyond the limits, the harness asserts that every matching frame fires exactly once, and that the eligible ingress length of 237 bytes does not shrink.
 The helper \texttt{span()} in \file{tb/lib/stats.py} returns the (min, max) of a list of cycle counts and refuses an empty list, so a test that measured nothing fails instead of passing on an empty set.
 
 \section{Reference models}\label{sec:ver-models}
@@ -987,5 +991,6 @@ The two bring-up logs cover the bring-up design in loopback.
 Over JTAG the full NIC has run against external traffic at under 1~KB/s of host traffic (about 5~ms per 32-bit register access, \cref{ch:captures}).
 Over PCIe it has run the console for an hour (\file{docs/evidence/console\_hw\_host\_rules.log}), on an image made before the retransmit ring: the log shows register map \hex{00010001}.
 The retransmit ring and the trading block have not run on the board.
-The tick-to-trade latency on hardware is not measured, because the feed trigger is not yet in the RTL.
+The tick-to-trade latency on hardware is not measured, because the trading block has not run on
+the board.
 The simulated budget of \cref{tab:ver-limits} is therefore the only figure for it.

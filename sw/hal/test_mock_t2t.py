@@ -14,6 +14,7 @@ from sw.hal.mock_t2t import (
     CONFIRMED_DELAY,
     FCS,
     FIRE_DELAY,
+    GO_DELAY,
     PREAMBLE,
     TX_START,
     VERDICT_DELAY,
@@ -23,6 +24,7 @@ from sw.hal.mock_t2t import (
     poison_at,
 )
 from sw.hal.nic import Nic
+from sw.hal.regmaps.t2t import BLOCK
 from sw.hal.t2t import (
     HEADER_BYTES,
     MAX_FRAME,
@@ -337,6 +339,20 @@ def test_one_hot_frame_in_flight_per_flow() -> None:
     assert len(card.sent()) == 1
 
 
+def test_a_host_fire_as_the_trigger_decides_waits_a_cycle() -> None:
+    card = Card(credits=5)
+    decision = (
+        card.model.cycles + 1000 + (14 + 20 + 8 + 20 + 2 + 13 + 4 - 1) // 8 + FIRE_DELAY - GO_DELAY
+    )
+    card.feed(add(), settle=0)
+    card.model.cycles = decision
+    card.t2t.fire(0)
+    card.model.cycles += 1000
+    stopped, order = card.t2t.read_log()
+    assert (stopped.reason, stopped.sof) == (Reason.BUSY, decision + 1)
+    assert (order.reason, order.sof + order.fire) == (Reason.COMMITTED, decision + 1)
+
+
 def test_the_fcs_deadline() -> None:
     length = len(order_frame())
     fire = (14 + 20 + 8 + 20 + 2 + 13 + 4 - 1) // BYTES_PER_CYCLE + FIRE_DELAY
@@ -423,6 +439,39 @@ def test_the_shadow_bank_changes_nothing_until_the_swap() -> None:
     card.t2t.swap()
     card.feed(add(obid=OBID + 2))
     assert len(card.sent()) == 1
+
+
+@pytest.mark.parametrize("opens", [6, 7])
+def test_a_posted_swap_uses_the_first_free_cycle_after_arming(opens: int) -> None:
+    card = Card(credits=2)
+    card.load(OBID + 1, Rule(), swap=False)
+    block = card.model.t2t
+    assert block is not None
+    old = block.active
+    start = card.model.cycles
+    block.write32(BLOCK.register("bank").address(0), word("bank", swap=1), wait_for_swap=False)
+    # The write arms at +6. A frame opening then keeps the old image until it closes.
+    for cycle in range(21):
+        block.advance_swap(start + cycle, feed_open=opens <= cycle < 20)
+        assert block.active == old ^ int(cycle >= (20 if opens == 6 else 6))
+        if cycle == opens:
+            card.feed(add(obid=OBID if opens == 6 else OBID + 1))
+            assert len(card.sent()) == 1
+    card.feed(add(obid=OBID + 1))
+    assert len(card.sent()) == 1
+
+
+@pytest.mark.parametrize("gap, stop", [(1, Reason.BUSY), (2, Reason.BUCKET)])
+def test_the_gate_sees_the_last_bucket_take_two_cycles_later(gap: int, stop: Reason) -> None:
+    card = Card(credits=2)
+    card.t2t.regs.update("limits", bucket_burst=1)
+    card.t2t.regs.write("bucket_period", 100_000)
+    card.t2t.fire(0)
+    card.model.cycles += gap
+    assert card.t2t.bucket_level(0) == 0
+    card.t2t.fire(0)
+    card.model.cycles += SETTLE
+    assert [r.reason for r in card.t2t.read_log()] == [stop, Reason.COMMITTED]
 
 
 def test_the_log_ring_stops_when_full() -> None:
@@ -520,10 +569,9 @@ def load_length(card: Card, length: int) -> None:
 @pytest.mark.parametrize("late", [0, 1])
 def test_busy_ends_where_the_card_ends_it(length: int, host: bool, late: int) -> None:
     """A fire in the last BUSY cycle is stopped, and one a cycle later goes. The card's port
-    reports a host fire's order 0 or 1 cycles after order_end (tb/top/test_top_t2t.py measures
-    it) and BUSY lasts a cycle more. A trigger's order starts a cycle sooner: that case is
-    derived from the emitter's timing and not yet measured on the card."""
-    after = (1 if 1 <= length % 8 <= 4 else 0) + int(host)
+    reports the last beat two cycles after the emitter finishes. Both requesters now start
+    one cycle after the decision, so the spacing between decisions is the same."""
+    after = 2 if 1 <= length % 8 <= 4 else 1
     card = Card(credits=5)
     load_length(card, length)
     end = TX_START + (PREAMBLE + length + FCS - 1) // BYTES_PER_CYCLE  # from the fire

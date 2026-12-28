@@ -185,8 +185,8 @@ For each message of a feed frame on the feed port, the block does the following:
    A committed order also takes a token from its flow's bucket and counts as outstanding until
    the host reports it done (`T2t.report_done`). A poisoned order changes nothing (no SEQ, no
    token, no credit) except that it takes a bucket token and a poison token. The bucket token
-   goes at the decision. Everything else waits for the order's last beat, when the card knows how the
-   order ended: the credit, the outstanding count, the poison token, the counter and the log
+   goes at the decision. Everything else waits for the order's last beat, when the card knows how
+   the order ended: the credit, the outstanding count, the poison token, the counter and the log
    record. A decision then or one cycle later still sees the old credit and stops on `BUSY`.
    A disarm in the cycle of `hot_tx_end`, or before, wins: the commit leaves the
    credit at 0.
@@ -208,7 +208,7 @@ early view of the frame, and differs from the model in these cases:
 | lane-4 byte arrival | frame-relative beats | bytes in lanes 4–7 arrive one block later |
 | registered head of a later message | no wait | on lane 4 the type can be ready one cycle after the deciding byte, even in lanes 0–3 |
 | simultaneous confirmed and speculative decisions | separate cycles | speculative waits 1 cycle |
-| `flow_mode` write during a frame | mode at frame start | mode at the match |
+| `flow_mode` write during a frame | mode when the model is given the frame | mode at the match |
 | MoldUDP64 or `O` disarm | at `sof` | at the packet header or the `O` compare |
 | stopped trigger | logged at decision | logged when price and quantity arrive |
 

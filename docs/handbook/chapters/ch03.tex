@@ -768,7 +768,8 @@ The BSP RX MAC holds every word for 7 to 8 cycles (43 to 50 ns) to attach the FC
 A trigger that only needs a few bytes waits for the whole pipeline.
 The low-latency path reads bytes in the early view the cycle the block arrives.
 
-The end-to-end figures of \file{docs/latency\_\allowbreak{}budget.md}, measured with the real MAC/PCS RTL on both sides and the decision stages modelled register by register, are:
+For the MAC comparison in \cref{tab:mac-budget}, the harness models the decision stages
+register by register between the two MAC/PCS paths.
 
 \begin{table}[ht]
 \centering
@@ -788,8 +789,11 @@ fabric & 14.0--16.0 cycles (87--99 ns) & 17.0--19.0 (106--118 ns) & 3 cycles plu
 
 About 11 cycles of every wire figure are the 88 bytes up to the trigger byte arriving on the line, and no design can remove them.
 With the RTL trigger between the receive and transmit paths, a speculative Add Order
-on port~0, lane~0, takes 18 cycles (111.708 ns) on the wire with the clocks in phase
-(\cref{sec:t2t-trigger}).
+on port~0, lane~0, takes 18 cycles (111.708 ns) on the wire with the clocks in phase.
+The RX descrambler presents the first data block two cycles after the first wire word.
+The TX scrambler registers the start one cycle before the first order word in this run.
+That leaves 15 cycles (93.090 ns) in fabric. The byte-80 speculative triggers across both
+ports and lanes took 14.403--15 cycles (89.386--93.090 ns, \cref{sec:t2t-trigger}).
 
 The trigger-path cycles are given in \cref{tab:mac-trigger}.
 

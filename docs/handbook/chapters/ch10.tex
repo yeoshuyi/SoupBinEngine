@@ -209,8 +209,16 @@ The same wire boundary is measured through the full RTL in
 With a lane-0 Add Order on port~0 and the clocks in phase, the speculative path takes
 18 cycles (\qty{111.708}{ns}) from the word holding the first bit of the feed start block
 to the word holding the first bit of the order start block.
-The test writes \file{latency.json} in the simulation build directory.
-It selects the board's one-flop synchroniser explicitly.
+The same order takes 15 cycles (\qty{93.090}{ns}) in fabric.
+The test selects the board's one-flop synchroniser explicitly.
+It times every trigger from the first data block at the feed port's descrambler output
+to the edge that registers the order start block on port~0.
+For speculative IDs ending by byte 80, it checks both the 16-cycle and the
+\qty{100}{ns} limits. The largest observed span was \qty{93.090}{ns}.
+For every order it checks the depth from the deciding block, allowing for the time
+until the first transmit clock edge after the FIFO write (\cref{tab:t2t-fabric}).
+Each simulation build writes the spans and their minimum, median and maximum per mode
+to \file{latency.json}.
 The generic \module{top\_t2t} defaults to two flops because the out-of-context timing
 check omits the board's settling-time sign-off (\cref{sec:ver-mtbf}).
 

@@ -108,7 +108,9 @@ class Probe:
                 await RisingEdge(core.clk)  # TX scrambler registers the start block
                 order.start_ps = int(get_sim_time("ps"))
 
-    def check(self, frame: Frame, order: Order, record: LogRecord, last: int) -> dict[str, float]:
+    def check(
+        self, frame: Frame, order: Order, record: LogRecord, last: int, *, cut_cycles: int = 0
+    ) -> dict[str, float]:
         assert frame.sof == record.sof == order.sof
         assert order.start_ps >= 0
         index = (last + frame.lane) // 8
@@ -118,14 +120,16 @@ class Probe:
         # The deciding block's actual edge includes lane 4's four-byte shift and any
         # gearbox gaps. The FIFO pointer crosses on the first clk strictly after its
         # write. This half-open interval admits exactly one TX edge at any phase.
-        fixed = D_CONF if record.confirmed else D_SPEC
+        fixed = (D_CONF if record.confirmed else D_SPEC) + cut_cycles
         phase = depth - self.rx_ps - (fixed - 2) * CLK_PS
         assert 0 < phase <= CLK_PS, (
             f"fixed depth: {depth} ps from block {index}, expected {fixed} cycles "
             f"in phase (rx_ps={self.rx_ps}, CDC phase={phase} ps)"
         )
         if not record.confirmed and last <= 80:
-            assert span <= 16 * CLK_PS and span < 100_000, f"speculative span {span} ps"
+            # The quiet-line budget excludes the fixed cost of a verified MAC cut.
+            quiet = span - cut_cycles * CLK_PS
+            assert quiet <= 16 * CLK_PS and quiet < 100_000, f"speculative span {quiet} ps"
             self.budget_checked += 1
         assert order.committed == (record.reason == Reason.COMMITTED)
         if order.committed:

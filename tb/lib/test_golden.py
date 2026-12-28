@@ -400,6 +400,20 @@ def test_a_host_frame_is_cut_only_when_the_image_allows_it() -> None:
         golden.run(TableImage.from_dict(IMAGE), [golden.HostSend(0, cut=True)])
 
 
+def test_a_timed_cut_overlaps_rx_without_moving_the_trigger() -> None:
+    image = TableImage.from_dict({**IMAGE, "preempt": True})
+    add = frame(Packet("S", 1, (message("add", {}),)), image.feed)
+    cut = golden.HostSend(0, cut=True, at=113)
+    result = golden.run(
+        image, [cut, replace(add, at=100), golden.HostSend(0, at=200), golden.Fire(0)]
+    )
+    assert [r.sof for r in result.records] == [100, 200]
+    first, second = result.host_frames
+    assert first == golden.HostFrame(cut.frame(image), True, 0)
+    assert not second.fcs_bad and second.after == 1
+    check_orders(image, result)
+
+
 def test_a_hot_frame_missed_on_the_wire_is_caught() -> None:
     session = golden._Run(TableImage.from_dict(IMAGE))
     session.step(golden.Fire(0))

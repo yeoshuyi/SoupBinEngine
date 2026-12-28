@@ -206,6 +206,21 @@ class OrderPort:
     flow: int
     kind: Literal["rst", "fin", "end_of_session"]
 
+    def frame(self, image: TableImage) -> bytes:
+        profile = image.profile()
+        flags, payload = {
+            "rst": (RST, b""),
+            "fin": (FIN | ACK, b""),
+            "end_of_session": (PSH | ACK, soupbintcp.encode("end_of_session")),
+        }[self.kind]
+        return build_segment(
+            Segment(
+                EXCHANGE_MAC, profile.card_mac, profile.exchange_ip, profile.card_ip,
+                profile.session_ports[self.flow], profile.local_ports[self.flow],
+                image.flow(self.flow).ack, 0, flags, payload,
+            )
+        )  # fmt: skip
+
 
 @dataclass(frozen=True)
 class Done:
@@ -228,6 +243,10 @@ class HostSend:
 
     flow: int
     cut: bool = False
+    at: int | None = None  # TX may start during the following feed frame
+
+    def frame(self, image: TableImage) -> bytes:
+        return _to_exchange(image.profile(), self.flow, PSH | ACK, HOST_PAYLOAD)
 
 
 Event = FeedFrame | Wait | Fire | Kick | Kill | Link | OrderPort | Done | Arm | HostSend
@@ -325,7 +344,7 @@ class _Run:
             case Link(port, up):
                 self.card.set_lock(port, up)
             case OrderPort():
-                self.card.arrive(ORDER_PORT, self._session_end(event))
+                self.card.arrive(ORDER_PORT, event.frame(self.image))
             case Done(flow, orders):
                 self.t2t.report_done(flow, orders)
             case Arm(entry, credits):
@@ -343,27 +362,19 @@ class _Run:
             self.first_seq[self.card.cycles] = packet.sequence
         self.card.arrive(self.image.feed.port, frame.data, bad=frame.bad)
 
-    def _session_end(self, event: OrderPort) -> bytes:
-        profile = self.image.profile()
-        flags, payload = {
-            "rst": (RST, b""),
-            "fin": (FIN | ACK, b""),
-            "end_of_session": (PSH | ACK, soupbintcp.encode("end_of_session")),
-        }[event.kind]
-        return build_segment(
-            Segment(
-                EXCHANGE_MAC, profile.card_mac, profile.exchange_ip, profile.card_ip,
-                profile.session_ports[event.flow], profile.local_ports[event.flow],
-                self.image.flow(event.flow).ack, 0, flags, payload,
-            )
-        )  # fmt: skip
-
     def _host_send(self, event: HostSend) -> None:
         if event.cut and not self.image.preempt:
             raise GoldenError("a host frame can only be cut with preempt set in the image")
-        frame = _to_exchange(self.image.profile(), event.flow, PSH | ACK, HOST_PAYLOAD)
+        frame = event.frame(self.image)
         self.card.cut_host = lambda _: event.cut
+        # A cut heartbeat has no flow effect. Place it on the TX clock without
+        # moving the start of the overlapping RX frame past its first beat.
+        before = self.card.cycles
+        if event.at is not None:
+            self.card.cycles = max(before, event.at)
         self.nic.send(ORDER_PORT, [frame], tags=[FlowTag(event.flow, False)])
+        if event.cut:
+            self.card.cycles = before
         sent = self.card.wire[ORDER_PORT].pop()
         self.host.append(HostFrame(sent.data, sent.poison, len(self.hot)))
 

@@ -18,6 +18,7 @@ from cocotb.task import bridge
 from cocotb.triggers import ClockCycles, Event, FallingEdge, RisingEdge, Timer, with_timeout
 
 from sw.apps.t2tctl.image import enter_order
+from sw.hal.mock_nic import _PREAMBLE_FCS_GAP
 from sw.hal.mock_t2t import GO_DELAY, TCP_PAYLOAD_AT, busy_end, feed_packet, poison_at
 from sw.hal.t2t import TAPS, LogRecord, Reason, T2t
 from tb.lib import golden, golden_scenarios
@@ -52,6 +53,13 @@ CASES = {
 }
 BLOCKS = 32  # exactly 33 transceiver words
 PARAMS = {"SYNC_STAGES": 1, "FEED_PORT": 0, "FLOWS": 2}
+FULL_WAITS = os.environ.get("GOLDEN_FULL_WAITS") == "1"
+SHORT_PERIOD = 10_000
+# The demux selects before ready, so the later AW/W handshake also reaches axil_cdc.
+# One host_clk to launch spans 1 or 2 clk edges (10 ns / 6.206 ns). Then cdc_cmd
+# takes 3 edges (two synchronizers and dst_valid), csr_axil latches AW/W on the
+# next edge and t2t_csr registers *_wr on the last. axil_reset_answer adds none.
+WRITE_STROBE_CYCLES = (6, 7)
 
 
 def pauses(_at: int, last: int) -> int:
@@ -60,7 +68,36 @@ def pauses(_at: int, last: int) -> int:
 
 
 def build_tag(mode: str) -> str:
-    return f"golden-{mode}" + os.environ.get("GOLDEN_SYNTH_EVENTS", "")
+    tag = f"golden-{mode}" + os.environ.get("GOLDEN_SYNTH_EVENTS", "")
+    return tag + "-full" if FULL_WAITS else tag
+
+
+def scenario(name: str, mode: str) -> golden_scenarios.Scenario:
+    spec = CASES[name]
+    if "synth" in spec and "GOLDEN_SYNTH_EVENTS" in os.environ:
+        spec = dict(spec, synth=dict(spec["synth"], events=int(os.environ["GOLDEN_SYNTH_EVENTS"])))
+    case = golden_scenarios.build(spec)
+    rules = case.image.rules
+    rules = replace(rules, rules=tuple(replace(r, mode=mode) for r in rules.rules))
+    return replace(case, image=replace(case.image, rules=rules))
+
+
+def scale_waits(case: golden_scenarios.Scenario) -> golden_scenarios.Scenario:
+    """Shorten a limiter's refill period and the matching wait together."""
+    rules = case.image.rules
+    settings = rules.globals
+    if case.name == "poison_limiter":
+        period = settings.poison_period
+        settings = replace(settings, poison_period=SHORT_PERIOD)
+    elif case.name == "token_bucket":
+        period = settings.bucket_period
+        settings = replace(settings, bucket_period=SHORT_PERIOD)
+    else:
+        return case
+    image = replace(case.image, rules=replace(rules, globals=settings))
+    wait = golden.Wait(period)
+    stream = [golden.Wait(SHORT_PERIOD) if e == wait else e for e in case.stream]
+    return replace(case, image=image, stream=stream)
 
 
 def idle_words(scramble: Scrambler) -> list[int]:
@@ -126,7 +163,7 @@ class Feed:
                 assert self.sof >= cycle
                 placed.append(replace(event, at=self.sof))
                 # MockNic advances through preamble, FCS and interframe gap.
-                cycle = self.sof + (len(event.data) + 24 + 7) // 8
+                cycle = self.sof + (len(event.data) + _PREAMBLE_FCS_GAP + 7) // 8
             else:
                 strobe = await self.write(card, event)
                 assert strobe >= cycle
@@ -134,6 +171,16 @@ class Feed:
                 cycle = strobe
         await ClockCycles(self.dut.clk, golden.SETTLE)
         return placed
+
+    async def handshake(self) -> int:
+        """Timestamp the later host handshake in the same clk counter as the strobe."""
+        dut = self.dut
+        aw = w = False
+        while not (aw and w):
+            await RisingEdge(dut.host_clk)
+            aw |= bool(dut.s_axil_awvalid.value and dut.s_axil_awready.value)
+            w |= bool(dut.s_axil_wvalid.value and dut.s_axil_wready.value)
+        return int(dut.u_t2t.now.value)
 
     async def write(self, card: T2t, event: golden.Event) -> int:
         core = self.dut.u_t2t
@@ -150,9 +197,14 @@ class Feed:
             case _:
                 raise AssertionError(event)
         task = cocotb.start_soon(write)
+        handshake = await with_timeout(self.handshake(), 5, "us")
         await with_timeout(RisingEdge(signal), 5, "us")
         await FallingEdge(core.clk)
         strobe = int(core.now.value)
+        assert strobe - handshake in WRITE_STROBE_CYCLES, (
+            f"{event}: handshake={handshake} strobe={strobe} latency={strobe - handshake} "
+            f"expected {WRITE_STROBE_CYCLES} clk cycles"
+        )
         await task
         return strobe
 
@@ -266,14 +318,12 @@ class Capture:
 @cocotb.parametrize(name=[cocotb.Param(s, name=s) for s in CASES])
 async def feed_scenario(dut: Any, name: str) -> None:
     mode = os.environ["GOLDEN_MODE"]
-    spec = CASES[name]
-    if "synth" in spec and "GOLDEN_SYNTH_EVENTS" in os.environ:
-        spec = dict(spec, synth=dict(spec["synth"], events=int(os.environ["GOLDEN_SYNTH_EVENTS"])))
-    case = golden_scenarios.build(spec)
-    rules = case.image.rules
-    image = replace(
-        case.image, rules=replace(rules, rules=tuple(replace(r, mode=mode) for r in rules.rules))
-    )
+    if name == next(iter(CASES)):
+        dut._log.info("golden excluded HOST_EVENTS=%s", sorted(HOST_EVENTS))
+    case = scenario(name, mode)
+    if not FULL_WAITS:
+        case = scale_waits(case)
+    image = case.image
     for port in H_PORTS:
         getattr(dut, port).value = 0
     feed = Feed(dut)
@@ -288,7 +338,7 @@ async def feed_scenario(dut: Any, name: str) -> None:
     want = golden.run(image, placed, extra_delay=pauses)
     capture.compare(image, placed, want)
     assert await bridge(card.counters)() == want.counters
-    assert [await bridge(card.credit)(i) for i in range(len(rules.rules))] == want.credits
+    assert [await bridge(card.credit)(i) for i in range(len(image.rules.rules))] == want.credits
     assert await bridge(card.regs.read)("log_head") == min(len(want.records), card.log_records)
     if case.feed is None:
         assert await bridge(card.read_log)() == want.records
@@ -298,14 +348,27 @@ async def feed_scenario(dut: Any, name: str) -> None:
     commits = want.counters[Reason.COMMITTED]
     orders = len(capture.probe.orders)
     dut._log.info(
-        "golden %s %s orders=%d records=%d commits=%d poisons=%d",
+        "golden %s %s synth_events=%s waits=%s orders=%d records=%d commits=%d poisons=%d",
         mode,
         name,
+        os.environ.get("GOLDEN_SYNTH_EVENTS", "default"),
+        "full" if FULL_WAITS else "scaled",
         orders,
         len(capture.records),
         commits,
         orders - commits,
     )
+
+
+@pytest.mark.parametrize("name", ["token_bucket", "poison_limiter"])
+@pytest.mark.parametrize("mode", ["speculative", "confirmed"])
+def test_scaled_waits_preserve_reasons(name: str, mode: str) -> None:
+    full = scenario(name, mode)
+    scaled = scale_waits(full)
+    assert golden.Wait(SHORT_PERIOD) in scaled.stream
+    before = golden.run(full.image, full.stream, extra_delay=pauses)
+    after = golden.run(scaled.image, scaled.stream, extra_delay=pauses)
+    assert [r.reason for r in after.records] == [r.reason for r in before.records]
 
 
 @pytest.mark.parametrize("mode", ["speculative", "confirmed"])

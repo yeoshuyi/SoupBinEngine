@@ -27,6 +27,7 @@ help:
 	@echo "make test-sw       host software and tool tests (pytest sw/ tools/)"
 	@echo "make hw-scan       list JTAG cables and find the AS02MC04 (read-only)"
 	@echo "make ooc MOD=<m>   out-of-context place and route of one module at 161.13 MHz"
+	@echo "                   OOC_IMPL=explore or timing enables physical optimization"
 	@echo "make eth-ll-bit    build the bring-up bitstream (SYNC_STAGES=1|2, GT_BYPASS=1|0)"
 	@echo "make hw-eth-ll     load it over JTAG and run the PMA loopback link test (~1 min)"
 	@echo "make hw-eth-ll-latency  measure loop latency on the board (RESETS=20, ~2 min)"
@@ -77,12 +78,18 @@ hw-scan:
 
 # Clock ports of MOD, each constrained to 161.13 MHz (CLOCKS="clk rx_clk" for two).
 CLOCKS ?= clk
+# Keep strategy reports separate from the default timing figures.
+OOC_IMPL ?=
+OOC_OUT = build/ooc/$(MOD)$(if $(OOC_IMPL),/$(OOC_IMPL))
 ooc:
+ifneq ($(OOC_IMPL),$(filter explore timing,$(firstword $(OOC_IMPL))))
+	$(error OOC_IMPL must be empty, explore or timing)
+endif
 	@test -n "$(MOD)" || { echo "usage: make ooc MOD=<module> [CLOCKS=<ports>]"; exit 2; }
-	@mkdir -p build/ooc/$(MOD)
-	@cd build/ooc/$(MOD) && . $(VIVADO_SETTINGS) >/dev/null && \
+	@mkdir -p $(OOC_OUT)
+	@cd $(OOC_OUT) && . $(VIVADO_SETTINGS) >/dev/null && \
 		vivado -mode batch -nojournal -nolog -notrace -source $(CURDIR)/scripts/ooc_timing.tcl \
-		-tclargs $(MOD) . $(CLOCKS) > vivado.out 2>&1; status=$$?; \
+		-tclargs $(MOD) . $(if $(OOC_IMPL),-impl $(OOC_IMPL) )$(CLOCKS) > vivado.out 2>&1; status=$$?; \
 		grep -E '^(OOC|ERROR)' vivado.out; exit $$status
 
 # Bring-up bitstream with the low-latency MAC/PCS, one build directory per variant.

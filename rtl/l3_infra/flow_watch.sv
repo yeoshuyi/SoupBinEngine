@@ -15,13 +15,14 @@
 // (eth_rx_strip_fcs), so no FCS byte is walked as data. The FCS verdict is not waited for: a
 // damaged frame that looks like a session end disarms too, which is the safe way to be wrong.
 //
-// The input is registered first. The walk carries the next packet's start as an offset from the
-// window it will be in, so the loop around a beat is 3- and 5-bit adds; a packet that ends past
-// the window leaves a count of whole beats to skip.
+// The input is registered first. Each lane decodes its length and next offset in parallel.
+// Only the bits marking packet starts propagate along the walk. A packet that ends past the
+// window leaves a count of whole beats to skip.
 // Parameters : N (flows, 1..16)
 // Latency    : end_valid 3 cycles after the frame's last beat
 // Back-press.: none (the receive stream has none)
-// Resources  : N 96-bit compares, header fields, a 16-byte window and a 4-step walk
+// Resources  : 549 LUTs, 527 flip-flops (N = 4, default OOC flow)
+// Timing     : +2.262 ns WNS at 161.13 MHz on the XCKU3P (N = 4, default OOC flow)
 
 `default_nettype none
 
@@ -188,31 +189,41 @@ module flow_watch
     wire [4:0] lim = rel_last + 5'd1 < rel_end ? rel_last + 5'd1 : rel_end;
     wire [4:0] cap = lim < 5'd2 ? 5'd0 : lim - 5'd2 > 5'd8 ? 5'd8 : lim - 5'd2;
 
-    logic [4:0]  idx [5];   // the start relative to base; 8 or more is past the window
-    logic        far;       // a packet ends past the window: far_* is the next start
-    logic [16:0] far_skip;  // from the next window's base
+    // Each length advances at least two bytes. A lane can therefore be reached from
+    // at most three earlier starts in sequence, even with zero-length packets. The
+    // starts only move forward, so the cap can be applied after finding them.
+    logic [15:0] len [8];
+    logic [16:0] skip [8];  // next start relative to the next window (low bits give its lane)
+    logic [7:0]  starts;
+    always_comb begin
+        for (int i = 0; i < 8; i++) begin
+            len[i] = {win[i], win[i+1]};
+            skip[i] = 17'(len[i]) + 17'(i) - 17'd6;
+            starts[i] = off == 3'(i);
+            for (int j = 0; j + 2 <= i; j++) begin
+                starts[i] |= starts[j] && len[j] == 16'(i - j - 2);
+            end
+        end
+    end
+
+    logic [2:0]  next_off;
+    logic        far;
+    logic [16:0] far_skip;
     logic        z_now;
     always_comb begin
-        idx[0]   = near ? {2'b00, off} : 5'd16;
+        next_off = off;
         far      = 1'b0;
         far_skip = '0;
         z_now    = 1'b0;
-        for (int j = 0; j < 4; j++) begin
-            logic        ok;
-            logic [2:0]  at;    // a start in reach is in the window's first 8 bytes
-            logic [15:0] len;
-            at  = idx[j][2:0];
-            ok  = idx[j] < cap;  // walk gates what the result updates
-            len = {win[{1'b0, at}], win[4'(at) + 4'd1]};
-            idx[j+1] = idx[j];
-            if (ok) begin
-                z_now = z_now || win[4'(at) + 4'd2] == END_OF_SESSION;
-                if (len >= 16'd6) begin
-                    far      = 1'b1;
-                    far_skip = 17'(at) + 17'(len) - 17'd6;  // at + 2 + len, less the window's 8
-                    idx[j+1] = 5'd16;
-                end else begin
-                    idx[j+1] = idx[j] + 5'd2 + 5'(len);
+        for (int i = 0; i < 8; i++) begin
+            if (near && starts[i] && 5'(i) < cap) begin
+                z_now |= win[i+2] == END_OF_SESSION;
+                next_off = skip[i][2:0];
+                // Only one visited packet can span eight or more bytes. Shorter
+                // packets always leave the next start within one window.
+                if (len[i] >= 16'd6) begin
+                    far = 1'b1;
+                    far_skip |= skip[i];
                 end
             end
         end
@@ -231,7 +242,7 @@ module flow_watch
                 {beats, off} <= far_skip;
                 near         <= far_skip[16:3] == 14'd0;
             end else begin
-                off  <= idx[4][2:0];  // 8 to 15: in the next window
+                off  <= next_off;
                 near <= 1'b1;
             end
         end

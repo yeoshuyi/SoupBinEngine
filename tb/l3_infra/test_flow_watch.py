@@ -175,6 +175,24 @@ async def session_ends_are_the_card_models(dut: Any) -> None:
         for _ in range(rng.choice([0, 0, 1, 3])):  # back to back sometimes
             await RisingEdge(dut.clk)
             await FallingEdge(dut.clk)
+
+    # From byte 54, land at lane 0 or 1, then take three zero lengths. The fourth
+    # start needs the next beat for its type, and on lane 7 also for its length.
+    for prefix in (bytes(2), b"\x00\x01H"):
+        for size in (0, 1, 5, 6, 7, 8, 9, 10, 257):
+            # End on the fourth start or skip a packet full of false Zs first.
+            payload = prefix + bytes(6)
+            if size:
+                payload += size.to_bytes(2, "big") + b"H" + b"Z" * (size - 1)
+            s = Segment(EXCHANGE_MAC, CARD_MAC, EXCHANGE_IP, CARD_IP, 30000, 40000,
+                        1, 1, ACK, payload + b"\x00\x01Z")  # fmt: skip
+            whole = build_segment(s)
+            padded = bytearray(whole)
+            padded[16:18] = (len(whole) - 14 - 1).to_bytes(2, "big")
+            for frame in (whole, whole[:-1], bytes(padded)):
+                first, last = await send(dut, rng, frame, gaps=0.0)
+                card.arrive(frame, first)
+                lasts[first] = last
     await ClockCycles(dut.clk, 5)
     assert [(f, ts) for f, ts, _ in got] == card.ends
     assert all(at == lasts[ts] + 3 for _, ts, at in got), "3 cycles after the last beat"

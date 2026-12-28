@@ -53,8 +53,7 @@ from sw.hal.t2t import (
 from tb.l5_t2t.test_t2t_top import HeldBus, flow_table, frame
 from tb.lib import trig_feed as feed
 from tb.lib.eth import LaneStream, with_fcs
-from tb.lib.trig_feed import deciding_byte as deciding_byte
-from tb.lib.trig_feed import lane4_delay as lane4_delay
+from tb.lib.trig_feed import deciding_byte, lane4_delay
 from tb.lib.trig_feed import trigger_message as message
 from tb.runner import ROOT, run
 

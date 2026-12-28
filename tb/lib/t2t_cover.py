@@ -15,7 +15,7 @@ from cocotb_coverage.coverage import CoverCross, CoverPoint  # type: ignore[impo
 
 from sw.flow.packet import FIN, RST, parse_segment
 from sw.hal.mock_t2t import GO_DELAY, FeedMessage, busy_end, feed_packet, poison_at, tap_fields
-from sw.hal.t2t import TAPS, LogRecord, Reason
+from sw.hal.t2t import HEADER_BYTES, TAPS, LogRecord, Reason
 from sw.proto import soupbintcp
 from tb.lib.trig_feed import MARGIN, ORDER_BOOK_STATE, ORDER_LENGTHS, TYPE_MASKS, Slice
 
@@ -152,47 +152,70 @@ class Coverage:
         # A stop is often logged before the earlier order commits.
         attempts = sorted((r for r in records if r.order_end), key=_decision)
         host = next((r for r in attempts if not r.msg_type), None)
+        # BAD_TEMPLATE from the stamper occupies the line. A feed match has a
+        # valid CAM row, so only a length <= HEADER_BYTES can stop it at that
+        # gate. The single host fire can name an invalid row, so use the wire count.
+        sent_orders = {
+            r
+            for r in attempts
+            if r.reason in _SENT
+            or (
+                r.reason == Reason.BAD_TEMPLATE
+                and r.msg_type
+                and self.lengths[r.flow] > HEADER_BYTES
+            )
+        }
+        if host and host.reason == Reason.BAD_TEMPLATE and orders > len(sent_orders):
+            sent_orders.add(host)
         busy_until = None
         for r in attempts:
             reason = r.reason
-            if reason in _GATES or (not r.msg_type and reason in (Reason.COMMITTED, Reason.BUSY)):
+            sent = r in sent_orders
+            if (reason in _GATES and not sent) or (
+                not r.msg_type and reason in (Reason.COMMITTED, Reason.BUSY)
+            ):
                 source = part.mode if r.msg_type else "host"
                 x["X4"](f"{source}/{reason.name}")
             if r.msg_type:
                 at = messages[r.sequence].at
                 assert data[at] == r.msg_type and r.confirmed == part.confirmed
-                self._trigger(part, r, at, busy_until)
+                self._trigger(part, r, at, busy_until, sent)
                 if host is not None and host_at is not None:
-                    self._collision(x["X7"], r, host_at)
-            if reason in _SENT:
+                    self._collision(x["X7"], r, host_at, sent)
+            if sent:
                 busy_until = r.sof + busy_end(r.fire, self.lengths[r.flow], host=not r.msg_type)
 
-    def _trigger(self, part: Slice, r: LogRecord, at: int, busy_until: int | None) -> None:
+    def _trigger(
+        self, part: Slice, r: LogRecord, at: int, busy_until: int | None, sent: bool
+    ) -> None:
         x = self._slice(part)
         mode, lane = part.mode, f"lane{part.lane}"
-        if r.reason in _GATES:
-            return
-        pos = "first" if at == 64 else f"later{at % 8}"
-        x["X1"](mode, lane, chr(r.msg_type), pos, r.reason.name)
+        if r.reason not in _GATES:
+            pos = "first" if at == 64 else f"later{at % 8}"
+            x["X1"](mode, lane, chr(r.msg_type), pos, r.reason.name)
         # Only count a boundary if the decision reached that gate.
-        if r.reason not in (*_SENT, Reason.DEADLINE, Reason.BUSY):
+        if not sent and r.reason not in (Reason.DEADLINE, Reason.BUSY):
             return
         if busy_until is not None:
             slack = _decision(r) - busy_until
+            if slack <= 0:
+                assert r.reason == Reason.BUSY, f"BUSY slack {slack}: {r}"
             x["X3"](mode, lane, _BUSY[max(-1, min(slack, 2)) + 1])
         if r.reason != Reason.BUSY:
             slack = poison_at(r.fire, self.lengths[r.flow]) - r.verdict - self.margin
+            if slack < 0:
+                assert r.reason == Reason.DEADLINE, f"DEADLINE slack {slack}: {r}"
             x["X2"](
                 mode, lane, "first" if at == 64 else "later", _DEADLINE[max(-2, min(slack, 2)) + 2]
             )
 
     @staticmethod
-    def _collision(cross: _Cross, r: LogRecord, host_at: int) -> None:
+    def _collision(cross: _Cross, r: LogRecord, host_at: int, sent: bool) -> None:
         if host_at == r.fire - GO_DELAY:
             cross("decision")
-        elif r.reason in _SENT and host_at == r.fire:
+        elif sent and host_at == r.fire:
             cross("go")
-        elif r.reason in _SENT and r.fire < host_at <= r.order_end:
+        elif sent and r.fire < host_at <= r.order_end:
             cross("in_flight")
 
     def _silent(

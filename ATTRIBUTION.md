@@ -68,6 +68,8 @@ container image install them.
 | Project | Licence | Used for |
 |---|---|---|
 | [cocotb](https://www.cocotb.org/) | BSD-3-Clause | Every testbench |
+| [cocotb-coverage 2.0](https://github.com/mciepluc/cocotb-coverage) | BSD-2-Clause | Functional coverage of feed triggers |
+| [python-constraint 1.3.1](https://github.com/python-constraint/python-constraint) | BSD | Constraint solver used by cocotb-coverage |
 | [cocotbext-axi](https://github.com/alexforencich/cocotbext-axi) and [cocotbext-eth](https://github.com/alexforencich/cocotbext-eth), by Alex Forencich | MIT | AXI4-Lite and AXI4-Stream bus models in the testbenches |
 | [Verilator](https://www.veripool.org/verilator/) | LGPL-3.0-only or Artistic-2.0 | Lint and simulation |
 | [pytest](https://pytest.org/) and pytest-xdist | MIT | Test runner |

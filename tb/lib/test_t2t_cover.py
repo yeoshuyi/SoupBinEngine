@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import yaml
 
 from sw.hal.mock_nic import MockNic
-from sw.hal.mock_t2t import feed_packet
+from sw.hal.mock_t2t import GO_DELAY, busy_end, feed_packet, poison_at
 from sw.hal.t2t import (
     HEADER_BYTES,
     CamEntry,
@@ -129,7 +130,7 @@ def test_directed_closure(part: feed.Slice, tmp_path: Path) -> None:
     for case in feed.directed(part):
         run.drive(case)
         frames += bool(case.data or case.order_rx)
-    assert 150 <= frames <= 200
+    assert frames == (162 if part.confirmed else 200)
     run.cover.closed(part)
     hits = yaml.safe_load(run.cover.dump(part, tmp_path).read_text())
     assert {k: len(v) for k, v in hits.items()} == {
@@ -142,6 +143,60 @@ def test_directed_closure(part: feed.Slice, tmp_path: Path) -> None:
         "X7": 3,
     }
     assert all(min(cells.values()) > 0 for cells in hits.values())
+
+
+def test_last_busy_cycle_requires_busy() -> None:
+    part = feed.SLICES[0]
+    run = Run(part)
+    data = feed.frame(feed.payload(1, 1, [feed.trigger_message("A", 100)]))
+    host_at = part.fire("A", 64) - GO_DELAY - busy_end(0, feed.ORDER_LENGTHS[2], host=True)
+    run.drive(feed.Case(data, host_at=host_at))
+    host, trigger = sorted(run.records, key=lambda r: r.msg_type)
+    assert trigger.reason == Reason.BUSY
+    with pytest.raises(AssertionError, match="BUSY"):
+        run.cover.sample(
+            part, [host, replace(trigger, reason=Reason.COMMITTED)], data=data, orders=2
+        )
+
+
+def test_late_verdict_requires_deadline() -> None:
+    part = feed.SLICES[0]
+    run = Run(part)
+    data = feed.frame(feed.payload(1, 1, [feed.trigger_message("A", 100)]))
+    run.drive(feed.Case(data))
+    (trigger,) = run.records
+    assert trigger.reason == Reason.COMMITTED
+    limit = poison_at(trigger.fire, feed.ORDER_LENGTHS[0]) - feed.MARGIN
+    with pytest.raises(AssertionError, match="DEADLINE"):
+        run.cover.sample(part, [replace(trigger, verdict=limit + 1)], data=data, orders=1)
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_poisoned_template_keeps_the_line_busy(host: bool) -> None:
+    part = feed.SLICES[0]
+    run = Run(part)
+    # Mismatched ports poison the send, even when its TCP sequence is zero.
+    run.card.flow_table.flows[0].ports = 0
+    run.card.flow_table.flows[0].seq = 0
+    messages = [feed.trigger_message("A", 100)] * (1 if host else 2)
+    data = feed.frame(feed.payload(1, len(messages), messages))
+    run.drive(feed.Case(data, host_at=-1 if host else None, entry=0))
+    assert [r.reason for r in run.records] == [Reason.BUSY, Reason.BAD_TEMPLATE]
+    hits = run.cover.hits(part)
+    assert hits["X3"]["spec lane0 <=-1"] == 1
+    assert not any(hits["X4"].values())
+
+
+def test_invalid_host_row_does_not_occupy_the_line() -> None:
+    part = feed.SLICES[0]
+    run = Run(part)
+    run.t.set_credit(5, 1)  # The invalid row points at flow 0, which has a full header.
+    data = feed.frame(feed.payload(1, 1, [feed.trigger_message("A", 100)]))
+    run.drive(feed.Case(data, host_at=-1, entry=5))
+    assert [r.reason for r in run.records] == [Reason.BAD_TEMPLATE, Reason.COMMITTED]
+    hits = run.cover.hits(part)
+    assert hits["X4"]["host/BAD_TEMPLATE"] == 1
+    assert not any(hits["X3"].values())
 
 
 def test_missing_stimulus_names_the_cell() -> None:

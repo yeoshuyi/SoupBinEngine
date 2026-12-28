@@ -23,13 +23,13 @@ from cocotb.triggers import Event, FallingEdge, ReadOnly, RisingEdge, with_timeo
 from cocotb.utils import get_sim_time
 
 from sw.hal.t2t import Reason
-from tb.l5_t2t.test_t2t_top_trigger import deciding_byte, lane4_delay
 from tb.lib import golden, golden_scenarios
 from tb.lib.baser import MASK64, Block, Scrambler, bits_of, idle_block, words_of
 from tb.lib.eth import LaneStream, fcs_ok, with_fcs
 from tb.lib.fabric_probe import CLK_PS, Probe
 from tb.lib.feed_log import H_PORTS
 from tb.lib.nic_bench import start_nic_core
+from tb.lib.trig_feed import deciding_byte, lane4_delay
 from tb.runner import build_dir_for, run
 from tb.top.test_latency_harness import LIMITS, RESULTS_ENV, decode_tx
 from tb.top.test_top_flow import Model, check_flow

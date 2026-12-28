@@ -545,7 +545,6 @@ default-groups = ["dev", "sim"]
 
 [package.dev-dependencies]
 dev = [
-    { name = "cocotb-coverage" },
     { name = "mypy" },
     { name = "ruff" },
     { name = "shellcheck-py" },
@@ -553,6 +552,7 @@ dev = [
 ]
 sim = [
     { name = "cocotb" },
+    { name = "cocotb-coverage" },
     { name = "cocotbext-axi" },
     { name = "cocotbext-eth" },
     { name = "pytest" },
@@ -565,7 +565,6 @@ sim = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "cocotb-coverage", specifier = ">=2.0" },
     { name = "mypy", specifier = ">=1.13" },
     { name = "ruff", specifier = ">=0.8" },
     { name = "shellcheck-py", specifier = ">=0.10" },
@@ -573,6 +572,7 @@ dev = [
 ]
 sim = [
     { name = "cocotb", specifier = ">=2.0,<3" },
+    { name = "cocotb-coverage", specifier = ">=2.0" },
     { name = "cocotbext-axi", specifier = ">=0.1.28" },
     { name = "cocotbext-eth", specifier = ">=0.1.28" },
     { name = "pytest", specifier = ">=8" },

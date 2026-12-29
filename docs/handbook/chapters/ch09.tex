@@ -1370,9 +1370,9 @@ The runtime kicks the host executor's \qty{500}{ms} watchdog between steps. A st
 Heavy jobs on the machine were running during the one stall seen, so keep them off during a soak.
 
 The same soak with \texttt{-{}-executor card -{}-journal \textit{dir}} also proves the card against the model.
-The journal records the card's state at the start, every bus write, every frame on port~0 with its arrival cycle, and the card's log.
+The journal records the card's state at the start, every trigger and flow-table write, every frame on port~0 with its arrival cycle, and the card's log.
 At the end, \module{tools.card\_replay} feeds the same frames and writes to the model and compares every log record field for field.
-The card's log stamps each frame one cycle before the journal's tap does, and the card's fire and order-end cycles agree within two cycles, so the run uses \texttt{-{}-tolerance 2} (\file{docs/card\_replay.md}).
+The card's log stamps a frame a median of one cycle before the journal's tap does, and the card's fire and order-end cycles agree with the model's within two cycles, so the run uses \texttt{-{}-tolerance 2} (\file{docs/card\_replay.md}).
 The hour in \file{docs/evidence/console\_hw\_card\_rules.log} has 611 orders, 611 fills and 611 commits, and all 98\,892 book comparisons matched.
 The replay matched all 52\,586 log records with no mismatch, and all 32 counters were equal at the end.
 

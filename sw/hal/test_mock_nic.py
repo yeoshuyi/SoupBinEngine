@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 from sw.hal.flows import Field, FlowTag
+from sw.hal.nic import Nic
+from sw.hal.t2t import Reason, T2t
 from sw.hal.test_mock_flows import FLOW, card, frame, order
+from sw.hal.test_mock_t2t import SETTLE, Card, add
 
 FIRST, SECOND = order(b"1" * 14), order(b"2" * 14)
 
@@ -51,3 +56,22 @@ def test_only_port_0_frames_are_cut_and_only_with_preemption_on() -> None:
     nic.send(0, [sent(SECOND)])
     assert offered == [] and nic.counters(0).preemptions == 0
     assert [f.bad for port in (0, 1) for f in nic.receive(port)] == [False, False]
+
+
+def test_copy_owns_its_clock_links_flows_and_pending_commit() -> None:
+    original = Card(credits=2)
+    original.feed(add(), settle=0)
+    trial = deepcopy(original.model)
+    block = trial.t2t
+    assert block is not None and block.pending
+    trial.cycles += SETTLE
+    assert T2t(trial).credit(0) == 1
+    assert original.t2t.credit(0) == 2
+    Nic(trial).flows().take_back(0)
+    T2t(trial).fire(0)
+    assert [r.reason for r in T2t(trial).read_log()] == [Reason.COMMITTED, Reason.NOT_OWNED]
+    assert original.model.flow_table.owned(0) is not None
+    trial.set_lock(0, False)
+    assert not block.locked[0] and original.model.block_lock[0]
+    original.model.cycles += SETTLE
+    assert original.t2t.credit(0) == 1

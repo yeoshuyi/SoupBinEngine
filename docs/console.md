@@ -178,6 +178,9 @@ set only: while the strategy owns the rules, it sets their credits itself.
 
 ## Capture
 
+For the input frames, register writes and trigger decisions from a single run, see
+[Recording card decisions](card_replay.md).
+
 `capture.py` decodes every frame the runtime sees, from up to three sources:
 - `cable`: both directions on the virtual cable between the card and the exchange;
 - `host`: what the card passed up to the host through its receive ring;

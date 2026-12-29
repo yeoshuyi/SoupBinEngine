@@ -96,14 +96,23 @@ class MockNic(WordBus):
         self.t2t = (
             MockT2t(
                 flows,
-                owned=lambda f: self.flow_table.owned(f) is not None,
+                owned=self._owned,
                 send=self._send_stamped,
-                now=lambda: self.cycles,
-                link=lambda: list(self.block_lock),
+                now=self._now,
+                link=self._link,
             )
             if t2t
             else None
         )
+
+    def _owned(self, flow: int) -> bool:
+        return self.flow_table.owned(flow) is not None
+
+    def _now(self) -> int:
+        return self.cycles
+
+    def _link(self) -> list[bool]:
+        return list(self.block_lock)
 
     # Line side
 

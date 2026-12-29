@@ -5,6 +5,7 @@ import signal
 import struct
 from dataclasses import asdict, replace
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -15,7 +16,7 @@ from sw.hal.mock_nic import MockNic
 from sw.hal.t2t import LogRecord, Reason, T2t
 
 from . import log
-from .__main__ import main
+from .__main__ import main, stopper
 
 HEADER = b"T2TLOG\0\0\x01\0\x40\0\x80\0\0\0"
 ORDER = LogRecord(
@@ -36,6 +37,7 @@ ORDER = LogRecord(
     7,
 )
 POISON = replace(ORDER, reason=Reason.POISON_FCS, msg_type=ord("C"), confirmed=False)
+DISARM = replace(ORDER, reason=Reason.DISARM_LINK, msg_type=0, confirmed=False)
 
 
 def test_capture_matches_card_words(tmp_path: Path) -> None:
@@ -107,15 +109,16 @@ def test_cli_capture_and_convert(
 ) -> None:
     bus = MockNic(flows=4, t2t=True)
     assert bus.t2t
-    for record in (ORDER, POISON):
+    for record in (ORDER, POISON, DISARM):
         bus.t2t._log(record)
     monkeypatch.setattr("sw.apps.t2tlog.__main__.MockNic", lambda **kw: bus)
     path, table, parquet = (str(tmp_path / f"orders.{ext}") for ext in ("bin", "csv", "parquet"))
-    assert main(["drain", path, "--mock", "--count", "2", "--duration", "1"]) == 0
-    assert "written=2" in capsys.readouterr().out
+    assert main(["drain", path, "--mock", "--count", "3", "--duration", "1"]) == 0
+    assert "written=3" in capsys.readouterr().out
     assert main(["convert", path, "--csv", table, "--parquet", parquet]) == 0
     expected = [
-        {**asdict(r), "reason": r.reason.name, "msg_type": chr(r.msg_type)} for r in (ORDER, POISON)
+        {**asdict(r), "reason": r.reason.name, "msg_type": m}
+        for r, m in ((ORDER, "A"), (POISON, "C"), (DISARM, ""))
     ]
     with Path(table).open(newline="") as f:
         assert list(csv.DictReader(f)) == [{k: str(v) for k, v in row.items()} for row in expected]
@@ -216,15 +219,21 @@ def test_poll_until_count_writes_only_read_cursor_and_tail(
     model._log(ORDER)
     read = card.read_log
 
+    polls = 0
+
     def poll(limit: int | None) -> list[LogRecord]:
+        nonlocal polls
+        polls += 1
+        if polls == 2:  # the first batch is on disk before the drain returns
+            assert path.stat().st_size == len(HEADER) + 64
         batch = read(limit)
         if batch == [ORDER]:
             model._log(POISON)
             model._log(ORDER)
         return batch
 
-    monkeypatch.setattr(card, "read_log", poll)
     path = tmp_path / "orders.bin"
+    monkeypatch.setattr(card, "read_log", poll)
     with patch.object(card.regs, "write", wraps=card.regs.write) as write:
         stats = log.drain(card, path, count=2, duration=1, interval=0)
         assert {call.args[0] for call in write.call_args_list} == {"tbl_addr", "log_tail"}
@@ -238,3 +247,11 @@ def test_negative_limits_are_rejected(tmp_path: Path, option: str) -> None:
     path = tmp_path / "orders.bin"
     assert main(["drain", str(path), "--mock", option, "-1"]) == 1
     assert not path.exists()
+
+
+def test_sigint_handler_does_not_take_the_event_lock() -> None:
+    stop = Event()
+    with stop._cond:  # type: ignore[attr-defined]  # held as inside stop.wait()
+        stopper(stop)(signal.SIGINT, None)
+        assert not stop.is_set()
+    assert stop.wait(5)

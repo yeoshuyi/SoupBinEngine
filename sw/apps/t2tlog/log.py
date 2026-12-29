@@ -90,14 +90,14 @@ def drain(
 
         deadline = time.monotonic() + duration if duration is not None else math.inf
         while not stop.is_set() and time.monotonic() < deadline:
-            if count == written:
+            if count is not None and written >= count:
                 break
             batch = card.read_log(None if count is None else count - written)
             if batch:
                 stream.write(b"".join(RECORD.pack(*record.words()) for record in batch))
                 stream.flush()
                 written += len(batch)
-            if written != count:
+            if count is None or written < count:
                 stop.wait(min(interval, max(0.0, deadline - time.monotonic())))
     return Stats(written, dropped, card.regs.read("count", index=Reason.LOG_DROP))
 

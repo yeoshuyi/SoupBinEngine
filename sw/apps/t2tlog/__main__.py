@@ -4,10 +4,11 @@ import argparse
 import signal
 import sys
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from pathlib import Path
-from threading import Event
+from threading import Event, Thread
+from types import FrameType
 
 from sw.hal.csr import BusError, CsrBus
 from sw.hal.jtag import JtagBus
@@ -16,6 +17,16 @@ from sw.hal.t2t import T2t, T2tError
 from sw.hal.xdma import XdmaBus
 
 from .log import convert, drain, records
+
+
+def stopper(stop: Event) -> Callable[[int, FrameType | None], None]:
+    """A SIGINT handler that sets `stop` from another thread. The handler runs on the main
+    thread, which may hold the event's lock inside stop.wait(): Event.set() there deadlocks."""
+
+    def handler(signum: int, frame: FrameType | None) -> None:
+        Thread(target=stop.set, daemon=True).start()
+
+    return handler
 
 
 def _capture(args: argparse.Namespace) -> None:
@@ -29,7 +40,7 @@ def _capture(args: argparse.Namespace) -> None:
             bus = MockNic(flows=1, t2t=True)
         stop = Event()
         # Finish the current batch even if SIGINT arrives just after the tail advances.
-        previous = signal.signal(signal.SIGINT, lambda *_: stop.set())
+        previous = signal.signal(signal.SIGINT, stopper(stop))
         stack.callback(signal.signal, signal.SIGINT, previous)
         stats = drain(
             T2t(bus),

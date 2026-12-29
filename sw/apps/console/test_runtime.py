@@ -427,6 +427,17 @@ def test_a_disarm_holds_the_budget_until_the_strategy_is_switched_back_on() -> N
     assert cheap_offers(rt, 1) == 1  # and the refills carry on
 
 
+def test_a_period_that_ends_before_the_strategy_has_rules_refills_nothing() -> None:
+    """Slow logins (a daemon still timing out a dead run's sessions) can outlast the period
+    before the strategy has programmed any rules."""
+    rt = Runtime(Config(seed=3, budget_period_s=0.001))
+    try:
+        rt.run(1)
+        assert rt.controller.image is not None
+    finally:
+        rt.close()
+
+
 def test_no_budget_period_keeps_the_budget_per_trading_phase() -> None:
     rt = quiet(orders_per_book=1, budget_period_s=0.0)
     assert cheap_offers(rt, 1) == 1

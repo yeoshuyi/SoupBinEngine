@@ -753,6 +753,8 @@ class Runtime:
         self._next_refill = self.venue.t + period
         if not self.strategy_on or self.rules_source != "strategy" or self.controller.t2t.killed:
             return
+        if self.controller.image is None:  # slow logins can outlast a period: no rules yet
+            return
         if self._refill_held:
             self._log("budget refill held: a disarm since the last; switch the strategy off and on")
             return

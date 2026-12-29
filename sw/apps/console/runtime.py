@@ -9,14 +9,13 @@ Only the owner thread touches any of it. Other threads `submit` commands, which 
 steps, and read `snapshot()`, an immutable view published every few steps. The runtime is also
 the host heartbeat: it kicks the trigger's watchdog, so a stalled runtime stops the triggers.
 
-Two executors run the rules: the card model's trigger (`model`) or the host executor (`host`),
-with the sessions on the host. The exchange's side is a `Venue` (`venue.py`):
+The card's trigger (`card`) and its model (`model`) take ownership of the order sessions.
+The host executor (`host`) keeps them on the host. The exchange's side is a `Venue` (`venue.py`):
 - mock mode: the lab in this process, on model time;
 - netns mode: the exchange daemon in its network namespace, on the wall clock, with the card
   model's port 0 cabled to the daemon's TAP. The sessions and the feed then run over the
   kernel's TCP/UDP stack.
-- hw mode: the same daemon, with the real card over PCIe cabled by fibre to its interface;
-  the executor is the host's until the card's trigger exists.
+- hw mode: the same daemon, with the real card over PCIe cabled by fibre to its interface.
 """
 
 from __future__ import annotations
@@ -45,7 +44,7 @@ from sw.flow.tcp import Endpoint, TcpClient
 from sw.hal.csr import BusError
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import DMA_REGIONS, Nic, NicError, RxFrame
-from sw.hal.t2t import CREDIT_MAX, Reason, T2t
+from sw.hal.t2t import CREDIT_MAX, Reason, T2t, T2tError
 from sw.hal.xdma import XdmaBus
 from sw.pktio.profile import Profile
 from sw.strategy.api import BboLifter, Book, Runner
@@ -356,12 +355,9 @@ def check_config(c: Config) -> None:
     restart checks this before it stops the runtime it would replace."""
     if c.mode is not Mode.MOCK and not c.exchange:
         raise ConsoleError(f"{c.mode.value} mode needs the exchange daemon's control socket")
-    if c.mode is Mode.HW:
-        if c.executor is ExecutorKind.CARD:
-            raise ConsoleError("the card executor needs the trigger RTL")
-        if c.executor is ExecutorKind.MODEL:
-            raise ConsoleError("the model executor needs the card model: use host in hw mode")
-    elif c.executor is ExecutorKind.CARD:
+    if c.mode is Mode.HW and c.executor is ExecutorKind.MODEL:
+        raise ConsoleError("the model executor needs the card model: use --executor host or card")
+    if c.mode is not Mode.HW and c.executor is ExecutorKind.CARD:
         raise ConsoleError("the card executor needs hw mode")
     if len(c.accounts) != len({s.partition for s in c.instruments}):
         raise ConsoleError("one account per partition")
@@ -461,8 +457,19 @@ class Runtime:
             self.controller = self.host.controller
             self.latency.sends = self.host.sends
         else:
-            assert self.venue.card is not None  # hw mode takes the host executor only
-            self.controller = Controller(T2t(self.venue.card))
+            try:
+                self.controller = Controller(T2t(self.venue.nic.bus))
+            except (T2tError, BusError) as e:
+                if c.executor is not ExecutorKind.CARD:
+                    raise
+                raise ConsoleError(
+                    f"cannot open the tick-to-trade block ({e}). "
+                    "Load top_t2t_pcie.bit built with make t2t-pcie-bit"
+                ) from e
+            if c.executor is ExecutorKind.CARD:
+                # The card keeps the previous run's tables across a restart. Its rules must
+                # have no credits when the new sessions take over the same flow numbers.
+                self.controller.disarm_all()
         self.framers = {
             i: (lambda packet, s=s: s.client.stamped_frame(packet, TOKEN))
             for i, s in enumerate(self.sessions)
@@ -517,7 +524,7 @@ class Runtime:
             self.market.on_packet(packet)
         for s in self.sessions:
             s.login()
-        if c.executor is ExecutorKind.MODEL:
+        if self.host is None:
             for i, s in enumerate(self.sessions):
                 s.hand_off(self.venue.nic.flows(), i)
         # armed once the replay and the logins are done: they take wall time on the wire, and
@@ -535,7 +542,7 @@ class Runtime:
     # ------------------------------------------------------------------ time
 
     def cycles(self) -> int:
-        """The card's time base, from the venue's clock."""
+        """The simulated trigger's time base, from the venue's clock."""
         return (self.venue.t - self.venue.start_ns) * CARD_HZ // 1_000_000_000
 
     def _clock(self) -> float:
@@ -785,8 +792,7 @@ class Runtime:
             self.controller.on_update(update, self.market)
 
     def card(self) -> Card:
-        """What the rules can use now: the flows whose session is open (and, with the card
-        model, handed to it)."""
+        """Open sessions, handed to the flow table when the trigger owns them."""
         up = frozenset(
             i
             for i, s in enumerate(self.sessions)
@@ -1000,6 +1006,8 @@ class Runtime:
 
     def _view(self) -> Snapshot:
         self._version += 1
+        if self._closed:  # a failed restart still publishes its error after releasing the bus
+            return replace(self.snapshot(), version=self._version, errors=tuple(self.errors))
         c, t2t = self.config, self.controller.t2t
         return Snapshot(
             version=self._version,

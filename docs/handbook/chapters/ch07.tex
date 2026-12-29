@@ -1123,7 +1123,7 @@ the cut request to the hot start separately from the quiet-line latency budget.
 \subsection{A host fire}\label{sec:t2t-fire}
 
 Writing \reg{fire.entry} sends that entry's order now, as a trigger with no feed message behind it.
-The card can then trade on its own flows, risk-gated, before the trigger is built.
+This lets the host exercise the card's order path and risk gates without a market data feed.
 The order is the flow's header row and the entry's template.
 \module{t2t\_emit} asks for it to be stamped with the flow's counter, so the stamper writes SEQ, ACK, IP ID and token as it does for a host frame, and poisons it if it does not belong to its flow.
 

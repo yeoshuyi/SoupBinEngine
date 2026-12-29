@@ -7,7 +7,7 @@ This chapter describes that software.
 The Python software in \file{sw/} and \file{tools/} drives the RTL and the card model
 (\file{sw/hal/mock\_t2t.py}) through the same registers.
 The \module{top\_t2t\_pcie} image exposes the trading block over PCIe.
-The console's hardware mode still runs the rules on the host.
+In hardware mode the console can run the rules on that block or on the host.
 
 The chapter has five parts.
 \Cref{sec:sw-map} maps the packages.
@@ -1204,7 +1204,7 @@ The same image runs in two places.
 On the block it runs over a \module{CsrBus}.
 The block's registers occupy window~9 in \module{top\_t2t\_pcie}.
 In \texttt{MockNic(t2t=True)} the trigger model answers at the same addresses.
-The console uses the host executor (\file{host.py}) in hardware mode.
+The host executor (\file{host.py}) is available in all three console modes.
 The host executor runs the card model on the feed frames the host receives and sends its orders through the order sessions on the host rather than the card's stamper.
 It is slower, but it trades the same rules with the same gates, counters and log.
 
@@ -1288,7 +1288,7 @@ The token is random (\texttt{secrets.token\_urlsafe(16)}) unless the \texttt{CON
 
 \subsection{Modes and executors}
 
-The console runs in one of three modes, and the rules run in one of two executors (\cref{tab:sw-modes}).
+Each of the three console modes offers two executors (\cref{tab:sw-modes}).
 
 \begin{table}[tbp]
 \centering
@@ -1300,7 +1300,7 @@ Mode & Exchange & Card \\
 \midrule
 \texttt{mock} & The lab exchange, in process, on model time. & The \module{MockNic} card model. The rules run on its trigger (executor \texttt{model}) or on the host executor (\texttt{host}). \\
 \texttt{netns} & The exchange daemon in its network namespace, through its TAP, on the wall clock. & As in mock. \\
-\texttt{hw} & The exchange daemon on the partner NIC (X520), over the fibre. & The card over PCIe. The console supports only the host executor (\texttt{host}) in this mode. \\
+\texttt{hw} & The exchange daemon on the partner NIC (X520), over the fibre. & The card over PCIe. Rules run on the FPGA (\texttt{card}) or on the host (\texttt{host}). \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -1311,7 +1311,8 @@ Measured hardware figures (the transceiver loop latency, and a session through t
 
 The runtime is the host heartbeat: it kicks the watchdog every \texttt{heartbeat\_ms} (100 ms) and sets the watchdog to \texttt{watchdog\_ms} (500 ms).
 A runtime that stalls stops the triggers.
-The card model's clock follows the venue's time (\file{venue.py}), so its watchdog and token buckets run in model time in mock mode and on the wall clock in netns and hw modes.
+The card executor uses the FPGA clock for its watchdog and token buckets.
+Simulated triggers follow the venue's clock (\file{venue.py}), which runs on model time in mock mode and wall time in netns and hw modes.
 
 \subsubsection{Netns mode}
 
@@ -1343,14 +1344,18 @@ The strategy trades in \texttt{confirmed} mode here, since in a busy book a spec
 
 \subsubsection{Hw mode}
 
-\texttt{--hw --exchange unix:PATH --executor host} trades the daemon with the real card.
-The card runs the PCIe image with flows, loaded over JTAG and bound to \texttt{vfio-pci}, and its port 0 is cabled by fibre to the partner NIC, so the daemon needs no TAP, only a capture on that interface.
+\texttt{-{}-hw -{}-executor card} runs the rules on the FPGA.
+Build the trading image with \cmd{make t2t-pcie-bit}, load \file{top\_t2t\_pcie.bit} over JTAG and bind the card to \texttt{vfio-pci}.
+Port~0 connects by fibre to the partner NIC. The daemon captures that interface and needs no TAP.
+After login the runtime hands each partition's session to the card's flow table.
+It takes the sessions back before logging out on close or restart.
+With \texttt{-{}-executor host}, the rules and sessions stay on the host. This also works with the NIC image built by \cmd{make nic-pcie-bit FLOWS=16}.
 
 \begin{lstlisting}[language=bash,caption={Hw mode (\file{docs/console.md}).},label=lst:sw-hw-run]
 sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve \
     --control /run/soupbin/exch.sock --capture ens16f0
 sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m sw.apps.console --hw \
-    --exchange unix:/run/soupbin/exch.sock --pci 0000:01:00.0 --executor host
+    --exchange unix:/run/soupbin/exch.sock --pci 0000:01:00.0 --executor card
 \end{lstlisting}
 
 The console runs as root: a guest without a virtual IOMMU binds the card in vfio no-IOMMU mode, whose group the kernel opens only for a process with \texttt{CAP\_SYS\_RAWIO}.
@@ -1358,8 +1363,9 @@ The token goes through the environment, since \cmd{sudo} drops it otherwise and 
 The card's receive ring fills while nothing reads it, so \reg{rx\_drops} counts every frame received between the image load and the console's start.
 There is no cable model, so the capture has no cable rows, and the daemon's \texttt{wire} rows are the record of the fibre.
 
-\file{tests/hw/console\_soak.py} serves the console in hw mode and checks it over a run.
-\file{docs/evidence/console\_hw\_host\_rules.log} is an hour of it: 558 orders, 557 fills and 558 commits with unique tokens and no throttle breach, 98\,932 book comparisons with no mismatch, and no frame dropped at the card after the start.
+The hour-long run of \file{tests/hw/console\_soak.py} used the host executor in hw mode.
+The log in \file{docs/evidence/console\_hw\_host\_rules.log} records 558 orders, 557 fills and 558 commits with unique tokens and no throttle breach.
+All 98\,932 book comparisons matched, and the card dropped no frames after the start.
 The runtime kicks the host executor's \qty{500}{ms} watchdog between steps. A stall that long disarms every rule. The console logs where the time went for any step past a quarter of the timeout.
 Heavy jobs on the machine were running during the one stall seen, so keep them off during a soak.
 
@@ -1509,7 +1515,7 @@ Request & Does \\
 \texttt{POST /api/kill}, \texttt{/unkill}, \texttt{/disarm} & The safety controls. \\
 \texttt{POST /api/strategy}, \texttt{/heartbeat} & The switches. \\
 \texttt{POST /api/bot}, \texttt{/player\_order}, \texttt{/order}, \texttt{/cancel} & The exchange's players, and orders of our own. \\
-\texttt{POST /api/reset} & A new runtime with a seed and executor. The old one carries on if the new one cannot be built, and a restart is refused while KILL is set. Snapshot versions carry on from the old runtime's, so the stream follows across it. \\
+\texttt{POST /api/reset} & A new runtime with a seed and executor. KILL blocks a restart. In netns and hw modes the old runtime releases the sessions before the new one starts. Snapshot versions carry on from the old runtime's, so the stream follows across it. \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -1627,7 +1633,11 @@ A poisoned fire keeps its flow's SEQ for the next, so only committed fires are j
         self._waiting = still
 \end{lstlisting}
 
-With the host executor the trigger is the card model running on the host, so the log's cycle figures are its predictions, not measurements.
+With \texttt{-{}-executor card}, the console reads the trigger geometry, counters, log, KILL, arm state and watchdog from the trading block over PCIe.
+The runtime tracks the time since its last kick.
+Without the daemon's \texttt{-{}-capture}, wire latency stays empty and the log still gives the fire and order-out times.
+The per-order chart stays empty for card and model orders because they bypass the host decision.
+With the host executor the trigger model predicts the cycle counts.
 
 The view also times each order the host executor sends, on the exchange's side of the wire.
 The daemon stamps the feed packet leaving the partner NIC and the order arriving back on it with the kernel's clock, matched by the packet's MoldUDP64 sequence number and the order's token.
@@ -1641,7 +1651,7 @@ These are software timestamps, taken where the kernel sees the frame, not on the
 \begin{description}
 \item[\texttt{cable}] Both directions on the virtual cable between the card and the exchange.
 \item[\texttt{host}] What the card passed up to the host through its receive ring.
-\item[\texttt{wire}] In netns mode with the daemon's \texttt{--capture}: the exchange's own copy from its AF\_PACKET socket, stamped by its kernel as each frame arrived or left.
+\item[\texttt{wire}] In netns and hw modes with the daemon's \texttt{-{}-capture}: the exchange's own copy from its AF\_PACKET socket, stamped by its kernel as each frame arrived or left.
 \end{description}
 
 Each frame becomes a \module{Row}: a one-line summary, its layers, its bytes, a flow string, the Order Book IDs its messages name, the direction (\texttt{to\_card}, \texttt{from\_card} or \texttt{to\_host}), and a flag for a bad FCS.
@@ -1826,7 +1836,7 @@ Exchange & lab, userspace stack & daemon on kernel sockets & the daemon on the X
 Cable & \module{Cable}, in process & \module{Cable} with a TAP & SFP cable \\
 Clock & model time, 1 ms steps & wall clock & wall clock \\
 Needs root & no & yes, for the namespace & yes, for the namespace \\
-Timing numbers & modelled & the cable's, on the wall clock & the daemon's kernel timestamps with the host executor \\
+Timing numbers & modelled & the cable's, on the wall clock & kernel timestamps and, with the card executor, FPGA log cycles \\
 \bottomrule
 \end{tabularx}
 \end{table}

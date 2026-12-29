@@ -27,6 +27,7 @@ from sw.apps.console.runtime import (
     SetHeartbeat,
     SetStrategy,
     Unkill,
+    check_config,
 )
 from sw.apps.console.venue import LabVenue
 from sw.apps.t2tctl.image import Card
@@ -279,8 +280,9 @@ def test_modes_and_executors_it_cannot_run() -> None:
         Runtime(Config(mode=Mode.NETNS))
     with pytest.raises(ConsoleError, match="control socket"):
         Runtime(Config(mode=Mode.HW, executor=ExecutorKind.HOST))
-    with pytest.raises(ConsoleError, match="trigger RTL"):
-        Runtime(Config(mode=Mode.HW, executor=ExecutorKind.CARD, exchange="/x"))
+    check_config(Config(mode=Mode.HW, executor=ExecutorKind.CARD, exchange="/x"))
+    with pytest.raises(ConsoleError, match="hw mode"):
+        check_config(Config(mode=Mode.NETNS, executor=ExecutorKind.CARD, exchange="/x"))
     with pytest.raises(ConsoleError, match="card model"):
         Runtime(Config(mode=Mode.HW, executor=ExecutorKind.MODEL, exchange="/x"))
     with pytest.raises(ConsoleError, match="hw mode"):

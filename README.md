@@ -55,7 +55,7 @@ flowchart LR
 ```
 
 The [PCIe trading image](docs/nic.md#tick-to-trade-over-pcie) connects this path in
-`top_t2t_pcie`. The console's hardware mode still runs the rules on the host.
+`top_t2t_pcie`. The console runs the rules on the FPGA with `--hw --executor card`.
 
 ## Hardware
 
@@ -162,9 +162,10 @@ Logs from the board are kept in [`docs/evidence/`](docs/evidence).
 **4. Watch the loop in a browser.** The console shows the books, the sessions, the rules, the
 capture and the card's telemetry, and serves them over Tailscale
 ([docs/console.md](docs/console.md)). By default it runs the exchange and the card model in one
-process. Hardware mode requires `--hw --executor host --exchange unix:/run/soupbin/exch.sock`
-for the lab socket shown in the console guide. Build the PCIe image with
-`make nic-pcie-bit FLOWS=16`, load it over JTAG and start the exchange daemon on the partner NIC.
+process. To run rules on the FPGA, build the PCIe image with `make t2t-pcie-bit`, load it
+over JTAG and start the exchange daemon on the partner NIC. For the lab socket in the guide,
+use `--hw --executor card --exchange unix:/run/soupbin/exch.sock`. To run the rules on the
+host, use `--executor host`, which also works with `make nic-pcie-bit FLOWS=16`.
 
 ```bash
 .venv/bin/python -m sw.apps.console --mock --self-test   # check the loop locally and exit

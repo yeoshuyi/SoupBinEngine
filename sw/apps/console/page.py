@@ -213,7 +213,7 @@ PAGE = """<!DOCTYPE html>
 <section><h2>Runtime</h2><div class="body">
   <p class="note">Start the runtime again with a new seed or executor. KILL must be clear.</p>
   <div class="row"><label class="field">Seed <input id="seed" type="number" min="0" value="1"></label>
-  <label class="field">Executor <select id="reset_executor"><option value="model">Card model</option><option value="host">Host</option></select></label>
+  <label class="field">Executor <select id="reset_executor"><option value="model">Card model</option><option value="host">Host</option><option value="card">Card</option></select></label>
   <button id="reset">Restart runtime</button></div></div></section>
 </div>
 
@@ -234,7 +234,7 @@ PAGE = """<!DOCTYPE html>
 <section class="s12"><h2>Order latency <span id="ol_label" class="muted"></span></h2>
   <div class="body">
   <p id="ol_how" class="note"></p>
-  <div class="lat">
+  <div class="lat" id="ol_plots">
     <div><h3>Each order <span class="muted">The latest 500, oldest on the left, split into legs</span></h3>
       <canvas id="ol_bars" data-h="230" aria-label="Latency of each order"></canvas>
       <div class="legend"><span class="sw leg0"></span>Feed to host <span class="sw leg1"></span>Host decision <span class="sw leg2"></span>Order to wire <span class="sw clip"></span>Above the scale</div></div>
@@ -310,13 +310,15 @@ const KIND = {MarketMaker: "Market maker", Taker: "Taker", Noise: "Noise", Selle
 function linkState(text, cls) { $("link").textContent = text; $("link").className = "dot " + cls; }
 
 function draw(snap) {
+  if (!last || last.executor !== snap.executor || last.mode !== snap.mode) {
+    const select = $("reset_executor");
+    for (const option of select.options) {
+      option.disabled = option.value === (snap.mode === "hw" ? "model" : "card");
+    }
+    select.value = snap.executor;
+  }
   last = snap;
   $("mode").textContent = MODE[snap.mode] || snap.mode;
-  const card = $("reset_executor").options[0];  // the card model: hw mode has none to run
-  if (card.disabled !== (snap.mode === "hw")) {
-    card.disabled = snap.mode === "hw";
-    if (card.disabled) $("reset_executor").value = "host";
-  }
   $("executor").textContent = EXECUTOR[snap.executor] || snap.executor;
   $("time").textContent = seconds(snap.t_ns);
   $("killed").hidden = !snap.killed; $("unkill").hidden = !snap.killed;
@@ -512,9 +514,14 @@ function axisY(g, w, h, top, pad, max) {
   }
 }
 
-function drawOrderLatency(L, mode) {
+function drawOrderLatency(L, mode, executor) {
   const o = L.orders, S = L.order_ns;
   $("ol_label").textContent = o.length ? `${S.total.count} orders timed` : "";
+  $("ol_plots").hidden = $("ol_table").hidden = executor !== "host";
+  if (executor !== "host") {
+    $("ol_how").textContent = "Only the host executor records the three legs of each order. See Latency above for trigger and wire timings.";
+    return;
+  }
   $("ol_how").textContent = mode === "netns"
     ? "Measured for each order on the wall clock, the same clock at both ends: from the feed packet reaching the cable model behind the TAP to the order leaving it. The card is that model, so the legs time the host's software, not a card."
     : mode === "hw"
@@ -566,7 +573,7 @@ function drawOrderLatency(L, mode) {
 }
 
 function drawTelemetry(t) {
-  $("t_label").textContent = t.modelled ? "Modelled: the card and its timing are simulated" : "Read from the card";
+  $("t_label").textContent = t.modelled ? "Card model" : t.executor === "card" ? "Read from the card" : "Hardware NIC, host trigger";
   const c = t.card;
   kv("t_card", [["NIC register map", c.nic.version], ["Trigger block", `${c.trigger.version}, ${c.trigger.cam_entries} rules, ${c.trigger.flows} flows`],
     ["QPLL0 locked", yes(c.pll.qpll0_lock)], ["Transceivers ready", yes(c.pll.tx_done && c.pll.rx_done)],
@@ -594,9 +601,12 @@ function drawTelemetry(t) {
   rows("t_latency", [["Path", x => x[0]], ["Min", x => ns(x[1] && x[1].min)], ["Median", x => ns(x[1] && x[1].p50)], ["p99", x => ns(x[1] && x[1].p99)],
     ["Max", x => ns(x[1] && x[1].max)], ["Samples", x => x[1] ? x[1].count : 0]],
     [["Feed in to trigger fire", L.fire_ns], ["Feed in to order out", L.order_out_ns], ["Wire tick-to-trade", L.wire_tick_to_trade_ns]]);
-  $("t_latency_note").textContent = L.modelled ? "Modelled: the lab steps 1 ms at a time."
-    : "Predicted, not measured: the card model's cycle counts at 161.13 MHz. The trigger runs as that model on the host until its RTL is built; the measured latency is under Order latency.";
-  drawOrderLatency(L, t.mode);
+  $("t_latency_note").textContent = t.executor === "card"
+    ? "Trigger times come from the card's log at 161.13 MHz. Wire times require both packets in the exchange capture."
+    : t.mode === "mock" ? "Modelled trigger cycles. The lab steps 1 ms at a time."
+    : t.mode === "netns" ? "Modelled trigger cycles. The cable model runs on the wall clock."
+    : "The host models the trigger cycles. See Order latency for measured host orders.";
+  drawOrderLatency(L, t.mode, t.executor);
   const ex = t.exchange;
   rows("t_people", [["Player", x => x.name], ["Orders", x => x.orders], ["Fills", x => x.fills], ["Traded", x => x.traded]], ex.participants, x => x.ours ? "good" : "");
   const crc = ex.partner_rx_crc_errors, d = ex.daemon;

@@ -1,9 +1,10 @@
 # Strategies
 
 `sw/strategy` gives a strategy the market as the host sees it and applies the rule sets it
-returns through [t2tctl](t2tctl.md). The strategy moves limits between triggers. The card model
-can fire on a feed message without waiting for another strategy update. On the board, the
-[console](console.md) currently runs the trigger on the host.
+returns through [t2tctl](t2tctl.md). The strategy moves limits between triggers. The card and
+its model can fire on a feed message without waiting for another strategy update. In hardware
+mode the [console](console.md) runs the trigger on the FPGA (`--executor card`) or on the host
+(`--executor host`).
 
 ## The API
 

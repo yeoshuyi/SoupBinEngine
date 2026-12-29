@@ -21,6 +21,7 @@ from tools.card_replay.journal import (
     read_writes,
 )
 from tools.card_replay.replay import Mismatch, replay
+from tools.card_replay.timeline import MAX_CANDIDATES
 
 
 class Capture:
@@ -155,8 +156,8 @@ def test_credit_straddles_a_trigger(tmp_path: Path) -> None:
     widen(tmp_path, 0, 2)
     result = replay(tmp_path)
     assert result.straddles == 1 and result.matched == 2
-    widen(tmp_path, 0, 8)
-    with pytest.raises(Mismatch, match="9 candidates"):
+    widen(tmp_path, 0, MAX_CANDIDATES)
+    with pytest.raises(Mismatch, match=f"{MAX_CANDIDATES + 1} candidates"):
         replay(tmp_path)
 
 

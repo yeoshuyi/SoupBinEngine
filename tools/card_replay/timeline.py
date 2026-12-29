@@ -14,6 +14,10 @@ from sw.hal.t2t import ALL_ENTRIES, T2T_BASE, LogRecord, Reason
 from tools.card_replay.journal import Snapshot, Write, read_frames, read_writes
 
 MASK = (1 << 32) - 1
+# A host stall between the two bracket reads, in a burst of feed messages, can widen a bracket
+# to several messages: an hour on the board saw nine. Every candidate must still reproduce the
+# card's records, so a wider limit only costs replay time.
+MAX_CANDIDATES = 64
 HB = BLOCK.register("hb").offset
 TIMEOUT = BLOCK.register("hb_timeout").offset
 FIRE = BLOCK.register("fire").offset
@@ -224,7 +228,7 @@ class Timeline:
                 yield Placement(w, cursor, cursor)
                 continue
             count = ((w.after - w.before) & MASK) + 1
-            if count > 8:
+            if count > MAX_CANDIDATES:
                 raise Mismatch(f"straddle {w.before}..{w.after} has {count} candidates")
             first, last = self.index(w.before), self.index(w.after)
             if (

@@ -131,7 +131,7 @@ A changing bracket is a straddle. Replay tries the earliest boundary first, then
 successive message boundary through the closing reading, including boundaries inside a
 packet. Each trial starts on a fresh copy. An in-packet trial fails if the trigger never
 reaches the selected message boundary and executes the write. The first trial reproducing
-the window's records wins. No match or more than eight candidate positions fails the
+the window's records wins. No match or more than 64 candidate positions fails the
 comparison.
 
 Without a write clock, an all-entry WATCHDOG record dates the last kick at

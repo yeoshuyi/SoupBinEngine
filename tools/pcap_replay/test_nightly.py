@@ -52,7 +52,8 @@ def test_hosted_job_is_independent_of_the_capture_runner() -> None:
     assert job["env"]["T2T_EXTRA_OFFSET"] == "1"
     assert int(job["env"]["T2T_RANDOM_PACKETS"]) == 5000
     commands = "\n".join(s.get("run", "") for s in job["steps"])
-    assert "GOLDEN_LANE=4" in commands and "GOLDEN_FEED_PORT=1" in commands
+    step_env = [s.get("env", {}) for s in job["steps"]]
+    assert {"GOLDEN_LANE": "4"} in step_env and {"GOLDEN_FEED_PORT": "1"} in step_env
     assert "T2T_RANDOM_SEED" in commands and "date -u" in commands
     for path in (
         "tb/top/test_top_t2t_golden.py",

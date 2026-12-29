@@ -206,7 +206,7 @@ sw/hal/          the NIC driver, register access, bus backends (PCIe, JTAG, simu
 sw/proto/        protocol field model, generated field tables, MoldUDP64/ITCH/SoupBinTCP/OUCH codecs
 sw/pktio/        raw frames per port, the TAP bridge, pcap files, Ethernet/IPv4/UDP framing
 sw/flow/         userspace TCP client that hands its connection to the card and takes it back
-sw/apps/         host programs: the web console, rule sets, the order session (SoupBinTCP/OUCH), t2tlog
+sw/apps/         host programs: the web console, t2ttop, rule sets, the order session (SoupBinTCP/OUCH), t2tlog
 sw/strategy/     the strategy API and the example BBO lifter
 sw/book/         host order book built from the ITCH feed
 tools/           register and protocol generators, synthetic SGX feed, lab exchange, SystemVerilog lint, test map
@@ -229,7 +229,7 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 | [flow.md](docs/flow.md) | The TCP flow hand-off: the flow table, ownership, the stamper, the order port |
 | [t2t.md](docs/t2t.md) | The tick-to-trade block: registers, tables, the trigger, send modes, timing, the log |
 | [t2tctl.md](docs/t2tctl.md) | Rule sets: the JSON format, validation, compiling, applying by bank swap, the host executor |
-| [console.md](docs/console.md) | The web console over Tailscale: running it, the page, the API, and the runtime that owns the whole loop. |
+| [console.md](docs/console.md) | The web console over Tailscale, the [t2ttop dashboard](docs/console.md#t2ttop), the API and the runtime. |
 | [strategy.md](docs/strategy.md) | The strategy API, the example BBO lifter and the end-to-end loop in mock mode |
 | [ports.md](docs/ports.md) | Port roles: the feed and the order sessions share SFP0; the lab profile |
 | [exchange_sim.md](docs/exchange_sim.md) | The lab exchange: matching engine, market data, order sessions, other players |

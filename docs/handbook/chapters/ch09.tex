@@ -81,6 +81,7 @@ Package & Contents \\
 \file{sw/apps/t2tlog} & Capture the tick-to-trade log and export CSV and Parquet. \\
 \file{sw/strategy} & The \module{Strategy} protocol, the \module{BboLifter} example and the \module{Runner}. \\
 \file{sw/apps/console} & The runtime, the web server, the capture decoder, the telemetry and the page. \\
+\file{sw/apps/t2ttop} & A read-only terminal dashboard for the console. \\
 \file{tools/mock\_titan} & The exchange simulator: engine, publisher, order server, bots, network stack, kernel daemon, control channel and wire capture. \\
 \file{tools/synth\_titan\_feed} & A synthetic ITCH feed generator, used for tests and for pcap files that stand in for a real feed. \\
 \file{scripts/exch\_netns.sh} & Sets up the network namespace the daemon runs in. \\
@@ -1519,6 +1520,16 @@ A missing or wrong token, or a foreign Host, gives 403.
 A bad value gives 400, an unknown path gives 404, and a PUT to a path other than the rules gives 405.
 A command the runtime refuses gives 409 with its \texttt{error}, and for a rule set that includes its \texttt{problems}, each a rule name and a message.
 Anything else gives 500, and the traceback goes to the server's log.
+
+\subsubsection{The terminal dashboard}
+
+\cmd{python -m sw.apps.t2ttop} reads the snapshot, telemetry and rules every half second.
+It shows sessions by partition, symbols and Order Book IDs, live credits and rule outcomes,
+disarm reasons, trigger counters, a histogram of recent host order latencies and the event log.
+Use \texttt{-{}-url} for a console other than \texttt{http://127.0.0.1:8410}.
+The client reads the token from \texttt{CONSOLE\_TOKEN} or a file named by \texttt{-{}-token-file}
+and sends it in the \texttt{X-Token} header.
+Press \texttt{q} to quit, or use \texttt{-{}-once} to print one frame.
 
 \subsection{The page}
 

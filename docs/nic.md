@@ -184,8 +184,12 @@ with the defaults below. Changing a parameter selects a separate build directory
 
 BAR 0 and DMA share the XDMA's 250 MHz host bus. Window 9 crosses into the line clock
 through `axil_cdc`. A BAR read at `0x120000` or the low word of a DMA beat there returns
-the [trading block](t2t.md) ID `0x54325431`. The trigger uses the MAC taps directly.
-The board leaves the separate feed decoder's session table idle.
+the [trading block](t2t.md) ID `0x54325431`.
+
+Synthesis removes the entire separate `feed_rx` decoder, including its session table,
+because the board top uses none of its outputs. The trigger decodes the feed directly
+from the MAC taps. Its decode feeds the CAM and the event log, where the host can read
+the Order Book ID and the outcome of each logged decision.
 
 `scripts/build_t2t.tcl` runs physical optimisation before and after routing and applies
 the NIC sign-off checks. Record passing results in `docs/evidence/top_t2t_build.log`,

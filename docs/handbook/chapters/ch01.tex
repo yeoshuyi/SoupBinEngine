@@ -62,23 +62,23 @@ The card side is built bottom-up, and the last piece of the hot path is the trig
     Packet helpers (parsers, taps, checksums, stamper) & built & simulation, Vivado out of context \\
     TCP flow table and stamper (\texttt{FLOWS} $>0$) & built; hand-off run on the board & simulation, board \\
     Retransmit ring & built & simulation \\
-    Feed decode (MoldUDP64, ITCH field taps) & built, in a simulation top & simulation \\
-    Trading block: tables, risk controls, host fire, order stream, log & built, in a simulation top & simulation \\
-    Feed trigger (decode to CAM, rules, fire) & built, in the same top & simulation, against the
+    Separate feed decoder (\module{feed\_rx}) & simulation ports only & simulation \\
+    Trading block: tables, risk controls, host fire, order stream, log & in \module{top\_t2t\_pcie} & simulation, Vivado \\
+    Feed trigger (decode to CAM, rules, fire) & in \module{top\_t2t\_pcie} & simulation, against the
 card model \\
     Host order book, order sessions, strategy, console & built & unit tests \\
     \bottomrule
   \end{tabularx}
 \end{table}
 
-The consequence for this book is that the card-side tick-to-trade path is RTL that has not run
-on the board as a whole.
-The MAC, the classifier, the mux, the flow stamper, the host rings, the feed decode and the
-trading block with its feed trigger are RTL.
+The PCIe trading image wraps \module{top\_t2t} in \module{top\_t2t\_pcie}.
+Its trigger reads the feed port's MAC taps and can send an order on port~0 without a host
+transaction. The complete path has been tested in simulation and built for the FPGA.
+Its latency on the board remains unmeasured.
 The trigger is specified by a Python model (\file{sw/hal/mock\_t2t.py}), which its tests compare
 it with, and by a cycle-accurate latency harness (\file{tb/top/test\_latency\_harness.py}) that
 wires the real MAC and PCS to decision stages modelled register by register.
-The board tops tie the hot-path ports off, and the trading block is in \file{rtl/top/top\_t2t.sv} only, so today no frame leaves the board by itself.
+The two NIC-only builds, \module{top\_nic} and \module{top\_nic\_pcie}, leave the hot path idle.
 \Cref{ch:t2t} explains that boundary in detail.
 
 \section{The AS02MC04 card}\label{sec:ovw-board}
@@ -161,7 +161,7 @@ And every register offset and protocol byte offset comes from a YAML description
     \file{rtl/l5\_t2t} & The tick-to-trade block \\
     \file{rtl/top} & \module{top\_feed} and \module{top\_t2t}, the NIC with the decode and the block \\
     \file{rtl/nic} & \module{nic\_port} (one cage), \module{nic\_core} (both cages and the host map), \module{port\_stats} \\
-    \file{rtl/board} & Board tops \module{top\_nic}, \module{top\_nic\_pcie}, \module{top\_eth\_ll}; the transceiver wrapper \module{gt\_sfp\_pair} \\
+    \file{rtl/board} & Board tops \module{top\_eth\_ll}, \module{top\_nic}, \module{top\_nic\_pcie} and \module{top\_t2t\_pcie}, plus the transceiver wrapper \module{gt\_sfp\_pair} \\
     \file{rtl/csr}, \file{rtl/proto} & Generated register blocks and protocol offset packages \\
     \file{tb/} & cocotb testbenches mirroring \file{rtl/}; shared models in \file{tb/lib/} \\
     \file{csr/}, \file{proto/} & YAML sources for registers and protocol layouts \\
@@ -212,7 +212,7 @@ The host rings, the register block, the host channel (JTAG or PCIe) and the host
       \draw[arr] (\a) -- (\b);
     % middle row
     \node[ring] (hrx)   at (6,-1.6) {host RX\\ring};
-    \node[hot]  (hotrx) at (7,-1.6) {hot output};
+    \node[hot]  (hotrx) at (7,-1.6) {MAC taps};
     \node[hot, text width=36mm] (t2t) at (6.5,-3.1) {tick-to-trade block\\parse, match, risk, fire};
     \node[ring] (htx)   at (6,-4.6) {host TX\\ring};
     \node[hot]  (hottx) at (7,-4.6) {hot input};
@@ -220,7 +220,7 @@ The host rings, the register block, the host channel (JTAG or PCIe) and the host
     \node[hoc, text width=22mm] (chan)  at (2.45,-3.1) {host channel:\\JTAG-to-AXI\\or PCIe (XDMA)};
     \node[ext, text width=28mm] (sw) at (0.75,-3.1) {host software\\\file{sw/}: driver, book,\\sessions, strategy};
     \draw[arr] (dmx) -- (hrx);
-    \draw[arr] (dmx) -- (hotrx);
+    \draw[darr] (def.south) |- (5,-0.8) -| (hotrx.north);
     \draw[darr] (hotrx) -- (hotrx |- t2t.north);
     \draw[darr] (hottx |- t2t.south) -- (hottx);
     \draw[arr] (hrx.west) -| (core.north);
@@ -250,7 +250,7 @@ The host rings, the register block, the host channel (JTAG or PCIe) and the host
     \node[hoc, text width=6mm, minimum height=4mm] (l3) at (5.7,-7.6) {};
     \node[right=1mm of l3] {host clock};
   \end{tikzpicture}
-  \caption{The data path of one cage, from the line to the host. Fill colours give the clock domain; the clock crossing and the host rings join two domains. Solid arrows exist as RTL. The orange blocks and the dashed arrows are the hot path, whose ports exist on \module{nic\_port}, are tied off on the board tops and are driven in simulation by \module{top\_t2t} (\cref{ch:t2t}). The host software and the exchange simulator run on the host and on the partner side (\cref{ch:host,ch:software}).}
+  \caption{Port~0 with the default feed selection. The clock crossing and the host rings each join two clock domains. The orange blocks and dashed arrows show the hot path in \module{top\_t2t\_pcie} (\cref{ch:t2t}). The trigger taps the MAC before the host classifier and sends orders through the transmit mux. Both NIC-only builds omit this path.}
   \label{fig:ovw-datapath}
 \end{figure}
 
@@ -295,7 +295,7 @@ The names below match the clocks in the constraints (\file{constraints/nic\_core
     line clock (\sig{tx\_clk}, the \sig{clk} of \module{nic\_core}) & 161.13 MHz, 6.206 ns & The transceiver's shared transmit user clock, 10.3125 Gb/s over 64 bits. Everything on the datapath after the clock crossing, the hot path, the TX MAC \\
     recovered receive clock, one per cage & 161.13 MHz, recovered & Each GTY channel's own receive clock. Only the gearbox, block lock, descrambler and the write side of \module{eth\_rx\_cdc} \\
     system clock (\sig{clk\_100m}) & 100 MHz & Board oscillator. Transceiver reset controller, status synchronisers, and the host clock of \module{top\_nic} (JTAG) \\
-    host clock, PCIe top & 250 MHz & The XDMA's AXI clock. Host clock of \module{top\_nic\_pcie} \\
+    host clock, PCIe tops & 250 MHz & The XDMA's AXI clock in \module{top\_nic\_pcie} and \module{top\_t2t\_pcie} \\
     PCIe reference clock & from the slot & Feeds the XDMA only; asynchronous to all others \\
     \bottomrule
   \end{tabularx}

@@ -98,7 +98,7 @@ SYNC_STAGES ?= 1
 GT_BYPASS   ?= 1
 FLOWS       ?= 0
 ETH_LL_OUT  := build/hw/eth_ll_sync$(SYNC_STAGES)$(if $(filter 1,$(GT_BYPASS)),_byp)
-VIVADO_BATCH = . $(VIVADO_SETTINGS) >/dev/null && vivado -mode batch -nojournal -nolog -notrace
+VIVADO_BATCH = . $(VIVADO_SETTINGS) >/dev/null && $(VIVADO_NICE) vivado -mode batch -nojournal -nolog -notrace
 eth-ll-bit:
 	@mkdir -p $(ETH_LL_OUT)
 	@cd $(ETH_LL_OUT) && $(VIVADO_BATCH) -source $(CURDIR)/scripts/build_eth_ll.tcl \
@@ -123,11 +123,11 @@ nic-pcie-bit:
 
 FEED_PORT ?= 0
 t2t-pcie-bit: FLOWS = 16
+t2t-pcie-bit: VIVADO_NICE = nice -n 19
 T2T_PCIE_OUT = build/hw/t2t_pcie_sync$(SYNC_STAGES)$(if $(filter 1,$(GT_BYPASS)),_byp)_flows$(FLOWS)_feed$(FEED_PORT)
 t2t-pcie-bit:
 	@mkdir -p $(T2T_PCIE_OUT)
-	@cd $(T2T_PCIE_OUT) && . $(VIVADO_SETTINGS) >/dev/null && \
-		nice -n 19 vivado -mode batch -nojournal -nolog -notrace -source $(CURDIR)/scripts/build_t2t.tcl \
+	@cd $(T2T_PCIE_OUT) && $(VIVADO_BATCH) -source $(CURDIR)/scripts/build_t2t.tcl \
 		-tclargs . $(SYNC_STAGES) $(GT_BYPASS) $(FLOWS) $(FEED_PORT) > vivado.out 2>&1; status=$$?; \
 		grep -E '^(T2T-PCIE-BUILD|ERROR|CRITICAL)' vivado.out; exit $$status
 

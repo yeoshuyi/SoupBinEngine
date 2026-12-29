@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 AS02MC04-BSP contributors
-# Non-project flow adapted from bsp/scripts/tcl/as02mc04_build.tcl. The BSP helper fixes the
-# implementation directives and stops after route, so run the timing passes here.
+# Non-project flow adapted from bsp/scripts/tcl/as02mc04_build.tcl. bsp::build has no
+# implementation directives and writes the bitstream before checking timing.
 #   vivado -mode batch -source scripts/build_t2t.tcl -tclargs <out> <sync> <bypass> <flows> <feed>
 
 set root [file normalize [file join [file dirname [info script]] ..]]
@@ -62,7 +62,8 @@ phys_opt_design -directive AggressiveExplore
 route_design -directive Explore
 phys_opt_design -directive AggressiveExplore
 
-# Apply the FIFO reader waivers after physical optimisation so they include register replicas.
+# Record the FIFO endpoints before waiving them, including physical optimisation replicas.
+report_cdc -details -file $out/cdc_before_fifo_waivers.rpt
 read_xdc $root/constraints/t2t_fifo.xdc
 report_timing_summary -max_paths 10 -file $out/timing_summary.rpt
 report_utilization -file $out/utilization.rpt

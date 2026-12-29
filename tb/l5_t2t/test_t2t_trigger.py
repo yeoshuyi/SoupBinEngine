@@ -406,6 +406,21 @@ def record(cfg: Cfg, f: Frame, m: Msg, now: int) -> dict[str, int]:
 
 
 @cocotb.test()
+async def book_id_holds_between_valid_words(dut: Any) -> None:
+    """An empty receive FIFO can change cam_word while its next word is being written."""
+    bench = Bench(dut)
+    await bench.start()
+    for book in (0x12345678, 0xABCDEF01):
+        cam = bench.now
+        bench.at(cam, cam_valid=1, cam_kind=1 << 5, cam_word=book)
+        bench.at(cam + 1, cam_word=book ^ 0xFFFFFFFF)
+        await bench.run(2)
+        assert bench.states[-1] == (cam + 1, book, 0)
+        assert not bench.out("state_valid")
+        assert bench.out("state_obid") == book
+
+
+@cocotb.test()
 async def go_comes_at_the_models_fire_cycle_in_both_modes(dut: Any) -> None:
     """Every tapped type at every alignment, both start lanes and both modes: the go cycle is the
     model's fire, one after take (the match cycle or one after the field record). The

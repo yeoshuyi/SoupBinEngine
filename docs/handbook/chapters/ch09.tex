@@ -4,12 +4,10 @@
 The card is meant to trade on its own, in about 20 clock cycles (some \qty{120}{ns}) from the start of a market-data frame on the wire to the start of its order (\cref{ch:t2t}).
 Everything around that decision is software: the order book the strategy reads, the rules that tell the card what to buy, the order sessions the card sends on, the exchange the card trades against, and a web console that shows the whole loop and drives it.
 This chapter describes that software.
-One fact shapes it: the flow table, the stamper and the trading block with its feed trigger are
-RTL, but the block is not in a board bitstream, and the console's card is still a Python model
-(\file{sw/hal/mock\_t2t.py}).
-The software drives the model and the RTL through the same registers, so it does not change when
-the block moves into the bitstream.
-It is Python, it lives in \file{sw/} and \file{tools/}, and it runs unchanged against three different cards: the RTL in simulation, a Python model of the card, and the board.
+The Python software in \file{sw/} and \file{tools/} drives the RTL and the card model
+(\file{sw/hal/mock\_t2t.py}) through the same registers.
+The \module{top\_t2t\_pcie} image exposes the trading block over PCIe.
+The console's hardware mode still runs the rules on the host.
 
 The chapter has five parts.
 \Cref{sec:sw-map} maps the packages.
@@ -1204,9 +1202,9 @@ Credits are then a budget per rule name, not per version of the rule.
 
 The same image runs in two places.
 On the block it runs over a \module{CsrBus}.
-Today that bus leads to \texttt{MockNic(t2t=True)}, whose trigger model answers at the block's register addresses.
-The same code will drive the block over PCIe or JTAG once it is in a bitstream.
-On the host executor (\file{host.py}) it runs for a card without the trigger RTL.
+The block's registers occupy window~9 in \module{top\_t2t\_pcie}.
+In \texttt{MockNic(t2t=True)} the trigger model answers at the same addresses.
+The console uses the host executor (\file{host.py}) in hardware mode.
 The host executor runs the card model on the feed frames the host receives and sends its orders through the order sessions on the host rather than the card's stamper.
 It is slower, but it trades the same rules with the same gates, counters and log.
 
@@ -1302,7 +1300,7 @@ Mode & Exchange & Card \\
 \midrule
 \texttt{mock} & The lab exchange, in process, on model time. & The \module{MockNic} card model. The rules run on its trigger (executor \texttt{model}) or on the host executor (\texttt{host}). \\
 \texttt{netns} & The exchange daemon in its network namespace, through its TAP, on the wall clock. & As in mock. \\
-\texttt{hw} & The exchange daemon on the partner NIC (X520), over the fibre. & The card over PCIe, with the host executor (\texttt{host}). Its own trigger (\texttt{card}) waits for the trigger RTL. \\
+\texttt{hw} & The exchange daemon on the partner NIC (X520), over the fibre. & The card over PCIe. The console supports only the host executor (\texttt{host}) in this mode. \\
 \bottomrule
 \end{tabularx}
 \end{table}
@@ -1823,12 +1821,12 @@ After a close, a second console logs in at once and has the directory from the r
 \toprule
  & Mock mode & Netns mode & Hardware \\
 \midrule
-Card & \module{MockNic} & \module{MockNic} & the board (JTAG or PCIe) \\
+Card & \module{MockNic} & \module{MockNic} & the board over PCIe \\
 Exchange & lab, userspace stack & daemon on kernel sockets & the daemon on the X520 port \\
 Cable & \module{Cable}, in process & \module{Cable} with a TAP & SFP cable \\
 Clock & model time, 1 ms steps & wall clock & wall clock \\
 Needs root & no & yes, for the namespace & yes, for the namespace \\
-Timing numbers & modelled & the cable's, on the wall clock & the daemon's kernel timestamps (no trigger in the bitstream yet) \\
+Timing numbers & modelled & the cable's, on the wall clock & the daemon's kernel timestamps with the host executor \\
 \bottomrule
 \end{tabularx}
 \end{table}

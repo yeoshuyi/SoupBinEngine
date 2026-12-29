@@ -28,6 +28,7 @@ from collections import Counter, deque
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from itertools import islice, pairwise
+from typing import Protocol
 
 from sw.apps.console.capture import Capture
 from sw.apps.console.rules import Change, diff, problem_dict
@@ -41,10 +42,10 @@ from sw.apps.t2tsession.session import TOKEN, OrderSession, OrderStatus, Session
 from sw.book.market import MarketBook, Update
 from sw.flow.port_share import PortShare, route
 from sw.flow.tcp import Endpoint, TcpClient
-from sw.hal.csr import BusError
+from sw.hal.csr import BusError, CsrBus
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import DMA_REGIONS, Nic, NicError, RxFrame
-from sw.hal.t2t import CREDIT_MAX, Reason, T2t, T2tError
+from sw.hal.t2t import CREDIT_MAX, LogRecord, Reason, T2t, T2tError
 from sw.hal.xdma import XdmaBus
 from sw.pktio.profile import Profile
 from sw.strategy.api import BboLifter, Book, Runner
@@ -240,10 +241,30 @@ class SetHeartbeat:
     on: bool
 
 
+class Tap(Protocol):
+    """Observe one card or model run from the owner thread."""
+
+    def start(self, bus: CsrBus) -> CsrBus: ...
+    def on_frames(self, frames: list[RxFrame]) -> None: ...
+    def on_records(self, records: list[LogRecord]) -> None: ...
+    def stop(self, bus: CsrBus) -> None: ...
+
+
+@dataclass(frozen=True)
+class AddTap:
+    tap: Tap
+
+
+@dataclass(frozen=True)
+class RemoveTap:
+    pass
+
+
 Command = (
     Kill | Unkill | DisarmAll | ApplyRules | ValidateRules | GetRules | GetTelemetry | Rearm | TopUp
     | SetGlobals
     | SetStrategy | SetBot | PlayerOrder | SessionOrder | SessionCancel | SetHeartbeat
+    | AddTap | RemoveTap
 )  # fmt: skip
 
 
@@ -403,6 +424,7 @@ class Runtime:
             except (OSError, ValueError, ControlError) as e:
                 raise ConsoleError(f"the exchange daemon at {c.exchange}: {e}") from e
         self.sessions: list[OrderSession] = []
+        self._tap: tuple[Tap, CsrBus] | None = None
         self._closed = False
         self.actions: deque[tuple[int, str]] = deque(maxlen=200)
         self.errors: deque[str] = deque(maxlen=50)
@@ -597,7 +619,11 @@ class Runtime:
             return
         self._closed = True
         try:
-            self._log_out(timeout)
+            try:
+                if self._tap is not None:
+                    self._remove_tap()
+            finally:
+                self._log_out(timeout)
         finally:
             self.venue.close()
 
@@ -672,6 +698,8 @@ class Runtime:
             self.heartbeats += 1
             self._next_beat = self.venue.t + self.config.heartbeat_ms * 1_000_000
         records = self.controller.drain()
+        if self._tap is not None:
+            self._tap[0].on_records(records)
         for r in records:
             self.counters[r.reason] += 1
         self._refill_budget()
@@ -761,6 +789,8 @@ class Runtime:
             self.latency.on_row(self.capture.add(f.time_ns, "wire", way, f.frame))
         marks.append(time.perf_counter_ns())
         while rx := v.nic.receive(0):
+            if self._tap is not None:
+                self._tap[0].on_frames(rx)
             for frame in rx:
                 self.capture.add(v.t, "host", "to_host", frame.data, frame.bad)
                 if not frame.bad:
@@ -811,6 +841,19 @@ class Runtime:
 
     # ------------------------------------------------------------------ commands
 
+    def _set_bus(self, bus: CsrBus) -> None:
+        # Flows already handed to sessions keep the NIC's register block.
+        nic = self.venue.nic
+        nic.bus = nic.regs.bus = self.controller.t2t.regs.bus = bus
+
+    def _remove_tap(self) -> None:
+        if self._tap is None:
+            raise ConsoleError("no tap installed")
+        tap, bus = self._tap
+        self._tap = None
+        self._set_bus(bus)
+        tap.stop(bus)
+
     def _run_commands(self) -> None:
         while True:
             with self._lock:
@@ -825,7 +868,17 @@ class Runtime:
             ticket.done.set()
 
     def _do(self, cmd: Command) -> object:
-        if isinstance(cmd, Kill):
+        if isinstance(cmd, AddTap):
+            if self.host is not None:
+                raise ConsoleError("a tap needs the card or model executor")
+            if self._tap is not None:
+                raise ConsoleError("a tap is already installed")
+            bus = self.venue.nic.bus
+            self._set_bus(cmd.tap.start(bus))
+            self._tap = cmd.tap, bus
+        elif isinstance(cmd, RemoveTap):
+            self._remove_tap()
+        elif isinstance(cmd, Kill):
             self.controller.kill()
             self._log("KILL set")
         elif isinstance(cmd, Unkill):

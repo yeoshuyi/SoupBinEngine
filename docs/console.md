@@ -402,9 +402,11 @@ sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m tests.hw.console_soak \
     --mode netns --executor model --seconds 300 --log /tmp/console_netns.log
 ```
 
-For the board use `top_t2t_pcie` and the daemon on `ens16f0`. Set `T` and `C` to the
-independently calibrated timing tolerance and signed receive offset in card cycles.
-Both arguments are required. See [Offline replay](card_replay.md#offline-replay).
+For the board use `top_t2t_pcie` and the daemon on `ens16f0`. Set `T` to the calibrated
+timing tolerance in card cycles; it is required. `--offset C` fixes the signed receive
+offset, which otherwise comes from the run's median. To calibrate, run with a wide `T`,
+read the distributions the replay prints, and replay the same journal again with the
+tolerance they justify. See [Offline replay](card_replay.md#offline-replay).
 
 ```bash
 sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m tests.hw.console_soak \

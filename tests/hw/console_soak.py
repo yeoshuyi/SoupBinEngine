@@ -530,7 +530,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--mode", choices=("hw", "netns"), default="hw")
     p.add_argument("--journal", type=Path, metavar="DIR")
     p.add_argument("--tolerance", type=int, help="calibrated timing tolerance in card cycles")
-    p.add_argument("--offset", type=int, help="calibrated sof minus ts_sof in card cycles")
+    p.add_argument(
+        "--offset", type=int,
+        help="calibrated sof minus ts_sof in card cycles (default: the run's median)",
+    )  # fmt: skip
     p.add_argument("--link-pull", action="store_true", help="prompt for a port 0 cable pull")
     p.add_argument("--exchange", default="/run/soupbin/exch.sock", help="the daemon's socket")
     p.add_argument("--netns", default="exch", help="the daemon's network namespace")
@@ -542,8 +545,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     if args.executor == "card":
         if args.mode != "hw":
             p.error("--executor card needs --mode hw")
-        if args.tolerance is None or args.offset is None or args.tolerance < 0:
-            p.error("--executor card needs calibrated --tolerance (non-negative) and --offset")
+        if args.tolerance is None or args.tolerance < 0:
+            p.error("--executor card needs a calibrated, non-negative --tolerance")
     else:
         if args.link_pull:
             p.error("--link-pull needs --executor card")

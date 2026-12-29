@@ -23,9 +23,11 @@ def test_arguments(tmp_path: Path) -> None:
     model = soak.parse_args(["--mode", "netns", "--executor", "model"])
     assert model.journal.parent == Path("/var/tmp/console_soak")
     assert model.tolerance == model.offset == 0
-    for args in ([], ["--tolerance", "1"], ["--offset", "2"]):
+    for args in ([], ["--offset", "2"], ["--tolerance", "-1"]):
         with pytest.raises(SystemExit):
             soak.parse_args(["--executor", "card", *args])
+    measured = soak.parse_args(["--executor", "card", "--tolerance", "1"])
+    assert measured.offset is None  # the replay takes the run's median
     card = soak.parse_args(
         [
             "--executor",

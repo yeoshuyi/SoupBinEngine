@@ -396,6 +396,7 @@ No GUI project is kept, so every build is reproducible from the repository and a
     \cmd{make eth-ll-bit} & Bring-up bitstream with the low-latency MAC and PCS, both cages (\file{scripts/build\_eth\_ll.tcl}); \texttt{SYNC\_STAGES=1|2}, \texttt{GT\_BYPASS=1|0} \\
     \cmd{make nic-bit} & Two-port NIC with JTAG host channel (\file{scripts/build\_nic.tcl}); \texttt{FLOWS=16} makes port 0 an order port \\
     \cmd{make nic-pcie-bit} & The NIC with PCIe (XDMA) as host channel \\
+    \cmd{make t2t-pcie-bit} & Tick-to-trade over PCIe, with orders on port~0 \\
     \cmd{make hw-eth-ll} & Load over JTAG and run the PMA loopback link test (about one minute) \\
     \cmd{make hw-eth-ll-latency} & Measure loop latency over 20 transceiver resets (\texttt{RESETS=20}, about two minutes) \\
     \cmd{make nic-tap} & Load the NIC and bridge its ports to Linux TAP devices \\
@@ -428,6 +429,16 @@ bsp::build -top $top \
 
 signoff $out $sync $tag
 \end{lstlisting}
+
+\subsection{Tick-to-trade over PCIe}
+
+\cmd{make t2t-pcie-bit} builds \module{top\_t2t\_pcie}.
+Port~0 sends orders on \texttt{FLOWS=16} TCP flows by default (range 1 to 16).
+\texttt{FEED\_PORT=0} selects the feed on the same port. Set it to 1 for the other cage.
+The defaults \texttt{SYNC\_STAGES=1} and \texttt{GT\_BYPASS=1} select one receive synchroniser stage and bypass the transceiver buffers.
+Both BAR~0 and DMA reach window~9 at \hex{120000} through the XDMA's 250\,MHz bus.
+\file{scripts/build\_t2t.tcl} constrains the command and result buses across to the line clock and runs physical optimisation before and after routing.
+The record of a passing build goes in \file{docs/evidence/top\_t2t\_build.log} with slack by clock, resource counts and sign-off results.
 
 \subsection{Sign-off}
 

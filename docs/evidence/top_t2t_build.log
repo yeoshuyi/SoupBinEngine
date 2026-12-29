@@ -1,0 +1,59 @@
+# AS02MC04 tick-to-trade over PCIe, top_t2t_pcie, xcku3p-ffvb676-1-e
+# Date    2026-12-29 UTC
+# Tool    Vivado 2025.1, build 6140274
+# Base    ff14676b7412c70cccd0655e9f9c854b6baafae2 plus the uncommitted board build for #225
+# Build   make t2t-pcie-bit, 37 min 38 s
+#         SYNC_STAGES=1 GT_BUFFER_BYPASS=1 FLOWS=16 FEED_PORT=0 S=4
+#         Explore placement and routing, AggressiveExplore physical optimisation before and after route.
+#         Final sign-off and bitstream generation from routed.dcp took 4 min 36 s after adding
+#         the FIFO reader waivers. The intra-clock and inter-clock timing tables were unchanged.
+# Output  build/hw/t2t_pcie_sync1_byp_flows16_feed0/top_t2t_pcie.bit
+#
+# Routed timing in ns, all clocks with setup and hold paths. The PCIe CPLL rows abbreviate
+# gen_cpll_cal_inst[n] ... bufg_gt_txoutclkmon_inst/O. TXOUTCLK[0] is the line clock.
+# The GT channel order is reversed, so rxoutclk_out[1] clocks port 0 and [0] clocks port 1.
+# Clock                                 WNS      WHS
+# clk_100m                            8.270    0.041
+# pcie_refclk                         6.556    0.022
+# host_clk                            0.168    0.012
+# pipe_clk                            0.617    0.012
+# GTYE4_CHANNEL_TXOUTCLKPCS[0]        3.398    0.110
+# GTYE4_CHANNEL_TXOUTCLKPCS[1]        4.932    0.081
+# GTYE4_CHANNEL_TXOUTCLK[0]           0.123    0.013
+# rxoutclk_out[0]                     0.957    0.046
+# rxoutclk_out[1]                     0.972    0.037
+# PCIe CPLL monitor[0]                6.805    0.052
+# PCIe CPLL monitor[1]                6.873    0.052
+# PCIe CPLL monitor[2]                6.472    0.052
+# PCIe CPLL monitor[3]                6.987    0.051
+# PCIe CPLL monitor[4]                6.712    0.066
+# PCIe CPLL monitor[5]                6.778    0.060
+# PCIe CPLL monitor[6]                6.513    0.059
+# PCIe CPLL monitor[7]                6.982    0.066
+# phy_clk_i/bufg_gt_intclk/O        999.177    0.059
+#
+# Design WNS 0.123 ns, WHS 0.012 ns, TNS 0.000 ns, THS 0.000 ns.
+# No failing setup, hold or pulse-width endpoints. No unconstrained internal endpoints.
+# Tightest setup path, 18 levels in the line clock, from u_watchdog/elapsed_reg[21]
+# to u_disarm/q_reg[0][mold_seq][34]/CE.
+#
+# Utilisation            Used   Available
+# LUT                   80009      162720
+# FF                    76623      325440
+# BRAM tiles            184.5         360
+# URAM                      1          48
+# DSP                       0        1368
+#
+# Sign-off
+# All 24 bus-skew constraints matched and passed. Minimum slack 2.608 ns.
+# Window 9 command and result skew 1.201 and 0.967 ns respectively, each limited to 4.000 ns.
+# CDC report, 0 unwaived critical findings. Warnings include CDC-2 (4), CDC-6 (16) and CDC-15 (2174).
+# Additional waivers cover 661 CDC-1 endpoints and 4 controls flagged by both CDC-10 and CDC-11.
+# All start at receive FIFO LUTRAM. The readers use the word after the Gray pointer crosses,
+# with a one-period max delay. The four controls are synchronous TX resets or enables (CDC-2).
+# Vivado synchroniser MTBF 2.43e+25 years. 102 of 2626 rows are UNDEFINED, none in window 9.
+# Receive pointer sign-off (20 bits), worst settle 3.206 ns, combined MTBF 1.23e+14 years
+# against a requirement of 1000 years.
+# DRC 0 errors, 22 RAM write-first collision advisories and 1 warning about nets without routable loads.
+# Bitstream written successfully.
+PASS

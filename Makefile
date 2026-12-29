@@ -16,7 +16,7 @@ SIM_DIRS := $(wildcard tb)
 SW_DIRS := $(wildcard sw tools)
 
 .PHONY: help venv lint lint-py lint-sh lint-sv tb-map gen gen-check sim test-sw hw-scan ooc \
-	eth-ll-bit hw-eth-ll hw-eth-ll-latency nic-bit nic-pcie-bit nic-tap as02dma hw-port0-duplex
+	eth-ll-bit hw-eth-ll hw-eth-ll-latency nic-bit nic-pcie-bit t2t-pcie-bit nic-tap as02dma hw-port0-duplex
 
 help:
 	@echo "make venv          create .venv with the simulation and dev tools (uv sync)"
@@ -34,6 +34,7 @@ help:
 	@echo "make nic-bit       build the two-port NIC bitstream (SYNC_STAGES, GT_BYPASS as above;"
 	@echo "                   FLOWS=16 makes port 0 an order port with 16 TCP flows)"
 	@echo "make nic-pcie-bit  the NIC with PCIe (XDMA) as the host channel"
+	@echo "make t2t-pcie-bit  tick-to-trade over PCIe (FLOWS=16, FEED_PORT=0)"
 	@echo "make nic-tap       load the NIC over JTAG and bridge its ports to TAP devices sbe0/1"
 	@echo "make hw-port0-duplex  port 0 against the exchange daemon on the partner NIC (JTAG, ~1 min)"
 	@echo "make as02dma       build the BSP's PCIe driver library (for the PCIe host backend)"
@@ -119,6 +120,16 @@ nic-pcie-bit:
 	@cd $(NIC_PCIE_OUT) && $(VIVADO_BATCH) -source $(CURDIR)/scripts/build_nic.tcl \
 		-tclargs . $(SYNC_STAGES) $(GT_BYPASS) pcie $(FLOWS) > vivado.out 2>&1; status=$$?; \
 		grep -E '^(BSP|NIC-PCIE-BUILD|ERROR|CRITICAL)' vivado.out; exit $$status
+
+FEED_PORT ?= 0
+t2t-pcie-bit: FLOWS = 16
+T2T_PCIE_OUT = build/hw/t2t_pcie_sync$(SYNC_STAGES)$(if $(filter 1,$(GT_BYPASS)),_byp)_flows$(FLOWS)_feed$(FEED_PORT)
+t2t-pcie-bit:
+	@mkdir -p $(T2T_PCIE_OUT)
+	@cd $(T2T_PCIE_OUT) && . $(VIVADO_SETTINGS) >/dev/null && \
+		nice -n 19 vivado -mode batch -nojournal -nolog -notrace -source $(CURDIR)/scripts/build_t2t.tcl \
+		-tclargs . $(SYNC_STAGES) $(GT_BYPASS) $(FLOWS) $(FEED_PORT) > vivado.out 2>&1; status=$$?; \
+		grep -E '^(T2T-PCIE-BUILD|ERROR|CRITICAL)' vivado.out; exit $$status
 
 as02dma:
 	$(MAKE) -s -C bsp/sw/as02dma BUILD=$(CURDIR)/build/as02dma $(CURDIR)/build/as02dma/libas02dma.so

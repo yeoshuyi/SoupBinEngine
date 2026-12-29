@@ -143,6 +143,7 @@ make hw-eth-ll-latency       # measure the loop latency through the transceivers
 make nic-bit                 # the two-port NIC, host over JTAG
 make nic-pcie-bit            # the same with PCIe as the host channel
 make nic-bit FLOWS=16        # build the JTAG image with an order port
+make t2t-pcie-bit            # tick-to-trade over PCIe (FLOWS=16, FEED_PORT=0)
 ```
 
 To use the NIC as a Linux network interface, [set up the TAP devices](docs/host.md#a-port-as-a-network-interface)

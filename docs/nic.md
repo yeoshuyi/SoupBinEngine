@@ -5,10 +5,10 @@
   an oversized frame causes a drop.
 - The host selects the transmit cage by writing to that port's ring.
 
-The diagram shows the interfaces in `nic_core`. Both board tops (`top_nic` and `top_nic_pcie`)
+The diagram shows the interfaces in `nic_core`. The NIC tops (`top_nic` and `top_nic_pcie`)
 leave the hot receive outputs unconnected and the hot transmit inputs idle. A rule that sends
 traffic only to the hot output therefore loses that traffic on these builds. Use the mirror bit
-to keep a host copy. The separate `top_t2t` design connects the feed decoder and order path.
+to keep a host copy. The [tick-to-trade build](#tick-to-trade-over-pcie) connects the trigger and order path.
 
 ```text
             ┌──────────────────────────── nic_port (one per cage) ──────────────────────────────┐
@@ -25,6 +25,7 @@ to keep a host copy. The separate `top_t2t` design connects the feed decoder and
 | `rtl/nic/nic_core.sv` | Both cages, the registers (`csr/nic.yaml`) and the host's AXI-Lite address map |
 | `rtl/board/top_nic.sv` | Adds the transceivers, with JTAG-to-AXI as the host channel |
 | `rtl/board/top_nic_pcie.sv` | Adds the transceivers, with PCIe (XDMA) as the host channel |
+| `rtl/board/top_t2t_pcie.sv` | Wraps `top_t2t` with the same PCIe and transceiver interfaces |
 | `rtl/l3_infra/axi_to_axil.sv` | The XDMA's DMA bursts as 32-bit AXI-Lite lanes, in address order |
 | `rtl/l3_infra/axil_arbiter.sv` | The BAR and DMA masters taking turns on `nic_core`'s host port |
 
@@ -168,3 +169,24 @@ The build runs the same sign-off checks as the bring-up design:
 
 Board tests need the card in a PCIe slot and cables to the X520. The PCIe image also needs the
 slot: on the riser the board has no PCIe reference clock.
+
+### Tick-to-trade over PCIe
+
+`make t2t-pcie-bit` builds `build/hw/t2t_pcie_sync1_byp_flows16_feed0/top_t2t_pcie.bit`
+with the defaults below. Changing a parameter selects a separate build directory.
+
+| Make variable | Default | Effect |
+|---|---|---|
+| `SYNC_STAGES` | 1 | One or two receive synchroniser stages |
+| `GT_BYPASS` | 1 | Bypass the transceiver buffers (0 keeps them) |
+| `FLOWS` | 16 | TCP flows on order port 0, from 1 to 16 |
+| `FEED_PORT` | 0 | Listen for triggers on port 0 or 1 |
+
+BAR 0 and DMA share the XDMA's 250 MHz host bus. Window 9 crosses into the line clock
+through `axil_cdc`. A BAR read at `0x120000` or the low word of a DMA beat there returns
+the [trading block](t2t.md) ID `0x54325431`. The trigger uses the MAC taps directly.
+The board leaves the separate feed decoder's session table idle.
+
+`scripts/build_t2t.tcl` runs physical optimisation before and after routing and applies
+the NIC sign-off checks. Record passing results in `docs/evidence/top_t2t_build.log`,
+including setup and hold slack by clock, utilisation, bus skew, CDC and synchroniser MTBF.

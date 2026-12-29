@@ -447,6 +447,7 @@ class Runtime:
                 )
             )
         self.market = MarketBook()
+        self.trigger_baseline: dict[Reason, int] = {}
         self.host: HostExecutor | None = None
         if c.executor is ExecutorKind.HOST:
             # the exchange stamps the wire with the venue's clock: real time unless modelled
@@ -470,6 +471,10 @@ class Runtime:
                 # The card keeps the previous run's tables across a restart. Its rules must
                 # have no credits when the new sessions take over the same flow numbers.
                 self.controller.disarm_all()
+                # The log and free-running counters survive too. Keep the old records
+                # out of the new controller's rule stats and latency samples.
+                self.controller.t2t.read_log()
+                self.trigger_baseline = self.controller.t2t.counters()
         self.framers = {
             i: (lambda packet, s=s: s.client.stamped_frame(packet, TOKEN))
             for i, s in enumerate(self.sessions)
@@ -578,6 +583,10 @@ class Runtime:
             thread.join()
             self._thread = None
             self._refuse_waiting()
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
 
     def close(self, timeout: float = 1.0) -> None:
         """Stop, log the sessions out and let go of the venue. The daemon's exchange outlives this
@@ -1006,8 +1015,11 @@ class Runtime:
 
     def _view(self) -> Snapshot:
         self._version += 1
+        sessions = tuple(self._session_view(i, s) for i, s in enumerate(self.sessions))
         if self._closed:  # a failed restart still publishes its error after releasing the bus
-            return replace(self.snapshot(), version=self._version, errors=tuple(self.errors))
+            return replace(
+                self.snapshot(), version=self._version, sessions=sessions, errors=tuple(self.errors)
+            )
         c, t2t = self.config, self.controller.t2t
         return Snapshot(
             version=self._version,
@@ -1019,7 +1031,7 @@ class Runtime:
             watchdog_expired=t2t.watchdog_expired,
             heartbeat=self.heartbeat_on,
             heartbeats=self.heartbeats,
-            sessions=tuple(self._session_view(i, s) for i, s in enumerate(self.sessions)),
+            sessions=sessions,
             books=tuple(self._book_view(spec) for spec in c.instruments),
             trades=tuple(self.trades),
             rules=tuple(self.controller.rule_stats()),

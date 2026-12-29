@@ -251,6 +251,11 @@ def collect(rt: Runtime) -> dict[str, object]:
     live = rt.controller.image
     hb = rt.controller.t2t.regs.read("hb_timeout")
     names = [r.name for r in live.ruleset.rules] if live is not None else []
+    # The card's 32-bit counters can wrap between setup and this read.
+    triggers = {
+        r.name: (value - rt.trigger_baseline.get(r, 0)) & 0xFFFFFFFF
+        for r, value in t2t.counters().items()
+    }
     return {
         "mode": rt.config.mode.value,
         "executor": rt.config.executor.value,
@@ -306,7 +311,7 @@ def collect(rt: Runtime) -> dict[str, object]:
                 for e in rt.controller.events[-EVENTS:]
             ],
         },
-        "triggers": {r.name: v for r, v in t2t.counters().items() if v},
+        "triggers": {name: count for name, count in triggers.items() if count},
         "latency": rt.latency.view(modelled),
         "exchange": {
             "stats": rt.venue.stats(),

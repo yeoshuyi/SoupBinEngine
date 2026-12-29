@@ -482,6 +482,10 @@ class FakeRuntime:
     def stop(self) -> None:
         self.calls.append("stop")
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def close(self) -> None:
         self._closed = True
         self.calls.append("close")

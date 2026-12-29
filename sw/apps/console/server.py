@@ -269,7 +269,7 @@ class Console:
         runs, and the page shows the old one stopped with the reason."""
         check_config(config)
         old.stop()
-        if not old._closed and old.controller.t2t.killed:  # a retry already passed this check
+        if not old.closed and old.controller.t2t.killed:  # a retry already passed this check
             old.start(self.speed)
             raise ConsoleError("clear KILL before a restart")
         old.close()

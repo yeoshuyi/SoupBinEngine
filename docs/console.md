@@ -97,7 +97,7 @@ second while it is shown:
 - **Risk:** KILL, arm-all, the watchdog and the time since its last kick, the poison limiter,
   each flow's token bucket and outstanding orders, each rule's credits, and the latest disarm
   events from the trigger's log.
-- **Trigger outcomes:** the block's counters by reason.
+- **Trigger outcomes:** the block's counts by reason since this run started.
 - **Latency:** from the trigger's log, the ingress frame's start to the fire and to the order
   frame's last beat; and tick-to-trade on the wire, from the capture time of the feed packet
   that carried the triggering message (by its MoldUDP64 sequence number) to that of the order
@@ -106,8 +106,9 @@ second while it is shown:
   model predicts the cycle counts.
 - **Order latency:** each order the host executor sends, timed on the exchange's side of the
   wire and plotted live (the latest 500 as stacked bars, and the spread of all kept ones).
-  This view stays empty for card and model orders because they bypass the host decision. The
-  daemon stamps both ends with the kernel's clock: the feed packet leaving the partner NIC and
+  With the card or model executor, the page hides the per-order plots and table and shows a
+  note explaining that orders bypass the host decision. For host orders, the daemon stamps
+  both ends with the kernel's clock: the feed packet leaving the partner NIC and
   the order arriving back on it, matched by the packet's MoldUDP64 sequence and the order's
   token. The host stamps the two points between with the same clock (the daemon runs on the
   same machine), which splits the total into three legs: feed to host (fibre, the card's receive
@@ -395,8 +396,9 @@ the fibre. The partner's receive CRC errors come from the daemon, which reads it
 interface's statistics.
 
 With `card`, telemetry reads the block's geometry, counters, KILL, arm state, credits and
-watchdog over PCIe. The runtime tracks the time since its last kick. It drains the log for
-rule outcomes, disarm events and trigger latency. The daemon's `wire` rows supply the two
+watchdog over PCIe. At startup the runtime discards pending log records and reads the counters
+as a baseline for this run's trigger counts. It tracks the time since its last kick and drains
+the log for rule outcomes, disarm events and trigger latency. The daemon's `wire` rows supply the two
 kernel timestamps for each matched commit. Without `--capture`, wire latency stays empty
 and the card's log still supplies the fire and order-out times.
 

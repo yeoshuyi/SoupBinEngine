@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterator
+from unittest.mock import Mock
 
 import pytest
 
@@ -22,12 +24,15 @@ from sw.apps.console.server import prepare
 from sw.apps.console.test_server import TOKEN, call
 from sw.apps.console.test_telemetry import telemetry
 from sw.apps.console.venue import LabVenue
+from sw.apps.t2tsession.session import OrderSession
+from sw.hal.flows import Flows
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import Nic
 from sw.hal.t2t import T2T_BASE, Reason, T2t
 from sw.hal.xdma import XdmaBus
 from sw.pktio.cable import Direction
 from sw.pktio.profile import Profile
+from sw.proto.moldudp64 import Packet
 from tools.mock_titan.bots import Players, standard_bots
 from tools.mock_titan.exchange import Exchange
 from tools.mock_titan.lab import T0, Lab
@@ -36,45 +41,48 @@ from tools.mock_titan.wire import WireFrame
 HW = Config(mode=Mode.HW, executor=ExecutorKind.CARD, exchange="/x", pci_address="test-card")
 
 
-def fake_hw(monkeypatch: pytest.MonkeyPatch, *, t2t: bool = True) -> None:
-    lab: Lab
+def fake_hw(monkeypatch: pytest.MonkeyPatch, *, t2t: bool = True) -> MockNic:
+    lab = Lab(Exchange(list(SPECS), list(ACCOUNTS)), flows=4, t2t=t2t)
+    players = Players(lab.exchange, standard_bots(list(SPECS), 3), lab.t)
+    for spec in SPECS:
+        players.set_mid(spec.order_book_id, 1000)
+    v = LabVenue(lab, players)
 
-    def open_card(*args: object, **kwargs: object) -> MockNic:
-        nonlocal lab
-        lab = Lab(Exchange(list(SPECS), list(ACCOUNTS)), flows=4, t2t=t2t)
-        return lab.card
+    def tick(t: int) -> None:
+        lab.card.cycles = (t - T0) * CARD_HZ // 10**9
+
+    def wire() -> list[WireFrame]:
+        frames = [
+            WireFrame(i, c.time_ns, c.direction is Direction.TO_CARD, c.frame)
+            for i, c in enumerate(lab.captured)
+            if not c.bad_fcs
+        ]
+        lab.captured.clear()
+        return frames
+
+    def replay() -> Iterator[Packet]:
+        publisher = lab.exchange.publisher
+        sent = publisher.next_sequence - 1
+        if sent:
+            yield Packet(publisher.session, 1, tuple(publisher.history[:sent]))
 
     def venue(path: str, profile: Profile, nic: Nic, depth: int) -> LabVenue:
         assert nic.bus is lab.card
-        lab.nic = nic
-        players = Players(lab.exchange, standard_bots(list(SPECS), 3), lab.t)
-        for spec in SPECS:
-            players.set_mid(spec.order_book_id, 1000)
-        v = LabVenue(lab, players)
-
-        def tick(t: int) -> None:
-            lab.card.cycles = (t - T0) * CARD_HZ // 10**9
-
-        def wire() -> list[WireFrame]:
-            frames = [
-                WireFrame(i, c.time_ns, c.direction is Direction.TO_CARD, c.frame)
-                for i, c in enumerate(lab.captured)
-                if not c.bad_fcs
-            ]
-            lab.captured.clear()
-            return frames
-
-        lab.before_step.append(tick)
-        monkeypatch.setattr(v, "card", None)
-        monkeypatch.setattr(v, "modelled", False)
-        monkeypatch.setattr(v, "cable", None)
-        monkeypatch.setattr(v, "captured", [])
-        monkeypatch.setattr(v, "take_wire", wire)
-        monkeypatch.setattr(v, "partner_rx_crc_errors", lambda: (None, "no capture interface"))
+        lab.nic = v.nic = nic
         return v
 
-    monkeypatch.setattr(XdmaBus, "open", open_card)
+    lab.before_step.append(tick)
+    monkeypatch.setattr(v, "card", None)
+    monkeypatch.setattr(v, "modelled", False)
+    monkeypatch.setattr(v, "cable", None)
+    monkeypatch.setattr(v, "captured", [])
+    monkeypatch.setattr(v, "take_wire", wire)
+    monkeypatch.setattr(v, "partner_rx_crc_errors", lambda: (None, "no capture interface"))
+    monkeypatch.setattr(v, "replay", replay)
+    monkeypatch.setattr(v, "close", getattr(lab.card, "close", v.close))
+    monkeypatch.setattr(XdmaBus, "open", lambda *args, **kwargs: lab.card)
     monkeypatch.setattr("sw.apps.console.runtime.HwVenue", venue)
+    return lab.card
 
 
 def test_card_executor_trades_on_the_nic_and_returns_both_flows(
@@ -113,16 +121,62 @@ def test_card_executor_trades_on_the_nic_and_returns_both_flows(
     assert not any(nic.flows().state(i).fpga for i in range(2))
 
 
+def test_restart_disarms_the_same_card_and_leaves_its_old_log_behind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    card = fake_hw(monkeypatch)
+    first = Runtime(HW)
+    block = first.controller.t2t
+    try:
+        block.set_credit(0, 3)
+        block.fire(0)
+    finally:
+        first.close()
+    assert block.credit(0) > 0
+    head = block.regs.read("log_head")
+    assert head != block.regs.read("log_tail")
+    commits = block.counters()[Reason.COMMITTED]
+    assert commits > 0
+    assert card.t2t is not None
+    card.t2t.counts[Reason.FIRED] = 0xFFFFFFFF  # the next fire wraps the counter
+
+    hand_off = OrderSession.hand_off
+
+    def check_card(session: OrderSession, flows: Flows, flow: int) -> None:
+        assert all(block.credit(i) == 0 for i in range(block.cam_entries))
+        assert block.regs.read("log_tail") == head
+        hand_off(session, flows, flow)
+
+    monkeypatch.setattr(OrderSession, "hand_off", check_card)
+    second = Runtime(HW)
+    try:
+        assert second.venue.nic.bus is card
+        assert all(s.on_card for s in second.sessions)
+        assert not second.latency.fire
+        block.fire(0)
+        second.step()
+        t = telemetry(second)
+        assert block.counters()[Reason.COMMITTED] == commits + 1
+        assert t["triggers"]["FIRED"] == t["triggers"]["COMMITTED"] == 1
+        assert t["latency"]["fire_ns"]["count"] == 1
+        assert sum(r.committed for r in second.controller.rule_stats()) == 1
+    finally:
+        second.close()
+
+
 @pytest.mark.parametrize("bar", [False, True])
 def test_card_executor_needs_the_trading_image(monkeypatch: pytest.MonkeyPatch, bar: bool) -> None:
+    close = Mock()
+    monkeypatch.setattr(MockNic, "close", close, raising=False)
     fake_hw(monkeypatch, t2t=False)
-    if bar:  # a refused BAR read returns all ones, the model raises a bus error
+    if bar:  # The BAR returns all ones. Without this override the model raises a bus error.
         read = MockNic.read32
         monkeypatch.setattr(
             MockNic, "read32", lambda self, a: 0xFFFFFFFF if a == T2T_BASE else read(self, a)
         )
     with pytest.raises(ConsoleError, match=r"tick-to-trade block.*make t2t-pcie-bit"):
         Runtime(HW)
+    close.assert_called_once_with()
 
 
 def test_card_executor_on_the_command_line_and_after_reset(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -178,7 +232,9 @@ def test_retry_after_a_failed_restart_never_reads_the_closed_card(
         fake_hw(monkeypatch, t2t=False)
         with pytest.raises(ConsoleError, match="make t2t-pcie-bit"):
             console.reset(2, ExecutorKind.CARD)
-        assert "make t2t-pcie-bit" in first.snapshot().errors[-1]
+        snap = first.snapshot()
+        assert "make t2t-pcie-bit" in snap.errors[-1]
+        assert all(s.state == "closed" and not s.on_card for s in snap.sessions)
         console.reset(3, ExecutorKind.HOST)
         assert console.runtime.snapshot().executor == "host"
     finally:

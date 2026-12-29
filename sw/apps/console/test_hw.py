@@ -164,6 +164,25 @@ def test_restart_disarms_the_same_card_and_leaves_its_old_log_behind(
         second.close()
 
 
+def test_a_run_that_never_closed_leaves_flows_the_next_run_takes_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    card = fake_hw(monkeypatch)
+    first = Runtime(HW)
+    flows = first.venue.nic.flows()
+    first.close()  # the exchange's sessions end; a killed console would leave them to time out
+    for i in range(2):  # as a killed console leaves the card: still owning both flows
+        flows.give(i)
+    second = Runtime(HW)
+    try:
+        assert second.venue.nic.bus is card
+        assert all(s.on_card for s in second.sessions)
+        assert second.card().flows_up == {0, 1}
+    finally:
+        second.close()
+    assert not any(flows.state(i).fpga for i in range(2))
+
+
 @pytest.mark.parametrize("bar", [False, True])
 def test_card_executor_needs_the_trading_image(monkeypatch: pytest.MonkeyPatch, bar: bool) -> None:
     close = Mock()

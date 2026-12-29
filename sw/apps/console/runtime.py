@@ -500,6 +500,12 @@ class Runtime:
                 # out of the new controller's rule stats and latency samples.
                 self.controller.t2t.read_log()
                 self.trigger_baseline = self.controller.t2t.counters()
+                # A console that died without closing leaves the card owning its flows, and
+                # the hand-off refuses to set up a flow the card owns. Its rules are disarmed.
+                flows = self.venue.nic.flows()
+                for i in range(flows.count):
+                    if flows.state(i).fpga:
+                        flows.take_back(i)
         self.framers = {
             i: (lambda packet, s=s: s.client.stamped_frame(packet, TOKEN))
             for i, s in enumerate(self.sessions)

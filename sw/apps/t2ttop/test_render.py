@@ -23,7 +23,7 @@ SNAPSHOT = {
          "stopped": []},
     ],
     "counters": [["COMMITTED", 8], ["BUSY", 2]],
-    "actions": [[100, "started"], [200, "rearmed"]],
+    "actions": [[1_798_675_200_338_000_000, "started"], [1_798_678_923_456_999_999, "rearmed"]],
     "errors": ["first failure", "second failure"],
 }  # fmt: skip
 RULES = {
@@ -53,8 +53,8 @@ def test_all_panels() -> None:
     assert any("COMMITTED=8" in row and "BUSY=2" in row and "FIRED=9" in row for row in rows)
     assert any("p50=1234" in row for row in rows)
     assert lines[-4:] == [
-        "  100 started",
-        "  200 rearmed",
+        "  00:00:00.338 started",
+        "  01:02:03.456 rearmed",
         "  ERROR first failure",
         "  ERROR second failure",
     ]
@@ -67,25 +67,41 @@ def test_global_gates_and_live_stats(risk: dict[str, bool]) -> None:
     assert any("D05 99 disarmed 3 lift" in " ".join(line.split()) for line in lines)
 
 
+def test_latency_uses_each_reported_percentile() -> None:
+    latency: dict[str, Any] = {
+        "fire_ns": {"count": 200, "min": 90, "p50": 100, "p99": 130, "max": 140},
+        "order_out_ns": None,
+        "wire_tick_to_trade_ns": {"count": 200, "min": 0, "p50": 1, "p99": 2, "max": 3},
+        "orders": [],
+    }
+    lines = render({}, {"latency": latency}, {}, 80, 30)
+    assert [" ".join(line.split()) for line in lines if "p50=" in line] == [
+        "Fire p50=100 p99=130 max=140",
+        "Order out p50=- p99=- max=-",
+        "Wire tick-to-trade p50=1 p99=2 max=3",
+    ]
+
+
 def test_histogram_uses_recent_totals_and_console_percentile_indices() -> None:
-    times = [0, 999, 1000, 9999, 10000, 99999, 100000, 999999, 1000000, 1000001]
+    times = [999, 1000, 1999, 2000, 4999, 5000, 5010, 9999, 10000, 19000]
     latency: dict[str, Any] = {
         "orders": [{"total_ns": t} for t in reversed(times)] + [{}, {"total_ns": None}],
         "order_ns": {"total": {"p50": 55}},
     }
     lines = render({}, {"latency": latency}, {}, 80, 30)
-    i = lines.index("Latency (ns)  p50=99999 p99=1000001 max=1000001")
-    assert [" ".join(row.split()) for row in lines[i + 1 : i + 6]] == [
-        "0-999 2 ##",
-        "1000-9999 2 ##",
-        "10000-99999 2 ##",
-        "100000-999999 2 ##",
-        "1000000+ 2 ##",
+    i = lines.index("Host orders (ns)  p50=5000 p99=19000 max=19000")
+    assert [" ".join(row.split()) for row in lines[i + 1 : -1]] == [
+        "0.5-<1 us 1 #",
+        "1-<2 us 2 ##",
+        "2-<5 us 2 ##",
+        "5-<10 us 3 ###",
+        "10-<20 us 2 ##",
     ]
     latency["orders"] = [{"total_ns": t} for t in range(200)]
     lines = render({}, {"latency": latency}, {}, 80, 30)
-    assert "Latency (ns)  p50=100 p99=198 max=199" in lines
-    assert any("200" in line and "#" in line for line in lines)
+    assert "Host orders (ns)  p50=100 p99=198 max=199" in lines
+    assert "0-<0.001 us 1 #" in [" ".join(row.split()) for row in lines]
+    assert " ".join(lines[-2].split()) == "0.1-<0.2 us 100 " + "#" * 59
 
 
 def test_priority_and_latest_events_on_resize() -> None:
@@ -104,7 +120,7 @@ def test_priority_and_latest_events_on_resize() -> None:
     for height in starts[1:]:
         assert render(SNAPSHOT, TELEMETRY, RULES, 100, height) == full[:height]
     short = render(SNAPSHOT, TELEMETRY, RULES, 100, starts[-1] + 3)
-    assert short[-2:] == ["  200 rearmed", "  ERROR second failure"]
+    assert short[-2:] == ["  01:02:03.456 rearmed", "  ERROR second failure"]
 
 
 def test_limits_and_terminal_control_characters() -> None:
@@ -131,7 +147,10 @@ def test_empty_views() -> None:
         "Instruments  -",
         "Disarm reasons  -",
         "Trigger counters  -",
-        "Latency (ns)  p50=- p99=- max=-",
+        "Latency (ns)",
+        "  Fire               p50=- p99=- max=-",
+        "  Order out          p50=- p99=- max=-",
+        "  Wire tick-to-trade p50=- p99=- max=-",
         "Event log  -",
     ]
 
@@ -156,4 +175,40 @@ def test_latest_disarm_per_book_and_reason() -> None:
     assert [line for line in lines if "DISARM_STATE" in line] == [
         "  U11 OBID=7 DISARM_STATE seq=13",
         "  D05 OBID=99 DISARM_STATE seq=12",
+    ]
+
+
+def test_global_disarm_and_book_zero() -> None:
+    events = [
+        {"reason": "DISARM_STATE", "sequence": 7, "order_book_id": 0},
+        {"reason": "DISARM_LINK", "sequence": 8, "order_book_id": 0},
+    ]
+    lines = render(SNAPSHOT, {"risk": {"events": events}}, RULES, 100, 40)
+    assert [line for line in lines if "DISARM_" in line] == [
+        "  all DISARM_LINK seq=8",
+        "  - OBID=0 DISARM_STATE seq=7",
+    ]
+
+
+def test_event_log_shares_rows_and_gives_the_odd_row_to_errors() -> None:
+    snap = {
+        "actions": [[0, "a"], [1_000_000_000, "b"], [2_000_000_000, "c"]],
+        "errors": ["x", "y", "z"],
+    }
+    height = render(snap, {}, {}, 100, 40).index("Event log") + 1
+    assert render(snap, {}, {}, 100, height + 3)[height:] == [
+        "  00:00:02.000 c",
+        "  ERROR y",
+        "  ERROR z",
+    ]
+    assert render({**snap, "errors": ["z"]}, {}, {}, 100, height + 4)[height:] == [
+        "  00:00:00.000 a",
+        "  00:00:01.000 b",
+        "  00:00:02.000 c",
+        "  ERROR z",
+    ]
+    assert render({**snap, "actions": []}, {}, {}, 100, height + 3)[height:] == [
+        "  ERROR x",
+        "  ERROR y",
+        "  ERROR z",
     ]

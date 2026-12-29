@@ -6,7 +6,7 @@ import json
 from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .render import View
 
@@ -15,6 +15,11 @@ type Frame = tuple[View, View, View]
 
 class FetchError(Exception):
     """A status safe to show on the screen, without request or response data."""
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        return None
 
 
 class Client:
@@ -31,9 +36,11 @@ class Client:
             or parts.fragment
         ):
             raise FetchError("Use the console base URL without credentials or query parameters")
+        if not token or not token.isascii() or not token.isprintable():
+            raise FetchError("Invalid console token")
         self.url = url.rstrip("/")
         self._token = token
-        self._opener = build_opener(ProxyHandler({}))
+        self._opener = build_opener(ProxyHandler({}), _NoRedirect())
 
     def _get(self, view: str) -> View:
         try:
@@ -46,6 +53,8 @@ class Client:
             return data
         except HTTPError as exc:
             exc.close()
+            if 300 <= exc.code < 400:
+                raise FetchError(f"{view}: console redirected") from None
             hint = " (check token and console host)" if exc.code in (401, 403) else ""
             raise FetchError(f"{view}: HTTP {exc.code}{hint}") from None
         except (OSError, HTTPException):

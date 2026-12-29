@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left
 from textwrap import wrap
 from typing import Any
 
 type View = dict[str, Any]
-
-# Lower bounds in ns. Keep the scale fixed as the sample window moves.
-BUCKETS = (0, 1_000, 10_000, 100_000, 1_000_000)
 
 
 def _text(value: object) -> str:
@@ -113,34 +110,70 @@ def _disarms(risk: View, symbols: dict[int, str]) -> list[str]:
         latest.setdefault((book, reason), _text(event.get("sequence")))
     if not latest:
         return ["Disarm reasons  -"]
-    return ["Disarm reasons"] + [
-        f"  {_text(symbols.get(book))} OBID={_text(book)} {_text(reason)} seq={seq}"
-        for (book, reason), seq in latest.items()
-    ]
+    lines = ["Disarm reasons"]
+    for (book, reason), seq in latest.items():
+        target = f"{_text(symbols.get(book))} OBID={_text(book)}"
+        if book == 0 and reason != "DISARM_STATE":
+            target = "all"
+        lines.append(f"  {target} {_text(reason)} seq={seq}")
+    return lines
 
 
 def _latency(latency: View, width: int) -> list[str]:
+    lines = ["Latency (ns)"]
+    for label, key in (
+        ("Fire", "fire_ns"),
+        ("Order out", "order_out_ns"),
+        ("Wire tick-to-trade", "wire_tick_to_trade_ns"),
+    ):
+        spread = latency.get(key) or {}
+        stats = " ".join(f"{k}={_text(spread.get(k))}" for k in ("p50", "p99", "max"))
+        lines.append(f"  {label:18} {stats}")
+
     times = sorted(
         t
         for order in latency.get("orders") or []
         if isinstance(t := order.get("total_ns"), int) and t >= 0
     )
     if not times:
-        return ["Latency (ns)  p50=- p99=- max=-"]
+        return lines
     # Match the console's Spread.of indices, over just the orders on this page.
     n = len(times)
-    lines = [f"Latency (ns)  p50={times[n // 2]} p99={times[n * 99 // 100]} max={times[-1]}"]
-    counts = [0] * len(BUCKETS)
-    for t in times:
-        counts[bisect_right(BUCKETS, t) - 1] += 1
+    lines.append(
+        f"Host orders (ns)  p50={times[n // 2]} p99={times[n * 99 // 100]} max={times[-1]}"
+    )
+    lines.extend(_histogram(times, width))
+    return lines
+
+
+def _histogram(times: list[int], width: int) -> list[str]:
+    """Bin sorted nanoseconds at 1, 2, 5 times each power of ten."""
+    bins = []
+    lower = start = 0
+    decade = 1
+    while lower <= times[-1]:
+        for upper in (decade, 2 * decade, 5 * decade):
+            if upper > times[0] and lower <= times[-1]:
+                end = bisect_left(times, upper, start)
+                bins.append((f"{lower / 1000:g}-<{upper / 1000:g} us", end - start))
+                start = end
+            lower = upper
+        decade *= 10
+
     space = max(1, width - 21)
-    scale = max(space, max(counts))
-    for i, count in enumerate(counts):
-        end = f"-{BUCKETS[i + 1] - 1}" if i + 1 < len(BUCKETS) else "+"
-        label = f"{BUCKETS[i]}{end}"
+    scale = max(space, max(count for _, count in bins))
+    lines = []
+    for label, count in bins:
         bar = "#" * ((count * space + scale - 1) // scale)
         lines.append(f"  {label:13} {count:4} {bar}".rstrip())
     return lines
+
+
+def _model_time(ns: int) -> str:
+    seconds, ms = divmod(ns // 1_000_000, 1000)
+    minutes, seconds = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours % 24:02}:{minutes:02}:{seconds:02}.{ms:03}"
 
 
 def _events(snap: View, room: int) -> list[str]:
@@ -152,7 +185,7 @@ def _events(snap: View, room: int) -> list[str]:
     action_count = min(len(actions), room - error_count)
     return [
         "Event log",
-        *(f"  {_text(t)} {_text(msg)}" for t, msg in actions[len(actions) - action_count :]),
+        *(f"  {_model_time(t)} {_text(msg)}" for t, msg in actions[len(actions) - action_count :]),
         *(f"  ERROR {_text(msg)}" for msg in errors[len(errors) - error_count :]),
     ]
 

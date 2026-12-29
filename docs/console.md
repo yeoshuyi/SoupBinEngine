@@ -39,8 +39,11 @@ The page trades, so the server is careful about who reaches it:
 
 ## t2ttop
 
-Run the read-only terminal dashboard alongside a running console. The default address is
-`http://127.0.0.1:8410`. For a remote console, pass its base URL without the page's query string.
+The read-only dashboard defaults to `http://<this machine's Tailscale IPv4>:8410`.
+If Tailscale has no address, the dashboard falls back to `http://127.0.0.1:8410`.
+For a console started with `--host 127.0.0.1`, use `--url http://127.0.0.1:8410` even
+when Tailscale is up. For a remote console, pass its base URL without the page's query
+string. A MagicDNS name in the URL requires `--allow-host` with that name on the console.
 
 ```bash
 python -m sw.apps.t2ttop                          # use the console's CONSOLE_TOKEN
@@ -54,10 +57,11 @@ to `/api/snapshot`, `/api/telemetry` and `/api/rules`. It never prints the token
 
 The header shows the mode, executor, kill switch, watchdog, heartbeat and frame count.
 Below it are sessions by partition, instruments by symbol and Order Book ID (OBID) with
-arming state, credits and rule outcomes, recent disarms, trigger counters, order latency
-and the latest actions and errors. The histogram, p50, p99 and maximum use the recent host
-orders' total latency in nanoseconds. A dash means no data. Short terminals lose the bottom
-panels first.
+arming state, credits and rule outcomes, recent disarms, trigger counters, latency and
+the latest actions and errors. The latency panel shows p50, p99 and maximum times in
+nanoseconds from ingress to fire, from ingress to order out and from tick to trade on
+the wire. Recent host orders also get a summary of their total latency and a histogram
+in microseconds. A dash means no data. Short terminals lose the bottom panels first.
 
 The screen refreshes every 0.5 seconds by default. Press `q` to quit. Use `--once` for one
 plain-text frame. It exits with status 0 on success or 1 if the fetch fails.

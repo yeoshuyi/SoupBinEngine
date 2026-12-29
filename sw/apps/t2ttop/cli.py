@@ -8,9 +8,12 @@ import math
 import os
 import shutil
 import sys
+import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
+
+from sw.apps.console import server
 
 from .client import Client, FetchError, Frame
 from .render import render
@@ -18,18 +21,17 @@ from .render import render
 
 def _token(path: Path | None) -> str:
     try:
-        token = path.read_text().strip() if path else os.environ.get("CONSOLE_TOKEN", "")
+        token = path.read_text().removesuffix("\n") if path else os.environ.get("CONSOLE_TOKEN", "")
     except (OSError, UnicodeError):
         raise FetchError("Cannot read token file") from None
     if not token:
         raise FetchError("Set CONSOLE_TOKEN or supply --token-file")
-    if not token.isascii() or not token.isprintable():
-        raise FetchError("Invalid console token")
     return token
 
 
 def dashboard(screen: curses.window, fetch: Callable[[], Frame], interval: float) -> None:
-    screen.timeout(max(1, round(interval * 1000)))
+    with suppress(curses.error):
+        curses.curs_set(0)
     while True:
         try:
             frame = fetch()
@@ -44,14 +46,21 @@ def dashboard(screen: curses.window, fetch: Callable[[], Frame], interval: float
             with suppress(curses.error):
                 screen.addstr(i, 0, line)
         screen.refresh()
-        if screen.getch() == ord("q"):
-            return
+        deadline = time.monotonic() + interval
+        while (remaining := deadline - time.monotonic()) > 0:
+            screen.timeout(math.ceil(remaining * 1000))
+            key = screen.getch()
+            if key == ord("q"):
+                return
+            if key in (curses.ERR, curses.KEY_RESIZE):
+                break
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m sw.apps.t2ttop", description=__doc__)
     parser.add_argument(
-        "--url", default="http://127.0.0.1:8410", help="console base URL (default: %(default)s)"
+        "--url",
+        help=f"console base URL (default: Tailscale IPv4 or 127.0.0.1, port {server.DEFAULT_PORT})",
     )
     parser.add_argument(
         "--token-file", type=Path, help="read the token here instead of $CONSOLE_TOKEN"
@@ -64,6 +73,9 @@ def main(argv: list[str] | None = None) -> int:
     if not math.isfinite(args.interval) or args.interval <= 0:
         parser.error("--interval must be positive and finite")
     try:
+        if args.url is None:
+            host = server.tailscale_ipv4() or "127.0.0.1"
+            args.url = f"http://{host}:{server.DEFAULT_PORT}"
         client = Client(args.url, _token(args.token_file))
         if args.once:
             width, height = shutil.get_terminal_size(fallback=(120, 40))

@@ -25,6 +25,10 @@ position moves during readback, the tap retries up to three attempts in total to
 pause between watchdog kicks. Entries already queued in the receive and log rings still
 reach the console and are skipped by the journal.
 
+The model runs on the owner thread. The snapshot copies its two banks directly while
+the model is idle, so emulating thousands of table reads cannot stall the heartbeat.
+On hardware the snapshot reads both banks through the register interface.
+
 Remove the tap during a quiet interval with no order in flight. Both removal and runtime
 close check the port-0 receive head, log head and `mold_next` before and after reading the
 32 counters. If these move on all three attempts, recording fails without writing
@@ -41,7 +45,8 @@ eight ASCII bytes shown below. Integers are little-endian, without padding.
 | File | Header | Contents |
 | --- | --- | --- |
 | `snapshot.bin` | `CARDST01` | `read_snapshot` returns the initial registers, credits, banks and flows. |
-| `writes.bin` | `WRITES01` | `read_writes` yields `<QII?II` rows in bus order. Each holds host monotonic ns, byte address, value, bracket flag and the two readings of `mold_next_lo`. |
+| `writes.bin` | `WRITES01` | Hardware and older model recordings use `<QII?II` rows in bus order. Each holds host monotonic ns, byte address, value, bracket flag and the two readings of `mold_next_lo`. |
+| `writes.bin` | `WRITES02` | Model recordings use `<QII?IIQ` rows. The final 64-bit word gives the model cycle of the write. |
 | `frames.bin` | `FRAMES01` | `read_frames` yields port-0 `RxFrame`s in receive order. Each `<Q?H` header holds `ts_sof` in card cycles, the bad-FCS flag and the byte count, followed by the frame without FCS. |
 | `end.bin` | `COUNTS01` | `read_counts` returns all 32 final counter words. Subtract the initial `t2t["count"]` values modulo 2³². |
 
@@ -56,8 +61,9 @@ the state bits in `ENABLE`. The register maps and captured geometry give the arr
 
 The bus records the entire trigger window and NIC flow and match registers, including masks.
 Writes that affect live decisions have feed positions immediately before and after the write.
-For staging and bookkeeping writes, `before` and `after` decode to `None`. Ignore `log_tail`
-when replaying. NIC ring traffic bypasses the journal.
+For staging and bookkeeping writes, `before` and `after` decode to `None`. The `read_writes`
+reader accepts both versions and returns `cycle=None` for `WRITES01`. NIC ring traffic
+bypasses the journal.
 
 ## Offline replay
 
@@ -93,11 +99,19 @@ Joined frames then use their checked `sof` to preserve the card's decision timin
 All other frames use `ts_sof + c`, including TCP segments that can cause DISARM_SESSION.
 Host monotonic timestamps play no part in this calculation.
 
-Writes keep bus order. Equal readings of `mold_next_lo` place the write after the frame
-holding the preceding message and before the next feed message. The model advances through
-the frame and any order completion before the next frame. Staging writes stay in bus order
-and become visible through their live commands. Replay ignores recorded `log_tail` writes
-and observes decisions directly, so a full simulated ring cannot hide a decision.
+Writes keep bus order. With `WRITES02`, replay merges writes and frames by model cycle,
+including TCP frames that leave the feed position unchanged. A credit rewrite can land
+after a trigger but before its order commits. The commit then spends one of the restored
+credits. Replay checks the feed bracket at the recorded cycle and rejects a clock that
+runs backwards.
+
+With `WRITES01`, equal readings of `mold_next_lo` place the write after the frame holding
+the preceding message and before the next feed message. Replay normally settles pending
+orders up to the next frame first. The console drains the log after processing each batch.
+If the next undrained feed decision still belongs to that batch, replay applies the writes
+at the end of the received frame and leaves the order pending. Replay uses `log_tail` as
+evidence of the drain only. It observes decisions directly, so a full simulated ring
+cannot hide a decision.
 
 A changing bracket is a straddle. Replay tries the earliest boundary first, then each
 successive message boundary through the closing reading, including boundaries inside a
@@ -106,8 +120,11 @@ reaches the selected message boundary and executes the write. The first trial re
 the window's records wins. No match or more than eight candidate positions fails the
 comparison.
 
-An all-entry WATCHDOG record dates the last kick at `sof - hb_timeout`. That date must
-fit its write interval. A host fire likewise uses its recorded `sof` within its interval.
+Without a write clock, an all-entry WATCHDOG record dates the last kick at
+`sof - hb_timeout`. That date must fit its write interval. When several undated kicks
+share a feed position between frames, replay keeps the first at the preceding frame
+and spaces the others evenly up to the next feed frame. This estimates their times
+during quiet intervals. A host fire uses its recorded `sof` within its interval.
 Inside a packet the interval runs from the selected message's end beat through the next
 message's end beat, both measured from the packet's start.
 

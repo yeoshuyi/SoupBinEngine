@@ -391,6 +391,44 @@ that long disarms every rule. The console logs any step past a quarter of the wa
 where its time went. Keep heavy jobs (synthesis, parallel test builds) off the machine during a
 soak: the one stall seen, about 16 minutes into an earlier run, came while they ran.
 
+### Recording and replaying the trigger
+
+Start the daemon with capture as above. Run the soak in place of the console, since it
+serves the page itself. For a five-minute rehearsal use the netns daemon with its TAP.
+The model must replay exactly, with both the timing tolerance and receive offset set to zero.
+
+```bash
+sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m tests.hw.console_soak \
+    --mode netns --executor model --seconds 300 --log /tmp/console_netns.log
+```
+
+For the board use `top_t2t_pcie` and the daemon on `ens16f0`. Set `T` and `C` to the
+independently calibrated timing tolerance and signed receive offset in card cycles.
+Both arguments are required. See [Offline replay](card_replay.md#offline-replay).
+
+```bash
+sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m tests.hw.console_soak \
+    --mode hw --executor card --tolerance "$T" --offset "$C" --seconds 3600 \
+    --log docs/evidence/console_hw_card_rules.log
+```
+
+The soak pauses the bots for ten seconds, snapshots the trigger, then enables the bots.
+The journal contains raw frames and trading state. It goes to `/var/tmp/console_soak/<UTC>`
+unless you give `--journal DIR` with a fresh private directory. Halfway through, the soak
+stops the heartbeat for two watchdog periods and checks that the strategy can trade again.
+At the end, KILL must stop new commits while its counter rises. Book and error checks
+finish before a temporary nftables rule in `exch` drops outgoing feed packets for up to
+two seconds. The log says when this test is skipped because `nft` or `exch` is missing.
+
+The soak then rearms under KILL, disarms every entry, checks both unkill confirmations
+and stops the bots. On the board it compares poisoned frames with the change in
+`ens16f0` receive CRC errors using `ethtool`. Add `--link-pull` for a prompted port 0
+disarm check after recording. The default run needs no cable pull. Replay runs offline
+after shutdown. Check the exit status and the final executor verdict, since the replay
+report has its own verdict.
+
+### Hardware telemetry and sessions
+
 `--pci` is optional: without it the first card is opened. The runtime sends and receives through the
 card's rings over PCIe, and polls the daemon every 20 ms as in netns mode; the console runs on the
 wall clock and sleeps up to 1 ms in a step when no frame waits in the card's ring. There is no cable

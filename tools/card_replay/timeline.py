@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 from statistics import median
 
@@ -106,26 +107,72 @@ class Timeline:
             for i in undated:
                 frame = self.frames[i]
                 self.frames[i] = Frame(frame.rx, frame.sof + self.offset, frame.positions)
-        self.dates = self._dates(rows, state.t2t["hb_timeout"][0])
+        # A pending order can complete at any point between two frames. Stop
+        # advancing early if the host accessed the block in that interval.
+        self.settle_until = [f.sof - 1 for f in self.frames[1:]] + [2**64 - 1]
+        # Only all-entry events date kicks. Stopped triggers also say WATCHDOG.
+        expiries = [r.sof for r in rows if r.reason == Reason.WATCHDOG and r.entry == ALL_ENTRIES]
+        self.last_expiry = max(expiries, default=0)
+        first = next(read_writes(self.path), None)
+        self.dates: dict[int, int] = {}
+        if first is not None and first.cycle is not None:
+            self.start = first.cycle
+            self._model_times()
+        else:
+            self.dates = self._dates(rows, state, expiries)
+            self.start = min(self.dates.values(), default=self.frames[0].sof if self.frames else 0)
+        if self.frames:
+            self.start = min(self.start, self.frames[0].sof)
 
     def index(self, position: int) -> int:
         if position not in self.positions:
             raise Mismatch(f"mold_next={position} absent from captured feed")
         return self.positions[position]
 
-    def _dates(self, rows: list[LogRecord], timeout: int) -> dict[int, int]:
-        """Only the all-entry event dates a kick. Stopped triggers also say WATCHDOG."""
-        expiries = [r.sof for r in rows if r.reason == Reason.WATCHDOG and r.entry == ALL_ENTRIES]
-        self.last_expiry = max(expiries, default=0)
-        if not expiries and not any(not r.msg_type and r.order_end for r in rows):
-            return {}
+    def _model_times(self) -> None:
+        """Never settle a pending order past the first write after a frame, including TCP."""
+        i = 0
+        last = self.start
+        for w in read_writes(self.path):
+            assert w.cycle is not None
+            if w.cycle < last:
+                raise Mismatch(f"model write at {w.cycle} precedes previous write at {last}")
+            last = w.cycle
+            before = i
+            while i < len(self.frames) and self.frames[i].sof < w.cycle:
+                i += 1
+            if i > before:
+                self.settle_until[i - 1] = w.cycle
+
+    def _dates(self, rows: list[LogRecord], state: Snapshot, expiries: list[int]) -> dict[int, int]:
+        """Infer timing for buses without a cycle counter."""
+        timeout = state.t2t["hb_timeout"][0]
+        wrap = 2 * BLOCK.register("geometry").field("log_records").get(state.t2t["geometry"][0])
+        tail = state.t2t["log_tail"][0]
+        drained = -((state.t2t["log_head"][0] - tail) % wrap)
+        batch = 0
         fires = iter(r.sof for r in rows if not r.msg_type and r.order_end)
         dates: dict[int, int] = {}
         kicks: list[tuple[int, int, int]] = []
         for n, w in enumerate(read_writes(self.path)):
+            reg = offset(w)
+            if reg == TAIL:
+                # The console drains after processing the batch. If the next
+                # record still belongs to this batch, the order was in
+                # flight through the writes preceding this drain.
+                drained += (w.value - tail) % wrap
+                tail = w.value
+                if (
+                    batch
+                    and 0 <= drained < len(rows)
+                    and rows[drained].msg_type
+                    and rows[drained].sof <= self.frames[batch - 1].sof
+                ):
+                    self.settle_until[batch - 1] = self.frames[batch - 1].sof
+                batch = 0
             if w.before is None:
                 continue
-            reg = offset(w)
+            batch = self.index(w.before)
             if reg == FIRE:
                 stamp = next(fires, None)
                 if stamp is None:
@@ -134,21 +181,40 @@ class Timeline:
             if reg == TIMEOUT or (reg == HB and w.value & 1):
                 if reg == TIMEOUT:
                     timeout = w.value
-                i = self.index(w.before)
-                kicks.append((n, self.frames[i - 1].sof if i else 0, timeout))
+                kicks.append((n, batch, timeout))
         for expiry in expiries:
-            for n, start, period in reversed(kicks):
+            for n, i, period in reversed(kicks):
+                start = self.frames[i - 1].sof if i else 0
                 if period and start <= expiry - period and n not in dates:
                     dates[n] = expiry - period
                     break
             else:
                 raise Mismatch(f"WATCHDOG sof={expiry} has no possible kick")
+        # Several kicks can share a feed position during a quiet interval.
+        # Keep the first at frame end and space the rest before the next feed.
+        for i, group in groupby(kicks, key=lambda kick: kick[1]):
+            indices = [n for n, _, _ in group]
+            if not i or len(indices) < 2 or any(n in dates for n in indices):
+                continue
+            start = self.frames[i - 1].sof
+            for frame in range(i, len(self.frames)):
+                if not self.frames[frame].positions:
+                    continue
+                end = self.frames[frame].sof
+                for j, n in enumerate(indices[1:], 1):
+                    dates[n] = start + (end - start) * j // len(indices)
+                break
         return dates
 
     def writes(self) -> Iterator[Placement]:
         cursor = 0
         for n, w in enumerate(read_writes(self.path)):
             if offset(w) == TAIL:
+                continue
+            if w.cycle is not None:
+                while cursor < len(self.frames) and self.frames[cursor].sof < w.cycle:
+                    cursor += 1
+                yield Placement(w, cursor, cursor, w.cycle)
                 continue
             if w.before is None or w.after is None:
                 yield Placement(w, cursor, cursor)

@@ -1,0 +1,34 @@
+    66.8  console in hw mode at http://100.73.23.111:8410/
+    66.8  card: register map 0x00010002, LinkStatus(qpll0_lock=True, tx_done=True, rx_done=True, block_lock=(True, False), power_good=(True, True), mod_abs=(False, True), los=(False, True), tx_fault=(False, True), cdc_overflow=(False, False), demux_overflow=(False, False))
+    76.8  rx_drops [7291, 0] at the start, [7291, 0] once draining
+    76.8  journal /var/tmp/console_soak/card10c
+   367.8  ok    WATCHDOG: 1 all-entry events, expired=True, credits=0
+   367.8  ok    no commits after expiry: last commit sof=1548426526127, expiry sof=[1550497563436]
+   368.0  ok    watchdog recovery: heartbeat=True, expired=False, strategy=True
+   378.0  30 samples, 56 commits, capture 15742 rows
+   666.8  ok    armed before KILL: credits=40
+   686.8  ok    KILL stops the orders: 0 commits while KILL landed, none in the 20 s after; exchange orders 1562 then 1562 (the bots' included)
+   686.8  ok    KILL counter rises: 301 stopped triggers
+   686.8  ok    host books equal the exchange's at the same feed message: 16682 comparisons, 0 mismatches, 59 samples
+   686.8  ok    no runtime errors: []
+   687.5  ok    MOLD_GAP under KILL: 1 packets dropped, 1 all-entry events, credits=0
+   687.5  ok    rearm under KILL: credits=40, commits=113
+   687.5  ok    disarm all: credits=0, commits=113
+   687.5  ok    wrong confirmation refused: killed=True
+   687.5  ok    CLEAR KILL: killed=False
+   687.5  ok    poisons: 0 poisoned frames, ens16f0 rx_crc_errors delta 0
+   687.5  ok    no frame dropped at the card: rx_drops after the start [0, 0], cdc_overflow (False, False), demux_overflow (False, False)
+   687.5  ok    tokens unique, throttle never exceeded, fills matched: 113 orders, 113 fills, 113 commits, exchange stats {'logins': 18, 'login_rejects': 0, 'orders': 1562, 'duplicate_tokens': 0, 'throttle_breaches': 0, 'malformed': 0, 'timeouts': 8, 'fills_lost': 0, 'frames_lost': 0}
+   687.5  ok    capture live: wire rows per minute: min 2705, total 30143
+   687.5  ok    only deliberate disarms: events ['WATCHDOG', 'MOLD_GAP']
+   687.5  ok    exchange accepted every commit: 113 accepted, 113 committed
+   687.5  ok    the rules still fire at the end: 58 commits after recovery within the last ten minutes
+   687.5  card port 0: Traffic(rx_frames=190982, rx_bytes=24279351, rx_fcs_errors=0, tx_frames=40661, tx_bytes=2594638, tx_fcs_errors=0)
+   756.9  replay frames=12854 c=-1 samples=6455 sof-ts_sof min/p50/p99/max=-1/-1/0/0 residual min/p50/p99/max=0/0/1/1 T=2 cycles
+   756.9  replay matched=8805 mismatches=0 straddles=94 boundaries=0
+   756.9  replay fire card-model min/p50/p99/max=0/1/1/2
+   756.9  replay order_end card-model min/p50/p99/max=0/1/1/2
+   756.9  replay verdict card-model min/p50/p99/max=0/0/0/0
+   756.9  replay counters=32/32 LOG_DROP=0
+   756.9  replay PASS
+   756.9  PASS: the console on the card over PCIe with the card executor

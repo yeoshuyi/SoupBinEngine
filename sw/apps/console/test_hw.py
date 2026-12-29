@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Iterator
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
@@ -25,7 +26,7 @@ from sw.apps.console.test_server import TOKEN, call
 from sw.apps.console.test_telemetry import telemetry
 from sw.apps.console.venue import LabVenue
 from sw.apps.t2tsession.session import OrderSession
-from sw.hal.flows import Flows
+from sw.hal.flows import Flow, Flows
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import Nic
 from sw.hal.t2t import T2T_BASE, Reason, T2t
@@ -162,6 +163,65 @@ def test_restart_disarms_the_same_card_and_leaves_its_old_log_behind(
         assert sum(r.committed for r in second.controller.rule_stats()) == 1
     finally:
         second.close()
+
+
+def test_a_run_that_never_closed_leaves_flows_the_next_run_takes_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    card = fake_hw(monkeypatch)
+    first = Runtime(HW)
+    flows = first.venue.nic.flows()
+    first.close()  # the exchange's sessions end; a killed console would leave them to time out
+    for i in range(2):  # as a killed console leaves the card: still owning both flows
+        flows.give(i)
+    second = Runtime(HW)
+    try:
+        assert second.venue.nic.bus is card
+        assert all(s.on_card for s in second.sessions)
+        assert second.card().flows_up == {0, 1}
+    finally:
+        second.close()
+    assert not any(flows.state(i).fpga for i in range(2))
+
+
+def test_host_executor_disarms_the_card_before_reclaiming_flows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    card = fake_hw(monkeypatch)
+    first = Runtime(HW)
+    flows = first.venue.nic.flows()
+    block = first.controller.t2t
+    first.close()
+    for i in range(2):
+        flows.give(i)
+    block.set_credit(0, 3)
+    take_back = Flows.take_back
+
+    def check_disarmed(table: Flows, index: int) -> Flow:
+        assert block.credit(0) == 0
+        return take_back(table, index)
+
+    monkeypatch.setattr(Flows, "take_back", check_disarmed)
+    second = Runtime(replace(HW, executor=ExecutorKind.HOST))
+    try:
+        assert second.venue.nic.bus is card
+        assert second.host is not None and not any(s.on_card for s in second.sessions)
+        assert not any(flows.state(i).fpga for i in range(2))
+    finally:
+        second.close()
+
+
+def test_host_executor_reclaims_flows_on_a_nic_without_a_trigger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    card = fake_hw(monkeypatch, t2t=False)
+    flows = Nic(card).flows()
+    flows.give(0)
+    rt = Runtime(replace(HW, executor=ExecutorKind.HOST))
+    try:
+        assert not flows.state(0).fpga
+    finally:
+        rt.close()
 
 
 @pytest.mark.parametrize("bar", [False, True])

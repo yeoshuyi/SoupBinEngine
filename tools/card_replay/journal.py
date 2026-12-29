@@ -6,6 +6,7 @@ import struct
 import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -13,16 +14,20 @@ from typing import BinaryIO
 from sw.apps.t2tlog import log
 from sw.hal.csr import WORD_BYTES, Access, Block, CsrBlock, CsrBus, WordBus
 from sw.hal.flows import Field, Flows
+from sw.hal.mock_nic import MockNic
 from sw.hal.nic import SYSMON_BASE, WINDOW_BYTES, Nic, RxFrame, ring_used
 from sw.hal.regmaps.nic import BLOCK as NIC
 from sw.hal.regmaps.t2t import BLOCK as T2T
 from sw.hal.t2t import ROW_WORDS, T2T_BASE, LogRecord, T2t, Table
 
 WRITES = b"WRITES01"
+MODEL_WRITES = b"WRITES02"
 FRAMES = b"FRAMES01"
 SNAPSHOT = b"CARDST01"
+MODEL_SNAPSHOT = b"CARDST02"
 COUNTS = b"COUNTS01"
 WRITE = struct.Struct("<QII?II")
+MODEL_WRITE = struct.Struct("<QII?IIQ")
 FRAME = struct.Struct("<Q?H")
 FLOW = struct.Struct(f"<{len(Field)}Q")
 TABLES: tuple[Table, ...] = tuple(table for table in Table if table != Table.LOG)
@@ -47,6 +52,7 @@ class Write:
     value: int
     before: int | None
     after: int | None
+    cycle: int | None = None
 
 
 class RecordingBus(WordBus):
@@ -55,7 +61,7 @@ class RecordingBus(WordBus):
     def __init__(self, bus: CsrBus, stream: BinaryIO) -> None:
         self.bus = bus
         self.stream = stream
-        stream.write(WRITES)
+        stream.write(MODEL_WRITES if isinstance(bus, MockNic) else WRITES)
 
     def read32(self, address: int) -> int:
         return self.bus.read32(address)
@@ -85,7 +91,11 @@ class RecordingBus(WordBus):
         before = self.bus.read32(MOLD) if live else 0
         self.bus.write32(address, value)
         after = self.bus.read32(MOLD) if live else 0
-        self.stream.write(WRITE.pack(stamp, address, value, live, before, after))
+        fields = stamp, address, value, live, before, after
+        if isinstance(self.bus, MockNic):
+            self.stream.write(MODEL_WRITE.pack(*fields, self.bus.cycles))
+        else:
+            self.stream.write(WRITE.pack(*fields))
 
 
 def _check(stream: BinaryIO, magic: bytes) -> None:
@@ -102,12 +112,15 @@ def _read(stream: BinaryIO, size: int) -> bytes:
 
 def read_writes(path: Path) -> Iterator[Write]:
     with path.open("rb") as stream:
-        _check(stream, WRITES)
-        while data := stream.read(WRITE.size):
-            if len(data) != WRITE.size:
+        magic = stream.read(len(WRITES))
+        if magic not in (WRITES, MODEL_WRITES):
+            raise ValueError("expected writes header")
+        layout = MODEL_WRITE if magic == MODEL_WRITES else WRITE
+        while data := stream.read(layout.size):
+            if len(data) != layout.size:
                 raise ValueError("truncated write")
-            stamp, addr, value, live, a, b = WRITE.unpack(data)
-            yield Write(stamp, addr, value, a if live else None, b if live else None)
+            stamp, addr, value, live, a, b, *cycle = layout.unpack(data)
+            yield Write(stamp, addr, value, a if live else None, b if live else None, *cycle)
 
 
 def read_frames(path: Path) -> Iterator[RxFrame]:
@@ -129,6 +142,7 @@ class Snapshot:
     credits: list[int]
     banks: list[dict[Table, list[list[int]]]]
     flows: list[dict[Field, int]]
+    cycle: int | None = None
 
     @property
     def active(self) -> int:
@@ -164,11 +178,18 @@ def _capture(nic: CsrBlock, t: T2t) -> Snapshot:
         regs["tbl_status"][0] = status
     try:
         credits = [t.credit(i) for i in range(t.cam_entries)]
-        active = T2T.register("bank").field("active").get(regs["bank"][0])
-        banks = [_bank(t, bank == active) for bank in range(2)]
+        # The owner also drives the model. Thousands of simulated CSR accesses can
+        # stall its heartbeat for a full watchdog period on a wall-clock venue.
+        bus = nic.bus
+        if isinstance(bus, MockNic) and bus.t2t is not None:
+            banks = deepcopy(bus.t2t.banks)
+        else:
+            active = T2T.register("bank").field("active").get(regs["bank"][0])
+            banks = [_bank(t, bank == active) for bank in range(2)]
         flows = Flows(nic)
         fields = [{f: flows.read(i, f) for f in Field} for i in range(flows.count)]
-        return Snapshot(nic_regs, regs, credits, banks, fields)
+        cycle = bus.cycles if isinstance(bus, MockNic) else None
+        return Snapshot(nic_regs, regs, credits, banks, fields, cycle)
     finally:
         t.regs.write("credit_sel", regs["credit_sel"][0])
         t.regs.write("tbl_addr", regs["tbl_cursor"][0])
@@ -197,7 +218,10 @@ def _words(stream: BinaryIO, count: int) -> list[int]:
 
 def write_snapshot(path: Path, state: Snapshot) -> None:
     with path.open("xb") as stream:
-        stream.write(SNAPSHOT)
+        if state.cycle is None:
+            stream.write(SNAPSHOT)
+        else:
+            stream.write(MODEL_SNAPSHOT + struct.pack("<Q", state.cycle))
         for block, regs in ((NIC, state.nic), (T2T, state.t2t)):
             for name, _ in _layout(block):
                 stream.write(_pack(regs[name]))
@@ -212,7 +236,10 @@ def write_snapshot(path: Path, state: Snapshot) -> None:
 
 def read_snapshot(path: Path) -> Snapshot:
     with path.open("rb") as stream:
-        _check(stream, SNAPSHOT)
+        magic = stream.read(len(SNAPSHOT))
+        if magic not in (SNAPSHOT, MODEL_SNAPSHOT):
+            raise ValueError("expected snapshot header")
+        cycle = struct.unpack("<Q", _read(stream, 8))[0] if magic == MODEL_SNAPSHOT else None
         nic = {name: _words(stream, n) for name, n in _layout(NIC)}
         t2t = {name: _words(stream, n) for name, n in _layout(T2T)}
         geometry = T2T.register("geometry")
@@ -238,7 +265,7 @@ def read_snapshot(path: Path) -> Snapshot:
         ]
         if stream.read(1):
             raise ValueError("trailing bytes in snapshot")
-        return Snapshot(nic, t2t, credits, banks, flows)
+        return Snapshot(nic, t2t, credits, banks, flows, cycle)
 
 
 def read_counts(path: Path) -> list[int]:

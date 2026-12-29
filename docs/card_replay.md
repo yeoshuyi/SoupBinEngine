@@ -25,6 +25,10 @@ position moves during readback, the tap retries up to three attempts in total to
 pause between watchdog kicks. Entries already queued in the receive and log rings still
 reach the console and are skipped by the journal.
 
+The model runs on the owner thread. The snapshot copies its two banks directly while
+the model is idle, so emulating thousands of table reads cannot stall the heartbeat.
+On hardware the snapshot reads both banks through the register interface.
+
 Remove the tap during a quiet interval with no order in flight. Both removal and runtime
 close check the port-0 receive head, log head and `mold_next` before and after reading the
 32 counters. If these move on all three attempts, recording fails without writing
@@ -40,8 +44,10 @@ eight ASCII bytes shown below. Integers are little-endian, without padding.
 
 | File | Header | Contents |
 | --- | --- | --- |
-| `snapshot.bin` | `CARDST01` | `read_snapshot` returns the initial registers, credits, banks and flows. |
-| `writes.bin` | `WRITES01` | `read_writes` yields `<QII?II` rows in bus order. Each holds host monotonic ns, byte address, value, bracket flag and the two readings of `mold_next_lo`. |
+| `snapshot.bin` | `CARDST01` | Hardware and older model recordings store the initial registers, credits, banks and flows. |
+| `snapshot.bin` | `CARDST02` | Model recordings add the 64-bit model cycle immediately after the header, before the same state as `CARDST01`. |
+| `writes.bin` | `WRITES01` | Hardware and older model recordings use `<QII?II` rows in bus order. Each holds host monotonic ns, byte address, value, bracket flag and the two readings of `mold_next_lo`. |
+| `writes.bin` | `WRITES02` | Model recordings use `<QII?IIQ` rows. The final 64-bit word gives the model cycle of the write. |
 | `frames.bin` | `FRAMES01` | `read_frames` yields port-0 `RxFrame`s in receive order. Each `<Q?H` header holds `ts_sof` in card cycles, the bad-FCS flag and the byte count, followed by the frame without FCS. |
 | `end.bin` | `COUNTS01` | `read_counts` returns all 32 final counter words. Subtract the initial `t2t["count"]` values modulo 2³². |
 
@@ -56,8 +62,9 @@ the state bits in `ENABLE`. The register maps and captured geometry give the arr
 
 The bus records the entire trigger window and NIC flow and match registers, including masks.
 Writes that affect live decisions have feed positions immediately before and after the write.
-For staging and bookkeeping writes, `before` and `after` decode to `None`. Ignore `log_tail`
-when replaying. NIC ring traffic bypasses the journal.
+For staging and bookkeeping writes, `before` and `after` decode to `None`. The `read_writes`
+reader accepts both versions and returns `cycle=None` for `WRITES01`. NIC ring traffic
+bypasses the journal.
 
 ## Offline replay
 
@@ -72,11 +79,24 @@ Use `--tolerance N` for an independently calibrated allowance of N card cycles o
 Choose it before the run and retain the report with the recording. The comparator never
 increases the allowance to fit a capture.
 
+### Calibration on the board
+
+In a ten-minute run of `top_t2t_pcie` with the card executor, the median
+`sof - ts_sof` was −1 cycle, with residuals from 0 to 1 cycle. The card's `fire`
+and `order_end` were 0 to 2 cycles later than the model's. The `verdict` times
+matched exactly. Offline replay of that journal passed at T = 2 and failed at
+T = 1, so the board soak uses `--tolerance 2` (12.4 ns).
+
+RX gearbox pauses and the line-clock crossing likely shift `sof` by up to one
+cycle. TX gearbox phase may add another cycle to `fire` and `order_end`.
+The run did not measure these effects separately.
+
 ### Placing the inputs
 
 Replay restores the physical banks, active bank, credits, risk settings, outstanding counts,
 bucket levels, counters, feed position, match table and flow ownership from the snapshot.
-The poison bucket starts full. Bucket and watchdog clocks start at the first available card
+The poison bucket starts full. Bucket and watchdog clocks start at the model snapshot
+cycle when available. With `CARDST01`, replay uses the earliest available write or frame
 time. Attach with the pipeline idle, the buckets settled and regular kicks running.
 
 Frames enter port 0 in receive order with their recorded FCS status. A feed message's
@@ -93,21 +113,32 @@ Joined frames then use their checked `sof` to preserve the card's decision timin
 All other frames use `ts_sof + c`, including TCP segments that can cause DISARM_SESSION.
 Host monotonic timestamps play no part in this calculation.
 
-Writes keep bus order. Equal readings of `mold_next_lo` place the write after the frame
-holding the preceding message and before the next feed message. The model advances through
-the frame and any order completion before the next frame. Staging writes stay in bus order
-and become visible through their live commands. Replay ignores recorded `log_tail` writes
-and observes decisions directly, so a full simulated ring cannot hide a decision.
+Writes keep bus order. With `WRITES02`, replay merges writes and frames by model cycle,
+including TCP frames that leave the feed position unchanged. A credit rewrite can land
+after a trigger but before its order commits. The commit then spends one of the restored
+credits. Replay checks the feed bracket at the recorded cycle and rejects a clock that
+runs backwards.
+
+With `WRITES01`, equal readings of `mold_next_lo` place the write after the frame holding
+the preceding message and before the next feed message. Replay normally settles pending
+orders up to the next frame first. The console drains the log after processing each batch.
+If the next undrained feed decision still belongs to that batch, replay applies the writes
+at the end of the received frame and leaves the order pending. Replay uses `log_tail` as
+evidence of the drain only. It observes decisions directly, so a full simulated ring
+cannot hide a decision.
 
 A changing bracket is a straddle. Replay tries the earliest boundary first, then each
 successive message boundary through the closing reading, including boundaries inside a
 packet. Each trial starts on a fresh copy. An in-packet trial fails if the trigger never
 reaches the selected message boundary and executes the write. The first trial reproducing
-the window's records wins. No match or more than eight candidate positions fails the
+the window's records wins. No match or more than 64 candidate positions fails the
 comparison.
 
-An all-entry WATCHDOG record dates the last kick at `sof - hb_timeout`. That date must
-fit its write interval. A host fire likewise uses its recorded `sof` within its interval.
+Without a write clock, an all-entry WATCHDOG record dates the last kick at
+`sof - hb_timeout`. That date must fit its write interval. When several undated kicks
+share a feed position between frames, replay keeps the first at the preceding frame
+and spaces the others evenly up to the next feed frame. This estimates their times
+during quiet intervals. A host fire uses its recorded `sof` within its interval.
 Inside a packet the interval runs from the selected message's end beat through the next
 message's end beat, both measured from the packet's start.
 
@@ -140,7 +171,7 @@ replay fire card-model min/p50/p99/max=0/0/0/0
 replay order_end card-model min/p50/p99/max=0/0/0/0
 replay verdict card-model min/p50/p99/max=0/0/0/0
 replay counters=32/32 LOG_DROP=0
-replay PASS
+replay agrees
 ```
 
 The command returns 0 on success and 1 with `replay FAIL` and the first discrepancy or

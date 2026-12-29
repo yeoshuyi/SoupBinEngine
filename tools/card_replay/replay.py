@@ -129,7 +129,7 @@ class Report:
             ),
             *(f"replay boundary {line}" for line in self.boundaries),
             "replay counters=32/32 LOG_DROP=0",
-            "replay PASS",
+            "replay agrees",
         ]
 
 
@@ -140,7 +140,10 @@ def difference(index: int, card: LogRecord, model: LogRecord, tolerance: int) ->
             continue
         if key == "reason":
             a, b = a.name, b.name
-        raise Mismatch(f"record {index + 1} sequence={model.sequence} {key} card={a} model={b}")
+        raise Mismatch(
+            f"record {index + 1} sequence={model.sequence} {model.reason.name} "
+            f"{key} card={a} model={b}"
+        )
 
 
 class Replay:
@@ -159,8 +162,7 @@ class Replay:
         for delta in timeline.offsets:
             if abs(delta - timeline.offset) > tolerance:
                 raise Mismatch(f"sof-ts_sof={delta} outside tolerance, {self.report.calibration()}")
-        first = timeline.frames[0].sof if timeline.frames else 0
-        self.nic = seed(state, min(first, min(timeline.dates.values(), default=first)))
+        self.nic = seed(state, timeline.start)
         assert self.nic.t2t is not None
         self.block: MockT2t = self.nic.t2t
         self.block.observer = self.observe
@@ -214,6 +216,8 @@ class Replay:
                 high = frames[self.index].sof if self.index < len(frames) else 2**64 - 1
             if not low <= p.stamp <= high:
                 event = "host fire" if offset(p.write) == FIRE else "WATCHDOG kick"
+                if p.write.cycle is not None:
+                    event = "model write"
                 raise Mismatch(f"{event} at {p.stamp} outside [{low}, {high}]")
             self.nic.cycles = p.stamp
         before, after = p.write.before, p.write.after
@@ -249,8 +253,7 @@ class Replay:
         if split is not None and not applied:
             raise Mismatch(f"split write did not run at position {split[0]}")
         self.index += 1
-        frames = self.timeline.frames
-        self.settle(frames[self.index].sof - 1 if self.index < len(frames) else 2**64 - 1)
+        self.settle(self.timeline.settle_until[self.index - 1])
         # Only the trigger consumes these frames. Bound the state copied on a straddle.
         nic.hot[0].clear()
         nic.wire[0].clear()

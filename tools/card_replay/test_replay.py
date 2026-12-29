@@ -21,6 +21,7 @@ from tools.card_replay.journal import (
     read_writes,
 )
 from tools.card_replay.replay import Mismatch, replay
+from tools.card_replay.timeline import MAX_CANDIDATES
 
 
 class Capture:
@@ -83,6 +84,69 @@ def widen(path: Path, before: int, after: int) -> None:
     file.write_bytes(WRITES + WRITE.pack(w.time_ns, w.address, w.value, True, before, after))
 
 
+def legacy_writes(path: Path) -> None:
+    file = path / "writes.bin"
+    body = b"".join(
+        WRITE.pack(w.time_ns, w.address, w.value, w.before is not None, w.before or 0, w.after or 0)
+        for w in read_writes(file)
+    )
+    file.write_bytes(WRITES + body)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("between", ["pending", "tcp", "feed", "drained"])
+def test_credit_rewrite_around_commit(tmp_path: Path, between: str, legacy: bool) -> None:
+    capture = Capture(tmp_path)
+    capture.card.feed(add(), settle=0)
+    control = capture.control
+    if between == "drained":
+        capture.card.model.cycles += 200
+        capture.tap.on_records(control.read_log())
+    elif between == "tcp":
+        capture.card.model.arrive(0, inbound(0x10))
+    elif between == "feed":
+        capture.card.feed(add(obid=62), idle=0, settle=0)
+    # The strategy disarms and restores the balance it saw before the bank swap.
+    left = control.credit(0)
+    assert left == (1 if between == "drained" else 2)
+    control.set_credit(0, 0)
+    control.set_credit(0, left)
+    capture.tap.on_records(control.read_log())
+    capture.card.feed(add())
+    capture.finish()
+    assert [r.credit for r in log.records(tmp_path / "records.bin")] == [1, 0]
+    if legacy:
+        legacy_writes(tmp_path)
+    assert replay(tmp_path).matched == 2
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_heartbeats_during_a_quiet_feed(tmp_path: Path, legacy: bool) -> None:
+    capture = Capture(tmp_path)
+    capture.card.feed(add())
+    capture.control.regs.write("hb_timeout", 5000)
+    for _ in range(4):
+        capture.card.model.cycles += 2000
+        capture.control.kick()
+    capture.card.feed(add())
+    assert [r.reason for r in capture.finish()] == [Reason.COMMITTED] * 2
+    if legacy:
+        legacy_writes(tmp_path)
+    assert replay(tmp_path).matched == 2
+
+
+def test_model_write_clock_cannot_run_backwards(tmp_path: Path) -> None:
+    capture = Capture(tmp_path)
+    capture.card.model.cycles = 100
+    capture.control.kick()
+    capture.card.model.cycles = 99
+    capture.control.kick()
+    capture.finish()
+    assert [w.cycle for w in read_writes(tmp_path / "writes.bin")] == [100, 99]
+    with pytest.raises(Mismatch, match="precedes previous write"):
+        replay(tmp_path)
+
+
 def test_credit_straddles_a_trigger(tmp_path: Path) -> None:
     capture = Capture(tmp_path, credits=0)
     capture.card.feed(add())
@@ -92,8 +156,8 @@ def test_credit_straddles_a_trigger(tmp_path: Path) -> None:
     widen(tmp_path, 0, 2)
     result = replay(tmp_path)
     assert result.straddles == 1 and result.matched == 2
-    widen(tmp_path, 0, 8)
-    with pytest.raises(Mismatch, match="9 candidates"):
+    widen(tmp_path, 0, MAX_CANDIDATES)
+    with pytest.raises(Mismatch, match=f"{MAX_CANDIDATES + 1} candidates"):
         replay(tmp_path)
 
 
@@ -122,7 +186,8 @@ def test_deadline_replayed_with_measured_delay(tmp_path: Path) -> None:
     assert "DEADLINE" in result.boundaries[0]
 
 
-def test_watchdog_dates_the_last_kick(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+def test_watchdog_dates_the_last_kick(tmp_path: Path, legacy: bool) -> None:
     capture = Capture(tmp_path)
     capture.card.feed(add())
     capture.control.regs.write("hb_timeout", 5000)
@@ -131,6 +196,8 @@ def test_watchdog_dates_the_last_kick(tmp_path: Path) -> None:
     capture.card.feed(add(), idle=1000)
     capture.card.feed(add(), idle=6000)
     rows = capture.finish()
+    if legacy:
+        legacy_writes(tmp_path)
     assert rows[2].reason == Reason.WATCHDOG and rows[2].entry == ALL_ENTRIES
     assert replay(tmp_path).matched == len(rows)
     rows[2] = replace(rows[2], sof=rows[2].sof + 2000)
@@ -269,7 +336,7 @@ def test_cli(
     monkeypatch.setattr("sys.argv", ["card_replay", str(tmp_path)])
     recorded(tmp_path)
     assert main() == 0
-    assert capsys.readouterr().out.endswith("replay PASS\n")
+    assert capsys.readouterr().out.endswith("replay agrees\n")
     change_records(tmp_path)
     assert main() == 1
     assert "replay FAIL" in capsys.readouterr().out

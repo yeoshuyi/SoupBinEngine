@@ -1,18 +1,28 @@
 """Card-side recording at the console's step boundary."""
 
 from collections import Counter
+from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 
-from sw.apps.console.runtime import AddTap, Config, ConsoleError, ExecutorKind, RemoveTap, Runtime
+from sw.apps.console.runtime import (
+    CARD_HZ,
+    AddTap,
+    Config,
+    ConsoleError,
+    ExecutorKind,
+    RemoveTap,
+    Runtime,
+)
 from sw.apps.t2tlog import log
 from sw.hal.flows import Field, Flow
 from sw.hal.mock_nic import MockNic
 from sw.hal.nic import WINDOW_BYTES, Nic, Ring, RxFrame, window
 from sw.hal.regmaps.nic import BLOCK as NIC
 from sw.hal.regmaps.t2t import BLOCK as T2T
-from sw.hal.t2t import ROW_WORDS, T2T_BASE, Reason, T2t
+from sw.hal.t2t import ROW_WORDS, T2T_BASE, Reason, T2t, Table
 from sw.hal.test_mock_t2t import Card, add
 from tools.card_replay.journal import (
     Journal,
@@ -72,6 +82,64 @@ def test_twenty_seconds_on_the_model(tmp_path: Path) -> None:
     assert report.offset == 0 and not report.boundaries
 
 
+def test_older_model_journal_without_snapshot_cycle(tmp_path: Path) -> None:
+    card = Card()
+    tap = Journal(tmp_path)
+    bus = tap.start(card.model)
+    card.feed(add())
+    T2t(bus).kick()
+    tap.stop(card.model)
+    path = tmp_path / "snapshot.bin"
+    state = read_snapshot(path)
+    path.unlink()
+    write_snapshot(path, replace(state, cycle=None))
+    assert read_snapshot(path).cycle is None
+    assert replay(tmp_path).matched == 1
+
+
+@pytest.mark.parametrize("kick", [False, True])
+def test_watchdog_expires_before_any_model_write(tmp_path: Path, kick: bool) -> None:
+    card = MockNic(flows=1, t2t=True)
+    card.cycles = 1234
+    T2t(card).regs.write("hb_timeout", 100)
+    tap = Journal(tmp_path)
+    bus = tap.start(card)
+    card.cycles += 200
+    if kick:
+        T2t(bus).kick()
+    tap.stop(card)
+    (expiry,) = log.records(tmp_path / "records.bin")
+    assert expiry.reason == Reason.WATCHDOG and expiry.sof == 1334
+    assert replay(tmp_path).matched == 1
+
+
+def test_model_snapshot_fits_between_kicks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    card = MockNic(flows=2, t2t=True)
+    t = T2t(card)
+    t.regs.write("hb_timeout", Config().watchdog_ms * CARD_HZ // 1000)
+    t.kick()
+    # The wall-clock venue catches the card up after the owner finishes the snapshot.
+    # Charge 80 us per simulated table word without depending on the test host's speed.
+    elapsed = 0
+    read = card.read32
+
+    def timed_read(address: int) -> int:
+        nonlocal elapsed
+        if address == T2T_BASE + T2T.register("tbl_rdata").offset:
+            elapsed += 80 * CARD_HZ // 1_000_000
+        return read(address)
+
+    monkeypatch.setattr(card, "read32", timed_read)
+    tap = Journal(tmp_path)
+    bus = tap.start(card)
+    try:
+        card.cycles += elapsed
+        T2t(bus).kick()
+        assert not t.read_log()
+    finally:
+        tap.stop(card)
+
+
 def test_snapshot_matches_card_and_preserves_selectors(tmp_path: Path) -> None:
     card = MockNic(flows=2, t2t=True)
     model = card.t2t
@@ -101,10 +169,15 @@ def test_snapshot_matches_card_and_preserves_selectors(tmp_path: Path) -> None:
     cmd = nic.regs.read("flow_cmd")
     path = tmp_path / "snapshot.bin"
     state = take_snapshot(card)
+    # A bus wrapper forces the same register readback used on hardware.
+    hardware = take_snapshot(RecordingBus(card, BytesIO()))
+    assert hardware == replace(state, cycle=None)
     write_snapshot(path, state)
     saved = read_snapshot(path)
+    assert saved.cycle == card.cycles
     assert saved == state
     assert saved.banks == model.banks and saved.active == model.active == 1
+    assert state.banks[0][Table.CAM][0] is not model.banks[0][Table.CAM][0]
     assert saved.credits == model.credits and saved.credits[-1] == 99
     assert saved.t2t["count"] == model.counts and saved.t2t["count"][Reason.WATCHDOG] == 1
     assert saved.t2t["outstanding"] == model.outstanding

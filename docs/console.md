@@ -393,24 +393,35 @@ soak: the one stall seen, about 16 minutes into an earlier run, came while they 
 
 ### Recording and replaying the trigger
 
-Start the daemon with capture as above. Run the soak in place of the console, since it
-serves the page itself. For a five-minute rehearsal use the netns daemon with its TAP.
-The model must replay exactly, with both the timing tolerance and receive offset set to zero.
+Run the soak in place of the console, since it serves the page itself. For a five-minute
+rehearsal, give the netns daemon its own namespace and control socket so the board's
+daemon keeps running undisturbed. Start the TAP and daemon in one terminal.
 
 ```bash
-sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m tests.hw.console_soak \
-    --mode netns --executor model --seconds 300 --log /tmp/console_netns.log
+sudo scripts/exch_netns.sh up sbe0 --tap --ns exch2
+sudo ip netns exec exch2 .venv/bin/python -m tools.mock_titan serve \
+    --control /run/soupbin/exch2.sock --tap sbe0 --capture sbe0
 ```
 
-For the board use `top_t2t_pcie` and the daemon on `ens16f0`. Set `T` to the calibrated
-timing tolerance in card cycles; it is required. `--offset C` fixes the signed receive
-offset, which otherwise comes from the run's median. To calibrate, run with a wide `T`,
-read the distributions the replay prints, and replay the same journal again with the
-tolerance they justify. See [Offline replay](card_replay.md#offline-replay).
+In another terminal, point `--exchange` at that socket. The soak's `--netns` selects the
+namespace for the feed drop and, in hw mode, the partner's CRC counters. It defaults to
+`exch`. The model must replay exactly, with timing tolerance and receive offset both zero.
 
 ```bash
 sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m tests.hw.console_soak \
-    --mode hw --executor card --tolerance "$T" --offset "$C" --seconds 3600 \
+    --mode netns --executor model --netns exch2 --exchange /run/soupbin/exch2.sock \
+    --seconds 300 --log /tmp/console_netns.log
+```
+
+For the board use `top_t2t_pcie` and the daemon with capture on `ens16f0` as above.
+The card executor requires a timing tolerance in cycles. The
+[board calibration](card_replay.md#calibration-on-the-board) gives two cycles for this
+image. The receive offset defaults to the run's median. Use `--offset C` to fix it
+at a signed value in cycles.
+
+```bash
+sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m tests.hw.console_soak \
+    --mode hw --executor card --tolerance 2 --seconds 3600 \
     --log docs/evidence/console_hw_card_rules.log
 ```
 
@@ -418,9 +429,17 @@ The soak pauses the bots for ten seconds, snapshots the trigger, then enables th
 The journal contains raw frames and trading state. It goes to `/var/tmp/console_soak/<UTC>`
 unless you give `--journal DIR` with a fresh private directory. Halfway through, the soak
 stops the heartbeat for two watchdog periods and checks that the strategy can trade again.
+A run that ends before the watchdog check fails.
 At the end, KILL must stop new commits while its counter rises. Book and error checks
-finish before a temporary nftables rule in `exch` drops outgoing feed packets for up to
-two seconds. The log says when this test is skipped because `nft` or `exch` is missing.
+finish before a temporary nftables rule in the selected namespace drops outgoing feed
+packets for up to two seconds. Both executors fail the soak if the feed gap cannot be
+tested. A missing `nft` fails the gap check. A missing namespace fails that check in
+netns mode and fails earlier in hw mode when `crc_errors` reads the initial counters.
+
+SIGTERM triggers cleanup. After a forced stop such as SIGKILL, check for leftover
+`console_soak_*` tables with `ip netns exec exch nft list tables`. Delete only the
+stopped run's table with `ip netns exec exch nft delete table ip console_soak_<pid>`,
+substituting its PID and the selected namespace. Run both commands as root.
 
 The soak then rearms under KILL, disarms every entry, checks both unkill confirmations
 and stops the bots. On the board it compares poisoned frames with the change in

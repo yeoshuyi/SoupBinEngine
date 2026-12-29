@@ -473,8 +473,20 @@ class Runtime:
             )
         self.market = MarketBook()
         self.trigger_baseline: dict[Reason, int] = {}
+        # A killed console can leave flows on the NIC, even if the next run trades on the host.
+        flows = self.venue.nic.flows()
+        owned = [i for i in range(flows.count) if flows.state(i).fpga]
         self.host: HostExecutor | None = None
         if c.executor is ExecutorKind.HOST:
+            # The host controller cannot disarm the NIC's trigger. A plain NIC has no trigger.
+            bus = self.venue.nic.bus
+            if owned and not (isinstance(bus, MockNic) and bus.t2t is None):
+                try:
+                    block = T2t(bus)
+                except (T2tError, BusError):  # an image without the block: nothing to disarm
+                    pass
+                else:
+                    Controller(block).disarm_all()
             # the exchange stamps the wire with the venue's clock: real time unless modelled
             wall = (lambda: self.venue.t) if self.venue.modelled else time.time_ns
             self.host = HostExecutor(
@@ -492,20 +504,17 @@ class Runtime:
                     f"cannot open the tick-to-trade block ({e}). "
                     "Load top_t2t_pcie.bit built with make t2t-pcie-bit"
                 ) from e
-            if c.executor is ExecutorKind.CARD:
+            if c.executor is ExecutorKind.CARD or owned:
                 # The card keeps the previous run's tables across a restart. Its rules must
                 # have no credits when the new sessions take over the same flow numbers.
                 self.controller.disarm_all()
+            if c.executor is ExecutorKind.CARD:
                 # The log and free-running counters survive too. Keep the old records
                 # out of the new controller's rule stats and latency samples.
                 self.controller.t2t.read_log()
                 self.trigger_baseline = self.controller.t2t.counters()
-                # A console that died without closing leaves the card owning its flows, and
-                # the hand-off refuses to set up a flow the card owns. Its rules are disarmed.
-                flows = self.venue.nic.flows()
-                for i in range(flows.count):
-                    if flows.state(i).fpga:
-                        flows.take_back(i)
+        for i in owned:
+            flows.take_back(i)
         self.framers = {
             i: (lambda packet, s=s: s.client.stamped_frame(packet, TOKEN))
             for i, s in enumerate(self.sessions)

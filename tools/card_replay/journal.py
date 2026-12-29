@@ -24,6 +24,7 @@ WRITES = b"WRITES01"
 MODEL_WRITES = b"WRITES02"
 FRAMES = b"FRAMES01"
 SNAPSHOT = b"CARDST01"
+MODEL_SNAPSHOT = b"CARDST02"
 COUNTS = b"COUNTS01"
 WRITE = struct.Struct("<QII?II")
 MODEL_WRITE = struct.Struct("<QII?IIQ")
@@ -141,6 +142,7 @@ class Snapshot:
     credits: list[int]
     banks: list[dict[Table, list[list[int]]]]
     flows: list[dict[Field, int]]
+    cycle: int | None = None
 
     @property
     def active(self) -> int:
@@ -186,7 +188,8 @@ def _capture(nic: CsrBlock, t: T2t) -> Snapshot:
             banks = [_bank(t, bank == active) for bank in range(2)]
         flows = Flows(nic)
         fields = [{f: flows.read(i, f) for f in Field} for i in range(flows.count)]
-        return Snapshot(nic_regs, regs, credits, banks, fields)
+        cycle = bus.cycles if isinstance(bus, MockNic) else None
+        return Snapshot(nic_regs, regs, credits, banks, fields, cycle)
     finally:
         t.regs.write("credit_sel", regs["credit_sel"][0])
         t.regs.write("tbl_addr", regs["tbl_cursor"][0])
@@ -215,7 +218,10 @@ def _words(stream: BinaryIO, count: int) -> list[int]:
 
 def write_snapshot(path: Path, state: Snapshot) -> None:
     with path.open("xb") as stream:
-        stream.write(SNAPSHOT)
+        if state.cycle is None:
+            stream.write(SNAPSHOT)
+        else:
+            stream.write(MODEL_SNAPSHOT + struct.pack("<Q", state.cycle))
         for block, regs in ((NIC, state.nic), (T2T, state.t2t)):
             for name, _ in _layout(block):
                 stream.write(_pack(regs[name]))
@@ -230,7 +236,10 @@ def write_snapshot(path: Path, state: Snapshot) -> None:
 
 def read_snapshot(path: Path) -> Snapshot:
     with path.open("rb") as stream:
-        _check(stream, SNAPSHOT)
+        magic = stream.read(len(SNAPSHOT))
+        if magic not in (SNAPSHOT, MODEL_SNAPSHOT):
+            raise ValueError("expected snapshot header")
+        cycle = struct.unpack("<Q", _read(stream, 8))[0] if magic == MODEL_SNAPSHOT else None
         nic = {name: _words(stream, n) for name, n in _layout(NIC)}
         t2t = {name: _words(stream, n) for name, n in _layout(T2T)}
         geometry = T2T.register("geometry")
@@ -256,7 +265,7 @@ def read_snapshot(path: Path) -> Snapshot:
         ]
         if stream.read(1):
             raise ValueError("trailing bytes in snapshot")
-        return Snapshot(nic, t2t, credits, banks, flows)
+        return Snapshot(nic, t2t, credits, banks, flows, cycle)
 
 
 def read_counts(path: Path) -> list[int]:

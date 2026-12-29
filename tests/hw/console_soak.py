@@ -31,6 +31,7 @@ import argparse
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -40,6 +41,7 @@ from collections.abc import Sequence
 from concurrent.futures import Future
 from datetime import UTC, datetime
 from pathlib import Path
+from types import FrameType
 
 from sw.apps.console.runtime import (
     UNKILL_CONFIRM,
@@ -280,6 +282,8 @@ class Soak:
             if samples % 30 == 0:
                 self.log(f"{samples} samples, {self._committed(rt)} commits, "
                          f"capture {rt.capture.total} rows")  # fmt: skip
+        if watchdog_due:
+            self.check("WATCHDOG", False, "run ended before the watchdog check")
         self.kill_check(rt)
         if self.recording:
             # A deliberate hole in the feed invalidates subsequent book comparisons.
@@ -371,7 +375,7 @@ class Soak:
         try:
             dropped = drop_feed(rt.venue.profile.feed_udp_port)
         except GapUnavailable as exc:
-            self.log(f"feed gap skipped: {exc}")
+            self.check("feed gap", False, f"skipped: {exc}")
             return
         self.expected_events.append(Reason.MOLD_GAP)
         deadline = time.monotonic() + 2
@@ -560,18 +564,26 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
+def _terminate(signum: int, frame: FrameType | None) -> None:
+    # Unwind the drop rule and the console even when the supervisor stops the soak.
+    raise SystemExit(128 + signum)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     EXCH[-1] = args.netns  # the feed gap and the partner's counters live in the daemon's namespace
     soak = Soak(args)
+    previous = signal.signal(signal.SIGTERM, _terminate)
     try:
         code = soak.run()
     except Exception as e:  # the log must still say how far it got
         soak.check("run", False, f"{type(e).__name__}: {e}")
         soak.verdict()
         code = 1
-    if args.log is not None:
-        args.log.write_text("\n".join(soak.lines) + "\n")
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if args.log is not None:  # a stopped soak still leaves its log
+            args.log.write_text("\n".join(soak.lines) + "\n")
     return code
 
 

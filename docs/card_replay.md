@@ -44,7 +44,8 @@ eight ASCII bytes shown below. Integers are little-endian, without padding.
 
 | File | Header | Contents |
 | --- | --- | --- |
-| `snapshot.bin` | `CARDST01` | `read_snapshot` returns the initial registers, credits, banks and flows. |
+| `snapshot.bin` | `CARDST01` | Hardware and older model recordings store the initial registers, credits, banks and flows. |
+| `snapshot.bin` | `CARDST02` | Model recordings add the 64-bit model cycle immediately after the header, before the same state as `CARDST01`. |
 | `writes.bin` | `WRITES01` | Hardware and older model recordings use `<QII?II` rows in bus order. Each holds host monotonic ns, byte address, value, bracket flag and the two readings of `mold_next_lo`. |
 | `writes.bin` | `WRITES02` | Model recordings use `<QII?IIQ` rows. The final 64-bit word gives the model cycle of the write. |
 | `frames.bin` | `FRAMES01` | `read_frames` yields port-0 `RxFrame`s in receive order. Each `<Q?H` header holds `ts_sof` in card cycles, the bad-FCS flag and the byte count, followed by the frame without FCS. |
@@ -78,11 +79,24 @@ Use `--tolerance N` for an independently calibrated allowance of N card cycles o
 Choose it before the run and retain the report with the recording. The comparator never
 increases the allowance to fit a capture.
 
+### Calibration on the board
+
+In a ten-minute run of `top_t2t_pcie` with the card executor, the median
+`sof - ts_sof` was −1 cycle, with residuals from 0 to 1 cycle. The card's `fire`
+and `order_end` were 0 to 2 cycles later than the model's. The `verdict` times
+matched exactly. Offline replay of that journal passed at T = 2 and failed at
+T = 1, so the board soak uses `--tolerance 2` (12.4 ns).
+
+RX gearbox pauses and the line-clock crossing likely shift `sof` by up to one
+cycle. TX gearbox phase may add another cycle to `fire` and `order_end`.
+The run did not measure these effects separately.
+
 ### Placing the inputs
 
 Replay restores the physical banks, active bank, credits, risk settings, outstanding counts,
 bucket levels, counters, feed position, match table and flow ownership from the snapshot.
-The poison bucket starts full. Bucket and watchdog clocks start at the first available card
+The poison bucket starts full. Bucket and watchdog clocks start at the model snapshot
+cycle when available. With `CARDST01`, replay uses the earliest available write or frame
 time. Attach with the pipeline idle, the buckets settled and regular kicks running.
 
 Frames enter port 0 in receive order with their recorded FCS status. A feed message's

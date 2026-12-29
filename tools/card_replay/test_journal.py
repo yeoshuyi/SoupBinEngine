@@ -1,6 +1,7 @@
 """Card-side recording at the console's step boundary."""
 
 from collections import Counter
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
@@ -81,6 +82,37 @@ def test_twenty_seconds_on_the_model(tmp_path: Path) -> None:
     assert report.offset == 0 and not report.boundaries
 
 
+def test_older_model_journal_without_snapshot_cycle(tmp_path: Path) -> None:
+    card = Card()
+    tap = Journal(tmp_path)
+    bus = tap.start(card.model)
+    card.feed(add())
+    T2t(bus).kick()
+    tap.stop(card.model)
+    path = tmp_path / "snapshot.bin"
+    state = read_snapshot(path)
+    path.unlink()
+    write_snapshot(path, replace(state, cycle=None))
+    assert read_snapshot(path).cycle is None
+    assert replay(tmp_path).matched == 1
+
+
+@pytest.mark.parametrize("kick", [False, True])
+def test_watchdog_expires_before_any_model_write(tmp_path: Path, kick: bool) -> None:
+    card = MockNic(flows=1, t2t=True)
+    card.cycles = 1234
+    T2t(card).regs.write("hb_timeout", 100)
+    tap = Journal(tmp_path)
+    bus = tap.start(card)
+    card.cycles += 200
+    if kick:
+        T2t(bus).kick()
+    tap.stop(card)
+    (expiry,) = log.records(tmp_path / "records.bin")
+    assert expiry.reason == Reason.WATCHDOG and expiry.sof == 1334
+    assert replay(tmp_path).matched == 1
+
+
 def test_model_snapshot_fits_between_kicks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     card = MockNic(flows=2, t2t=True)
     t = T2t(card)
@@ -138,9 +170,11 @@ def test_snapshot_matches_card_and_preserves_selectors(tmp_path: Path) -> None:
     path = tmp_path / "snapshot.bin"
     state = take_snapshot(card)
     # A bus wrapper forces the same register readback used on hardware.
-    assert take_snapshot(RecordingBus(card, BytesIO())) == state
+    hardware = take_snapshot(RecordingBus(card, BytesIO()))
+    assert hardware == replace(state, cycle=None)
     write_snapshot(path, state)
     saved = read_snapshot(path)
+    assert saved.cycle == card.cycles
     assert saved == state
     assert saved.banks == model.banks and saved.active == model.active == 1
     assert state.banks[0][Table.CAM][0] is not model.banks[0][Table.CAM][0]

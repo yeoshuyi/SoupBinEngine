@@ -1,8 +1,11 @@
 """The soak's safety checks on the in-process exchange and card model."""
 
+import shutil
+import signal
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -137,6 +140,32 @@ def test_phases_and_exact_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         rt.close()
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [["--mode", "netns", "--executor", "model"], ["--executor", "card", "--tolerance", "2"]],
+)
+def test_short_run_fails_watchdog(argv: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    run = soak.Soak(soak.parse_args([*argv, "--seconds", "0"]))
+    rt = Mock()
+    rt.venue.nic.version = 1
+    rt.snapshot.return_value.errors = ()
+    rt.snapshot.return_value.killed = True
+    monkeypatch.setattr(soak, "SAMPLE_S", 0)
+    for phase in (
+        "start_recording",
+        "kill_check",
+        "book_checks",
+        "gap_check",
+        "unkill_check",
+        "end_recording",
+        "final_checks",
+    ):
+        monkeypatch.setattr(run, phase, Mock())
+    run._soak(rt)
+    assert run.failed == 1
+    assert any("FAIL  WATCHDOG" in line for line in run.lines)
+
+
 def test_drop_cleanup_and_skip(monkeypatch: pytest.MonkeyPatch) -> None:
     commands = []
 
@@ -159,9 +188,51 @@ def test_drop_cleanup_and_skip(monkeypatch: pytest.MonkeyPatch) -> None:
     rt = Runtime()
     try:
         run.gap_check(rt)
-        assert not run.failed and "nft absent" in run.lines[-1]
+        assert run.failed == 1 and "FAIL  feed gap: skipped: nft absent" in run.lines[-1]
     finally:
         rt.close()
+
+
+def test_sigterm_cleans_up_drop_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    previous = signal.getsignal(signal.SIGTERM)
+    commands = []
+
+    def nft(script: str) -> str:
+        commands.append(script)
+        if script.startswith("list"):
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler) and handler is not previous
+            handler(signal.SIGTERM, None)
+        return ""
+
+    monkeypatch.setattr(soak, "nft", nft)
+    monkeypatch.setattr(soak.Soak, "run", lambda self: soak.drop_feed(9000))
+    with pytest.raises(SystemExit) as exc:
+        soak.main([])
+    assert exc.value.code == 128 + signal.SIGTERM
+    assert commands[-1].startswith("delete table")
+    assert signal.getsignal(signal.SIGTERM) is previous
+
+
+def test_netns_selects_both_partner_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    commands = []
+
+    def output(command: list[str], **kwargs: object) -> str:
+        commands.append(command)
+        return "rx_crc_errors: 0"
+
+    def run(self: soak.Soak) -> int:
+        soak.nft("list tables")
+        return soak.crc_errors()
+
+    monkeypatch.setattr(soak, "EXCH", soak.EXCH.copy())
+    monkeypatch.setattr(Path, "exists", lambda path: path == Path("/run/netns/exch2"))
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    monkeypatch.setattr(subprocess, "check_output", output)
+    monkeypatch.setattr(soak.Soak, "run", run)
+    assert soak.main(["--netns", "exch2"]) == 0
+    prefix = ["ip", "netns", "exec", "exch2"]
+    assert commands == [[*prefix, "nft", "-f", "-"], [*prefix, "ethtool", "-S", "ens16f0"]]
 
 
 def test_partner_crc_errors_and_link_pull(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -115,6 +115,10 @@ class Timeline:
         self.last_expiry = max(expiries, default=0)
         first = next(read_writes(self.path), None)
         self.dates: dict[int, int] = {}
+        if state.cycle is not None and (first is None or first.cycle is not None):
+            self.start = state.cycle
+            self._model_times()
+            return
         if first is not None and first.cycle is not None:
             self.start = first.cycle
             self._model_times()

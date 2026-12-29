@@ -75,6 +75,7 @@ container image install them.
 | [pytest](https://pytest.org/) and pytest-xdist | MIT | Test runner |
 | [Scapy](https://scapy.net/) | GPL-2.0-only | Imported only by test files, as an independent check of the frames and pcap files the host code builds |
 | [PyYAML](https://pyyaml.org/) | MIT | Reading the register and protocol descriptions |
+| [PyArrow](https://arrow.apache.org/docs/python/) | Apache-2.0 | Writing tick-to-trade log records to Parquet |
 | [Ruff](https://docs.astral.sh/ruff/), [mypy](https://mypy-lang.org/), types-PyYAML | MIT, MIT, Apache-2.0 | Python lint, formatting and type checks |
 | [ShellCheck](https://www.shellcheck.net/) (through shellcheck-py) | GPL-3.0 (shellcheck-py: MIT) | Shell script lint |
 | [uv](https://docs.astral.sh/uv/) | MIT or Apache-2.0 | Python environment |

@@ -197,3 +197,46 @@ the frame header and ring index over the BAR.
 The session stays open, so each access costs one Tcl round trip rather than a Vivado start.
 `sw/hal/test_jtag.py` checks the protocol with `tclsh` in Vivado's place: the BSP's real AXI helper
 runs on fake hardware-manager commands.
+
+## Capturing the tick-to-trade log with t2tlog
+
+Run one reader per card. The controller's `drain()` and `t2tlog` share the same log tail.
+On a card with the tick-to-trade block, use its PCI address or JTAG cable serial.
+
+```sh
+.venv/bin/python -m sw.apps.t2tlog drain run.bin --pci 0000:01:00.0 --duration 60
+.venv/bin/python -m sw.apps.t2tlog drain sample.bin --jtag "$JTAG_SERIAL" --count 100
+.venv/bin/python -m sw.apps.t2tlog show run.bin
+.venv/bin/python -m sw.apps.t2tlog convert run.bin --csv run.csv --parquet run.parquet
+```
+
+`drain` polls the registers over BAR 0 or JTAG. The default `--mock` opens an empty model.
+`--interval` sets the wait between polls in seconds (default 0.01). The first of `--duration`
+(seconds), `--count` or Ctrl-C ends the capture. The reader finishes the current poll on Ctrl-C,
+flushes each batch and leaves records beyond the count limit in the ring. It prints the number
+written and the cumulative `LOG_DROP` counter at the start and end. When the ring fills, the
+card drops new records and keeps trading.
+
+A 16-byte header starts each file. It holds the eight bytes `T2TLOG\0\0` (two trailing zeros),
+version 1 (u16), record size 64 (u16) and ring capacity in records (u32). Each record holds the
+card's 16 u32 words in order. All integers are little-endian. Reusing a file appends to it if
+the header and ring capacity match and the last record is complete.
+
+`show` counts records by reason. `convert` writes either or both formats with one row per
+record. Cycles are integers. Parquet stores `sequence`, `sof` and `quantity` as unsigned 64-bit
+integers. The table maps the log record specification to the columns in each export.
+
+| Log record specification | Card fields and export |
+|---|---|
+| Record type and reason bits | One `reason` name per outcome. No separate type or bit mask. |
+| Local timestamp | No separate timestamp. |
+| Ingress SOF | `sof`, the card cycle at ingress, at a host fire or at a disarm event. |
+| Egress SOF | Absent. `fire` is a cycle offset from `sof` and can also appear on a stopped order. |
+| MoldUDP64 sequence | `sequence` of the message. |
+| ITCH type and Order Book ID | `msg_type` (character, empty without a message) and `order_book_id`. |
+| ITCH seconds-low and nanoseconds | Absent. |
+| Side and price | Side is absent. `price` is signed 32-bit. |
+| Quantity and overflow flag | Full `quantity`, with no separate overflow flag. |
+| Flow ID and TCP SEQ | `flow` and `tcp_seq`. For a link disarm, `flow` identifies the port. |
+| Order Token counter | Absent. |
+| Additional card fields | `entry` (CAM index), `confirmed` (send mode), `credit` (credits left), `order_end` (last order beat) and `verdict` (ingress FCS verdict). Both times count cycles from `sof`. |

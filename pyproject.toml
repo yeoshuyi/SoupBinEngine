@@ -9,6 +9,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [dependency-groups]
+host = ["pyarrow>=18"]
 sim = [
     "cocotb>=2.0,<3",
     "cocotb-coverage>=2.0",
@@ -28,7 +29,7 @@ dev = [
 
 [tool.uv]
 package = false
-default-groups = ["sim", "dev"]
+default-groups = ["sim", "dev", "host"]
 
 [tool.pytest.ini_options]
 testpaths = ["tools", "tb", "sw"]
@@ -56,5 +57,5 @@ strict = true
 exclude = ["^bsp/", "^build/"]
 
 [[tool.mypy.overrides]]
-module = ["cocotbext.*", "scapy.*"]
+module = ["cocotbext.*", "pyarrow.*", "scapy.*"]
 ignore_missing_imports = true

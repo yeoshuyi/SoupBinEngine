@@ -206,7 +206,7 @@ sw/hal/          the NIC driver, register access, bus backends (PCIe, JTAG, simu
 sw/proto/        protocol field model, generated field tables, MoldUDP64/ITCH/SoupBinTCP/OUCH codecs
 sw/pktio/        raw frames per port, the TAP bridge, pcap files, Ethernet/IPv4/UDP framing
 sw/flow/         userspace TCP client that hands its connection to the card and takes it back
-sw/apps/         host programs: the web console, rule sets, the order session (SoupBinTCP/OUCH)
+sw/apps/         host programs: the web console, rule sets, the order session (SoupBinTCP/OUCH), t2tlog
 sw/strategy/     the strategy API and the example BBO lifter
 sw/book/         host order book built from the ITCH feed
 tools/           register and protocol generators, synthetic SGX feed, lab exchange, SystemVerilog lint, test map
@@ -225,7 +225,7 @@ Every module `rtl/**/<name>.sv` has a `tb/**/test_<name>.py`; `make lint` fails 
 | [mac.md](docs/mac.md) | The BSP MAC/PCS baseline stage by stage, and the loop latency measured on the board |
 | [latency_budget.md](docs/latency_budget.md) | Tick-to-trade budget, where the cycles go, the speculation deadline, one-flop synchroniser MTBF |
 | [nic.md](docs/nic.md) | The two-port NIC: datapath, host channels (JTAG, PCIe), address map, frame rings, resets, match table |
-| [host.md](docs/host.md) | Host software: the bus backends, the NIC driver, the mock card, the TAP bridge |
+| [host.md](docs/host.md) | Host software: the bus backends, the NIC driver, the mock card, the TAP bridge, t2tlog |
 | [flow.md](docs/flow.md) | The TCP flow hand-off: the flow table, ownership, the stamper, the order port |
 | [t2t.md](docs/t2t.md) | The tick-to-trade block: registers, tables, the trigger, send modes, timing, the log |
 | [t2tctl.md](docs/t2tctl.md) | Rule sets: the JSON format, validation, compiling, applying by bank swap, the host executor |

@@ -358,12 +358,12 @@ class T2t:
     def mold_next(self) -> int:
         return self.regs.read("mold_next_lo") | self.regs.read("mold_next_hi") << 32
 
-    def read_log(self) -> list[LogRecord]:
-        """The records written since the last call, oldest first."""
+    def read_log(self, limit: int | None = None) -> list[LogRecord]:
+        """Consume up to limit records, oldest first. By default read all available records."""
         wrap = 2 * self.log_records
         head, tail = self.regs.read("log_head"), self.regs.read("log_tail")
-        out = []
-        while tail != head:
+        out: list[LogRecord] = []
+        while tail != head and (limit is None or len(out) < limit):
             words = self.read_row(Table.LOG, tail % self.log_records)
             out.append(LogRecord.from_words(words))
             tail = (tail + 1) % wrap

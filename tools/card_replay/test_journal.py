@@ -23,6 +23,7 @@ from tools.card_replay.journal import (
     take_snapshot,
     write_snapshot,
 )
+from tools.card_replay.replay import replay, seed
 
 
 def test_twenty_seconds_on_the_model(tmp_path: Path) -> None:
@@ -64,6 +65,10 @@ def test_twenty_seconds_on_the_model(tmp_path: Path) -> None:
     assert {T2T_BASE + T2T.register(n).offset for n in ("hb", "bank", "credit_cmd")} <= live
     assert T2T_BASE + T2T.register("tbl_wdata").offset not in live
     assert len({w.before for w in writes}) > 10
+    report = replay(tmp_path)
+    assert report.matched == len(records)
+    assert report.frames == len(frames) and report.straddles == 0
+    assert report.offset == 0 and not report.boundaries
 
 
 def test_snapshot_matches_card_and_preserves_selectors(tmp_path: Path) -> None:
@@ -113,6 +118,12 @@ def test_snapshot_matches_card_and_preserves_selectors(tmp_path: Path) -> None:
     )
     assert model.cursor == cursor and t.regs.read("credit_sel") == 23
     assert not model.range_error and nic.regs.read("flow_cmd") == cmd
+    restored = take_snapshot(seed(saved, card.cycles))
+    assert restored.banks == saved.banks and restored.flows == saved.flows
+    assert restored.credits == saved.credits and restored.nic["mask_ip"] == saved.nic["mask_ip"]
+    for name, values in saved.t2t.items():
+        if name not in ("log_tail", "log_head", "tbl_rdata"):
+            assert restored.t2t[name] == values, name
 
 
 class MovingFeed(MockNic):

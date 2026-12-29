@@ -50,3 +50,78 @@ The bus records the entire trigger window and NIC flow and match registers, incl
 Writes that affect live decisions have feed positions immediately before and after the write.
 For staging and bookkeeping writes, `before` and `after` decode to `None`. Ignore `log_tail`
 when replaying. NIC ring traffic bypasses the journal.
+
+## Offline replay
+
+After removing the tap, run the comparison from the repository root. The command reads
+only the journal and uses an in-memory NIC. The default tolerance is zero for model runs.
+
+```sh
+.venv/bin/python -m tools.card_replay /var/tmp/card-run
+```
+
+Use `--tolerance N` for an independently calibrated allowance of N card cycles on hardware.
+Choose it before the run and retain the report with the recording. The comparator never
+increases the allowance to fit a capture.
+
+### Placing the inputs
+
+Replay restores the physical banks, active bank, credits, risk settings, outstanding counts,
+bucket levels, counters, feed position, match table and flow ownership from the snapshot.
+The poison bucket starts full. Bucket and watchdog clocks start at the first available card
+time. Attach with the pipeline idle, the buckets settled and regular kicks running.
+
+Frames enter port 0 in receive order with their recorded FCS status. This also exercises
+the TCP session watcher. A feed message's MoldUDP64 sequence joins its frame to the card
+log. A joined frame uses the recorded `sof`. For other feed frames add `c` to `ts_sof`,
+where `c` is the median joined offset in cycles, rounded to a whole cycle (zero without
+samples). Host monotonic timestamps play no part in this calculation.
+
+Writes keep bus order. Equal readings of `mold_next_lo` place the write after the frame
+holding the preceding message and before the next feed message. The model advances through
+the frame and any order completion before the next frame. Staging writes stay in bus order
+and become visible through their live commands. Replay ignores recorded `log_tail` writes
+and observes decisions directly, so a full simulated ring cannot hide a decision.
+
+A changing bracket is a straddle. Replay tries the earliest boundary first, then each
+successive message boundary through the closing reading, including boundaries inside a
+packet. Each trial starts on a fresh copy. The first trial reproducing the window's
+records wins. No match or more than eight candidate positions fails the comparison.
+
+An all-entry WATCHDOG record dates the last kick at `sof - hb_timeout`. That date must
+fit its write interval. A host fire likewise uses its recorded `sof` within its interval.
+
+### Verdict and report
+
+Records must match in log order, including reason, entry, flow, confirmation mode, message
+type, book ID, sequence, price, quantity, post-decision credit and feed `sof`. Host traffic
+on card-owned flows also advances `tcp_seq`, so check TCP delivery separately using unique
+tokens and the exchange's accepted order count. All 32 counter deltas are checked modulo
+2³², with a required card `LOG_DROP` delta of zero.
+
+Only `fire`, `order_end` and `verdict` allow a difference of up to T cycles in either
+direction. A disagreement between a sent order and BUSY or DEADLINE requires the model's
+distance from that gate to be within T. Replay retries the frame on a copy with the
+measured fire and verdict delays. If the timing hooks cannot represent a measured shift
+across the gate, replay takes the card outcome and resynchronizes the entry credit. BUSY
+uses the previous order's measured end shift, DEADLINE the current end and verdict shifts.
+Each exception gets a `replay boundary` line with sequence, gate, signed slack, both
+outcomes and `retry` or `resync`.
+
+For example, an exact comparison can print the following lines. Timing statistics are
+signed card minus model in cycles before any retry, with nearest-rank percentiles.
+
+```text
+replay frames=98 c=0 samples=56 T=0 cycles
+replay matched=57 mismatches=0 straddles=0 boundaries=0
+replay fire card-model min/p50/p99/max=0/0/0/0
+replay order_end card-model min/p50/p99/max=0/0/0/0
+replay verdict card-model min/p50/p99/max=0/0/0/0
+replay counters=32/32 LOG_DROP=0
+replay PASS
+```
+
+The command returns 0 on success and 1 with `replay FAIL` and the first discrepancy or
+journal error on failure. Invalid command syntax returns 2. Python callers can use
+`tools.card_replay.replay.replay(directory, tolerance=0)` with a `Path` and append the
+returned report's `lines()` to their log. Comparison failures raise `Mismatch`.

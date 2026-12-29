@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 from sw.hal.csr import Access, BusError, Register
 from sw.hal.regmaps.t2t import BLOCK
@@ -252,6 +253,8 @@ class MockT2t:
         self.flows = flows
         self.feed_port = feed_port
         self.extra_delay = extra_delay
+        # A bus strobe may land between two messages in the same feed packet.
+        self.after_message: Callable[[FeedMessage], None] | None = None
         # A placed frame can see RX gaps after the length-based deadline prediction.
         self.verdict_delay = 0
         self._owned = owned
@@ -530,6 +533,8 @@ class MockT2t:
             self.mold_next = m.seq + 1
             if m.at < m.end:  # length 0: a sequence number, but no type byte to act on
                 self._message(frame[: m.end], m.at, m.seq, sof, verdict, bad_fcs)
+            if self.after_message is not None:
+                self.after_message(m)
         if packet.count == 0 and packet.sequence > self.mold_next:  # a heartbeat: where the feed is
             if self.mold_next:
                 self._disarm(Reason.MOLD_GAP, sof, sequence=packet.sequence)
@@ -602,13 +607,15 @@ class MockT2t:
         # busy, deadline) are checked at decision.
         self._catch_up(now - 1, before=True)
 
-        def outcome(reason: Reason, tcp_seq: int = 0, sent: int | None = None) -> None:
-            self._count(reason)
-            self._log(
+        def outcome(
+            block: MockT2t, reason: Reason, tcp_seq: int = 0, sent: int | None = None
+        ) -> None:
+            block._count(reason)
+            block._log(
                 LogRecord(
                     reason, entry, cam.flow, order.confirmed, order.msg_type, order.obid,
                     order.sequence, sof, fire, end, order.verdict, order.price,
-                    order.quantity, tcp_seq, self.credits[entry],
+                    order.quantity, tcp_seq, block.credits[entry],
                 ),
                 sent,
             )  # fmt: skip
@@ -654,7 +661,7 @@ class MockT2t:
                     self.poison_limited = True
                 # an end before the decision is logged already, ahead of this stop
                 self._last_beats(now - 1)
-                return outcome(gate)
+                return outcome(self, gate)
         template = unpack_bytes(bank[Table.TEMPLATES][cam.slot])
         frame = unpack_bytes(header[:12]) + template[: length - HEADER_BYTES]
         # The gate and log use the predicted verdict. The emitter stays poisoned
@@ -670,23 +677,25 @@ class MockT2t:
         if bucket_period:
             self.last_take = cam.flow, now
 
-        def commit() -> None:
+        def commit(block: MockT2t) -> None:
             # Never below 0: a disarm in an earlier or the same cycle wins, as on the card.
-            self.credits[entry] = max(0, self.credits[entry] - 1)
-            self.outstanding[cam.flow] = min(self.outstanding[cam.flow] + 1, 0xFF)
-            outcome(Reason.COMMITTED, tcp_seq, sent)
+            block.credits[entry] = max(0, block.credits[entry] - 1)
+            block.outstanding[cam.flow] = min(block.outstanding[cam.flow] + 1, 0xFF)
+            outcome(block, Reason.COMMITTED, tcp_seq, sent)
 
-        def poison() -> None:
-            self.poisons.refill(ended, poison_period, self._field("limits", "poison_burst"))
-            self.poisons.take(poison_period)
-            if poison_period and self.poisons.level == 0:
-                self.poison_limited = True
+        def poison(block: MockT2t) -> None:
+            block.poisons.refill(ended, poison_period, block._field("limits", "poison_burst"))
+            block.poisons.take(poison_period)
+            if poison_period and block.poisons.level == 0:
+                block.poison_limited = True
             if not order.passes:
-                outcome(Reason.POISON_RULE, tcp_seq, sent)
+                outcome(block, Reason.POISON_RULE, tcp_seq, sent)
             elif order.bad_fcs or late:
-                outcome(Reason.POISON_FCS, tcp_seq, sent)
+                outcome(block, Reason.POISON_FCS, tcp_seq, sent)
             else:
-                outcome(Reason.BAD_TEMPLATE, tcp_seq, sent)
+                outcome(block, Reason.BAD_TEMPLATE, tcp_seq, sent)
 
-        self.pending.append((ended, poison if poisoned else commit))
+        # deepcopy copies partial arguments but shares closures. Bind the block
+        # explicitly so a copied order completes on the copy.
+        self.pending.append((ended, partial(poison if poisoned else commit, self)))
         self.pending.sort(key=lambda p: p[0])

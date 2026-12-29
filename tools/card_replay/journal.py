@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import struct
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,7 +13,7 @@ from typing import BinaryIO
 from sw.apps.t2tlog import log
 from sw.hal.csr import WORD_BYTES, Access, Block, CsrBlock, CsrBus, WordBus
 from sw.hal.flows import Field, Flows
-from sw.hal.nic import SYSMON_BASE, WINDOW_BYTES, RxFrame, ring_used
+from sw.hal.nic import SYSMON_BASE, WINDOW_BYTES, Nic, RxFrame, ring_used
 from sw.hal.regmaps.nic import BLOCK as NIC
 from sw.hal.regmaps.t2t import BLOCK as T2T
 from sw.hal.t2t import ROW_WORDS, T2T_BASE, LogRecord, T2t, Table
@@ -291,9 +291,36 @@ class Journal:
                 continue
             self._records.write(log.RECORD.pack(*record.words()))
 
-    def stop(self, bus: CsrBus) -> None:
+    def stop(
+        self,
+        bus: CsrBus,
+        drain: Callable[[], tuple[list[RxFrame], list[LogRecord]]] | None = None,
+    ) -> None:
         with self._files:
-            regs = CsrBlock(bus, T2T, T2T_BASE)
-            values = [regs.read("count", i) for i in range(T2T.register("count").count)]
+            nic, t = CsrBlock(bus, NIC), T2t(bus)
+
+            def heads() -> tuple[int, int, int]:
+                return nic.read("rx_head", 0), t.regs.read("log_head"), t.mold_next()
+
+            # The 32 reads aren't atomic. Only accept a window with stable producers.
+            for _ in range(3):
+                before = heads()
+                values = [t.regs.read("count", i) for i in range(T2T.register("count").count)]
+                if heads() == before:
+                    break
+            else:
+                raise RuntimeError("rings or feed moved during every final counter read")
+
+            rx_head, log_head, _ = before
+            nframes = ring_used(rx_head, nic.read("rx_tail", 0))
+            nrecords = (log_head - t.regs.read("log_tail")) % (2 * t.log_records)
+            if drain is None:
+                frames, records = Nic(bus).receive(0, limit=nframes), t.read_log(limit=nrecords)
+            else:
+                frames, records = drain()
+            if len(frames) < nframes or len(records) < nrecords:
+                raise RuntimeError("final drain did not reach the recorded ring heads")
+            self.on_frames(frames[:nframes])
+            self.on_records(records[:nrecords])
         with (self.directory / "end.bin").open("xb") as stream:
             stream.write(COUNTS + _pack(values))

@@ -1,5 +1,6 @@
 """Locate bus writes and receive frames in the trigger's time base."""
 
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,7 +59,9 @@ def _stamps(rows: list[LogRecord]) -> dict[tuple[int, bool], list[int]]:
 
 
 class Timeline:
-    def __init__(self, directory: Path, state: Snapshot, rows: list[LogRecord]) -> None:
+    def __init__(
+        self, directory: Path, state: Snapshot, rows: list[LogRecord], offset: int | None = None
+    ) -> None:
         self.path = directory / "writes.bin"
         self.positions = {state.mold_next & MASK: 0}
         self.frames: list[Frame] = []
@@ -69,9 +72,8 @@ class Timeline:
         for rx in read_frames(directory / "frames.bin"):
             packet = feed_packet(rx.data)
             positions: list[int] = []
-            sof = rx.ts_sof
+            joined: list[int] = []
             if packet is not None:
-                joined: list[int] = []
                 for msg in packet.messages:
                     duplicate = msg.seq < current
                     if times := stamps.get((msg.seq, duplicate)):
@@ -84,16 +86,22 @@ class Timeline:
                     positions.append(current & MASK)
                     if times := stamps.get((current, False)):
                         joined.append(times.pop())
-                if joined:
-                    sof = joined[0]
-                    samples.extend(stamp - rx.ts_sof for stamp in joined)
-                else:
-                    undated.append(len(self.frames))
                 for pos in positions:
                     self.positions[pos] = len(self.frames) + 1
+            if joined:
+                # Multiple decisions in one packet share a single RX timestamp.
+                sof = joined[0]
+                if any(stamp != sof for stamp in joined):
+                    raise Mismatch(f"inconsistent sof within frame {len(self.frames) + 1}")
+                samples.append(sof - rx.ts_sof)
+            else:
+                sof = rx.ts_sof
+                undated.append(len(self.frames))
             self.frames.append(Frame(rx, sof, tuple(positions)))
-        self.offset = round(median(samples)) if samples else 0
-        self.samples = len(samples)
+        if offset is None:
+            offset = round(median(samples)) if len(samples) >= 2 else 0
+        self.offset = offset
+        self.offsets = Counter(samples)
         if self.offset:
             for i in undated:
                 frame = self.frames[i]

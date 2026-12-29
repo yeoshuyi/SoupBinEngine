@@ -25,6 +25,7 @@ import json
 import threading
 import time
 from collections import Counter, deque
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from itertools import islice, pairwise
@@ -247,7 +248,9 @@ class Tap(Protocol):
     def start(self, bus: CsrBus) -> CsrBus: ...
     def on_frames(self, frames: list[RxFrame]) -> None: ...
     def on_records(self, records: list[LogRecord]) -> None: ...
-    def stop(self, bus: CsrBus) -> None: ...
+    def stop(
+        self, bus: CsrBus, drain: Callable[[], tuple[list[RxFrame], list[LogRecord]]]
+    ) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -697,13 +700,8 @@ class Runtime:
             self.last_kick_ns = self.venue.t
             self.heartbeats += 1
             self._next_beat = self.venue.t + self.config.heartbeat_ms * 1_000_000
-        records = self.controller.drain()
-        if self._tap is not None:
-            self._tap[0].on_records(records)
-        for r in records:
-            self.counters[r.reason] += 1
+        self._drain_records()
         self._refill_budget()
-        self.latency.on_records(records)
         marks.append(time.perf_counter_ns())
         self._steps += 1
         if self._steps % self.config.snapshot_every == 0:
@@ -789,13 +787,25 @@ class Runtime:
             self.latency.on_row(self.capture.add(f.time_ns, "wire", way, f.frame))
         marks.append(time.perf_counter_ns())
         while rx := v.nic.receive(0):
-            if self._tap is not None:
-                self._tap[0].on_frames(rx)
-            for frame in rx:
-                self.capture.add(v.t, "host", "to_host", frame.data, frame.bad)
-                if not frame.bad:
-                    self._route(frame)
+            self._on_frames(rx)
         marks.append(time.perf_counter_ns())
+
+    def _on_frames(self, rx: list[RxFrame]) -> None:
+        if self._tap is not None:
+            self._tap[0].on_frames(rx)
+        for frame in rx:
+            self.capture.add(self.venue.t, "host", "to_host", frame.data, frame.bad)
+            if not frame.bad:
+                self._route(frame)
+
+    def _drain_records(self) -> list[LogRecord]:
+        records = self.controller.drain()
+        if self._tap is not None:
+            self._tap[0].on_records(records)
+        for r in records:
+            self.counters[r.reason] += 1
+        self.latency.on_records(records)
+        return records
 
     def _on_fills(self, fills: list[Fill]) -> None:
         """Every fill the exchange made: ours, and each trade once (from its two fills)."""
@@ -852,7 +862,12 @@ class Runtime:
         tap, bus = self._tap
         self._tap = None
         self._set_bus(bus)
-        tap.stop(bus)
+        tap.stop(bus, self._drain_tap)
+
+    def _drain_tap(self) -> tuple[list[RxFrame], list[LogRecord]]:
+        frames = self.venue.nic.receive(0)
+        self._on_frames(frames)
+        return frames, self._drain_records()
 
     def _run_commands(self) -> None:
         while True:

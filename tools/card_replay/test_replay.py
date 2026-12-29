@@ -7,7 +7,7 @@ import pytest
 
 from sw.apps.t2tlog import log
 from sw.flow.packet import RST
-from sw.hal.mock_t2t import FeedMessage
+from sw.hal.mock_t2t import FeedMessage, beat
 from sw.hal.t2t import ALL_ENTRIES, LogRecord, Reason, T2t
 from sw.hal.test_mock_t2t import Card, add
 from sw.hal.test_mock_t2t_risk import inbound
@@ -29,8 +29,14 @@ class Capture:
         self.tap = Journal(path)
         self.control = T2t(self.tap.start(self.card.model))
 
-    def finish(self) -> list[LogRecord]:
-        self.tap.on_frames(self.card.nic.receive(0))
+    def finish(self, *offsets: int) -> list[LogRecord]:
+        frames = self.card.nic.receive(0)
+        if offsets:
+            frames = [
+                replace(frame, ts_sof=frame.ts_sof - delta)
+                for frame, delta in zip(frames, offsets, strict=True)
+            ]
+        self.tap.on_frames(frames)
         rows = self.card.t2t.read_log()
         self.tap.on_records(rows)
         self.tap.stop(self.card.model)
@@ -185,6 +191,49 @@ def test_straddle_inside_a_packet(tmp_path: Path) -> None:
     assert report.matched == 2 and report.straddles == 1
 
 
+def test_split_write_must_reach_its_message(tmp_path: Path) -> None:
+    card = Card()
+    card.nic.set_match(0, 0, None)  # The host sees the packet, the trigger doesn't.
+    tap = Journal(tmp_path)
+    control = T2t(tap.start(card.model))
+    card.feed(add(), add())
+    control.kick()
+    tap.on_frames(card.nic.receive(0))
+    tap.stop(card.model)
+    widen(tmp_path, 2, 3)
+    with pytest.raises(Mismatch, match=r"split write.*position 2"):
+        replay(tmp_path)
+
+
+@pytest.mark.parametrize("prior_frame", [False, True])
+def test_host_fire_inside_a_packet(tmp_path: Path, prior_frame: bool) -> None:
+    capture = Capture(tmp_path, credits=0)
+    model = capture.card.model
+    assert model.t2t is not None
+    if prior_frame:
+        capture.card.feed(add(obid=62))
+    target = capture.card.sequence
+    sof = model.cycles + 1000
+
+    def fire(message: FeedMessage) -> None:
+        if message.seq == target:
+            end = model.cycles
+            model.cycles = sof + beat(message.end) + 1
+            capture.control.fire(0)
+            model.cycles = end
+
+    model.t2t.after_message = fire
+    capture.card.feed(add(obid=62), add())
+    host, feed = capture.finish()
+    assert not host.msg_type and feed.msg_type
+    widen(tmp_path, 0, target + 1)
+    report = replay(tmp_path)
+    assert report.matched == 2 and report.straddles == 1
+    change_records(tmp_path, replace(host, sof=host.sof + 1000), feed)
+    with pytest.raises(Mismatch, match=r"host fire.*outside"):
+        replay(tmp_path)
+
+
 def test_host_fire_session_disarm_and_gap(tmp_path: Path) -> None:
     capture = Capture(tmp_path, credits=4)
     capture.card.feed(add())
@@ -192,7 +241,7 @@ def test_host_fire_session_disarm_and_gap(tmp_path: Path) -> None:
     capture.card.model.cycles += 300
     capture.card.model.arrive(0, inbound(RST))
     capture.card.feed(add(), sequence=9)
-    rows = capture.finish()
+    rows = capture.finish(500, 500, 500)
     assert [r.reason for r in rows] == [
         Reason.COMMITTED,
         Reason.COMMITTED,
@@ -200,7 +249,8 @@ def test_host_fire_session_disarm_and_gap(tmp_path: Path) -> None:
         Reason.MOLD_GAP,
         Reason.NO_CREDIT,
     ]
-    assert replay(tmp_path).matched == 5
+    report = replay(tmp_path)
+    assert report.offset == 500 and report.matched == 5
 
 
 def test_terminal_watchdog_without_another_frame(tmp_path: Path) -> None:
@@ -225,19 +275,52 @@ def test_cli(
     assert "replay FAIL" in capsys.readouterr().out
 
 
+def test_single_sof_needs_an_independent_offset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    row = recorded(tmp_path)
+    change_records(tmp_path, replace(row, sof=row.sof + 777))
+    with pytest.raises(Mismatch, match="sof"):
+        replay(tmp_path)
+    monkeypatch.setattr("sys.argv", ["card_replay", str(tmp_path), "--offset", "777"])
+    assert main() == 0
+    assert "c=777 samples=1" in capsys.readouterr().out
+
+
+def test_one_shifted_sof_fails(tmp_path: Path) -> None:
+    capture = Capture(tmp_path)
+    capture.card.feed(add())
+    capture.card.feed(add())
+    first, second = capture.finish()
+    change_records(tmp_path, first, replace(second, sof=second.sof + 500))
+    with pytest.raises(Mismatch, match=r"sof.*c=250"):
+        replay(tmp_path, tolerance=249)
+
+
+def test_two_decisions_in_one_frame_give_one_sample(tmp_path: Path) -> None:
+    capture = Capture(tmp_path, credits=0)
+    capture.card.feed(add(), add())
+    first, second = capture.finish(7)
+    with pytest.raises(Mismatch, match="sof"):
+        replay(tmp_path)
+    assert replay(tmp_path, offset=7).samples == 1
+    change_records(tmp_path, first, replace(second, sof=second.sof + 1))
+    with pytest.raises(Mismatch, match="inconsistent sof"):
+        replay(tmp_path, offset=7, tolerance=1)
+
+
 def test_measured_offset_keeps_an_exact_zero_sample(tmp_path: Path) -> None:
     capture = Capture(tmp_path, credits=4)
     capture.card.feed(add())
     capture.card.feed(add())
     capture.card.feed(add(obid=62))
     capture.card.feed(add())
-    rows = capture.finish()
-    shifted = [
-        replace(row, sof=row.sof + delta) for row, delta in zip(rows, [0, 3, 4], strict=True)
-    ]
-    change_records(tmp_path, *shifted)
-    report = replay(tmp_path)
+    capture.finish(0, 3, 3, 4)
+    with pytest.raises(Mismatch, match="sof"):
+        replay(tmp_path, tolerance=2)
+    report = replay(tmp_path, tolerance=3)
     assert report.matched == report.samples == 3 and report.offset == 3
+    assert "min/p50/p99/max=0/3/4/4" in report.lines()[0]
 
 
 def test_straddle_requires_a_matching_window(tmp_path: Path) -> None:
@@ -281,7 +364,8 @@ def test_duplicate_has_its_own_sof(tmp_path: Path) -> None:
     capture = Capture(tmp_path)
     capture.card.feed(add())
     capture.card.feed(add(), sequence=1)
-    first, duplicate = capture.finish()
+    first, duplicate = capture.finish(1, 1)
     assert duplicate.reason == Reason.MOLD_DUPLICATE
-    change_records(tmp_path, first, replace(duplicate, sof=duplicate.sof + 1))
-    assert replay(tmp_path).matched == 2
+    assert first.sof != duplicate.sof
+    report = replay(tmp_path)
+    assert report.matched == report.samples == 2 and report.offset == 1

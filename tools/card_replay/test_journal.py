@@ -13,6 +13,7 @@ from sw.hal.nic import WINDOW_BYTES, Nic, Ring, RxFrame, window
 from sw.hal.regmaps.nic import BLOCK as NIC
 from sw.hal.regmaps.t2t import BLOCK as T2T
 from sw.hal.t2t import ROW_WORDS, T2T_BASE, Reason, T2t
+from sw.hal.test_mock_t2t import Card, add
 from tools.card_replay.journal import (
     Journal,
     RecordingBus,
@@ -191,6 +192,79 @@ def test_pending_records_are_already_in_the_snapshot(tmp_path: Path) -> None:
     assert queued not in frames
     assert RxFrame(bytes(64), 0, True, stamp) in frames
     assert rt.counters[Reason.KILL] == 2
+
+
+def test_stop_captures_the_last_feed_decision(tmp_path: Path) -> None:
+    card = Card()
+    tap = Journal(tmp_path)
+    tap.start(card.model)
+    card.feed(add())
+    tap.stop(card.model)
+    report = replay(tmp_path)
+    assert report.frames == report.matched == 1
+
+
+@pytest.mark.parametrize("moving", [False, True])
+def test_stop_retries_a_moving_counter_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moving: bool
+) -> None:
+    card = Card()
+    tap = Journal(tmp_path)
+    tap.start(card.model)
+    read = card.model.read32
+    attempts = 0
+
+    def read_during_feed(address: int) -> int:
+        nonlocal attempts
+        value = read(address)
+        if address == T2T_BASE + T2T.register("count").address(31):
+            attempts += 1
+            if moving or attempts == 1:
+                card.feed(add())
+        return value
+
+    monkeypatch.setattr(card.model, "read32", read_during_feed)
+    if moving:
+        with pytest.raises(RuntimeError, match="final counter read"):
+            tap.stop(card.model)
+        assert attempts == 3 and not (tmp_path / "end.bin").exists()
+    else:
+        tap.stop(card.model)
+        assert attempts == 2 and replay(tmp_path).matched == 1
+
+
+@pytest.mark.parametrize("close", [False, True])
+def test_final_drain_stops_at_the_counter_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, close: bool
+) -> None:
+    rt = Runtime(Config(seed=12))
+    card = rt.venue.card
+    assert card is not None
+    ticket = rt.submit(AddTap(Journal(tmp_path)))
+    rt.step()
+    ticket.wait()
+    t = rt.controller.t2t
+    t.kill()
+    t.fire(0)
+    card.arrive(0, bytes(60), bad=True)
+    receive = rt.venue.nic.receive
+
+    def arrive_during_drain(port: int) -> list[RxFrame]:
+        monkeypatch.setattr(rt.venue.nic, "receive", receive)
+        t.fire(0)
+        card.arrive(0, bytes(61), bad=True)
+        return receive(port)
+
+    monkeypatch.setattr(rt.venue.nic, "receive", arrive_during_drain)
+    if not close:
+        remove = rt.submit(RemoveTap())
+        rt.step()
+        remove.wait()
+    rt.close()
+    assert rt.counters[Reason.KILL] == 2
+    assert [r.reason for r in log.records(tmp_path / "records.bin")] == [Reason.KILL]
+    assert [f.data for f in read_frames(tmp_path / "frames.bin") if f.bad] == [bytes(60)]
+    assert replay(tmp_path).matched == 1
 
 
 def test_owner_refuses_incompatible_taps(tmp_path: Path) -> None:

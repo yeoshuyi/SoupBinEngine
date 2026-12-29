@@ -99,17 +99,28 @@ def distribution(hist: Counter[int]) -> str:
 class Report:
     frames: int
     offset: int
-    samples: int
+    offsets: Counter[int]
     tolerance: int
     matched: int = 0
     straddles: int = 0
     boundaries: list[str] = field(default_factory=list)
     timing: dict[str, Counter[int]] = field(default_factory=lambda: {k: Counter() for k in TIMING})
 
+    @property
+    def samples(self) -> int:
+        return self.offsets.total()
+
+    def calibration(self) -> str:
+        errors = Counter({d - self.offset: n for d, n in self.offsets.items()})
+        return (
+            f"c={self.offset} samples={self.samples} sof-ts_sof min/p50/p99/max="
+            f"{distribution(self.offsets)} residual min/p50/p99/max={distribution(errors)} "
+            f"T={self.tolerance} cycles"
+        )
+
     def lines(self) -> list[str]:
         return [
-            f"replay frames={self.frames} c={self.offset} samples={self.samples} "
-            f"T={self.tolerance} cycles",
+            f"replay frames={self.frames} {self.calibration()}",
             f"replay matched={self.matched} mismatches=0 "
             f"straddles={self.straddles} boundaries={len(self.boundaries)}",
             *(
@@ -144,7 +155,10 @@ class Replay:
             if tolerance and r.msg_type and r.reason in STOPS | SENT
         }
         self.timed_frames = {sof for sof, _ in self.timed}
-        self.report = Report(len(timeline.frames), timeline.offset, timeline.samples, tolerance)
+        self.report = Report(len(timeline.frames), timeline.offset, timeline.offsets, tolerance)
+        for delta in timeline.offsets:
+            if abs(delta - timeline.offset) > tolerance:
+                raise Mismatch(f"sof-ts_sof={delta} outside tolerance, {self.report.calibration()}")
         first = timeline.frames[0].sof if timeline.frames else 0
         self.nic = seed(state, min(first, min(timeline.dates.values(), default=first)))
         assert self.nic.t2t is not None
@@ -183,18 +197,21 @@ class Replay:
             self.nic.cycles = max(self.nic.cycles, min(until, self.block.pending[-1][0]))
             self.nic.read32(T2T_BASE)
 
-    def write(self, p: Placement) -> None:
+    def write(self, p: Placement, *, split_end: int | None = None) -> None:
         if p.stamp is not None:
             frames = self.timeline.frames
-            # A TCP segment can fall inside a feed bracket. A dated strobe
-            # belongs on its actual side of that segment.
-            while self.index < len(frames):
-                frame = frames[self.index]
-                if frame.positions or frame.sof >= p.stamp:
-                    break
-                self.advance(self.index + 1)
-            low = self.nic.cycles if self.index else 0
-            high = frames[self.index].sof if self.index < len(frames) else 2**64 - 1
+            if split_end is not None:
+                low, high = self.nic.cycles, split_end
+            else:
+                # A TCP segment can fall inside a feed bracket. A dated strobe
+                # belongs on its actual side of that segment.
+                while self.index < len(frames):
+                    frame = frames[self.index]
+                    if frame.positions or frame.sof >= p.stamp:
+                        break
+                    self.advance(self.index + 1)
+                low = self.nic.cycles if self.index else 0
+                high = frames[self.index].sof if self.index < len(frames) else 2**64 - 1
             if not low <= p.stamp <= high:
                 event = "host fire" if offset(p.write) == FIRE else "WATCHDOG kick"
                 raise Mismatch(f"{event} at {p.stamp} outside [{low}, {high}]")
@@ -209,19 +226,28 @@ class Replay:
     def _receive(self, frame: Frame, split: tuple[int, Placement] | None) -> None:
         nic = self.nic
         nic.cycles = frame.sof
+        applied = False
         if split is not None:
             position, placement = split
 
             def after(msg: FeedMessage) -> None:
+                nonlocal applied
                 if (msg.seq + 1) & MASK == position:
                     end = nic.cycles
                     nic.cycles = frame.sof + beat(msg.end)
-                    self.write(placement)
+                    # The next message boundary closes this interval, even in frame zero.
+                    packet = feed_packet(frame.rx.data)
+                    assert packet is not None
+                    following = packet.messages[msg.seq + 1 - packet.sequence]
+                    self.write(placement, split_end=frame.sof + beat(following.end))
+                    applied = True
                     nic.cycles = end
 
             self.block.after_message = after
         nic.arrive(0, frame.rx.data, bad=frame.rx.bad)
         self.block.after_message = None
+        if split is not None and not applied:
+            raise Mismatch(f"split write did not run at position {split[0]}")
         self.index += 1
         frames = self.timeline.frames
         self.settle(frames[self.index].sof - 1 if self.index < len(frames) else 2**64 - 1)
@@ -363,7 +389,7 @@ class Replay:
     def advance(self, end: int, split: tuple[int, Placement] | None = None) -> None:
         while self.index < end:
             frame = self.timeline.frames[self.index]
-            self.receive(frame, split)
+            self.receive(frame, split if self.index + 1 == end else None)
             self.compare()
 
     def straddle(self, p: Placement) -> Replay:
@@ -398,7 +424,8 @@ class Replay:
                 continue
             trial.report.straddles += 1
             return trial
-        raise Mismatch(f"straddle {w.before}..{w.after} no match, {errors[0]}")
+        detail = ", ".join(dict.fromkeys(errors))
+        raise Mismatch(f"straddle {w.before}..{w.after} no match, {detail}")
 
     def finish(self) -> None:
         self.advance(len(self.timeline.frames))
@@ -413,7 +440,7 @@ class Replay:
             raise Mismatch(f"missing model record {self.report.matched + 1}")
 
 
-def replay(directory: Path, tolerance: int = 0) -> Report:
+def replay(directory: Path, tolerance: int = 0, *, offset: int | None = None) -> Report:
     if tolerance < 0:
         raise ValueError("tolerance must be non-negative")
     state = read_snapshot(directory / "snapshot.bin")
@@ -422,7 +449,7 @@ def replay(directory: Path, tolerance: int = 0) -> Report:
     if end[Reason.LOG_DROP] != start[Reason.LOG_DROP]:
         raise Mismatch("LOG_DROP increased during recording")
     rows = list(log.records(directory / "records.bin"))
-    timeline = Timeline(directory, state, rows)
+    timeline = Timeline(directory, state, rows, offset)
     run = Replay(state, timeline, rows, tolerance)
     for p in timeline.writes():
         run.advance(p.first)

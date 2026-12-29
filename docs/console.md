@@ -37,6 +37,35 @@ The page trades, so the server is careful about who reaches it:
   is plain HTTP. With it, give `--allow-host` for the name the page is opened by, because no
   browser sends 0.0.0.0 as its Host.
 
+## t2ttop
+
+The read-only dashboard defaults to `http://<this machine's Tailscale IPv4>:8410`.
+If Tailscale has no address, the dashboard falls back to `http://127.0.0.1:8410`.
+For a console started with `--host 127.0.0.1`, use `--url http://127.0.0.1:8410` even
+when Tailscale is up. For a remote console, pass its base URL without the page's query
+string. A MagicDNS name in the URL requires `--allow-host` with that name on the console.
+
+```bash
+python -m sw.apps.t2ttop                          # use the console's CONSOLE_TOKEN
+python -m sw.apps.t2ttop --url http://100.73.23.111:8410 --interval 1
+python -m sw.apps.t2ttop --token-file ./console.token --once
+```
+
+Set `CONSOLE_TOKEN` in the dashboard's environment or put the token alone in a private file.
+`--token-file` takes precedence. The client sends the token in the `X-Token` header on GETs
+to `/api/snapshot`, `/api/telemetry` and `/api/rules`. It never prints the token.
+
+The header shows the mode, executor, kill switch, watchdog, heartbeat and frame count.
+Below it are sessions by partition, instruments by symbol and Order Book ID (OBID) with
+arming state, credits and rule outcomes, recent disarms, trigger counters, latency and
+the latest actions and errors. The latency panel shows p50, p99 and maximum times in
+nanoseconds from ingress to fire, from ingress to order out and from tick to trade on
+the wire. Recent host orders also get a summary of their total latency and a histogram
+in microseconds. A dash means no data. Short terminals lose the bottom panels first.
+
+The screen refreshes every 0.5 seconds by default. Press `q` to quit. Use `--once` for one
+plain-text frame. It exits with status 0 on success or 1 if the fetch fails.
+
 ## The page
 
 The page has no outside resources: its style and script are inline. It follows the stream and

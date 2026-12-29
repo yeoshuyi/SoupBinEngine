@@ -1,5 +1,6 @@
-# Constraints of nic_core and the transceivers (gt_i), shared by the NIC tops (top_nic,
-# top_nic_pcie), which instantiate them as nic_i and gt_i. Each top adds its own pins and clocks.
+# Shared by top_nic, top_nic_pcie and top_t2t_pcie. The tick-to-trade build rewrites nic_i/
+# to t2t_i/u_nic/ for the nested nic_core. All three instantiate the transceivers as gt_i
+# and add their own pins and clocks.
 
 # The system clock, the shared transmit clock and each channel's recovered receive clock are
 # unrelated. Static signals cross through bsp_sync_bit; counters and FIFO pointers are Gray-coded.

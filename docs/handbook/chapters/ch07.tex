@@ -10,9 +10,10 @@ The chapter explains how the connection changes hands, how a frame built by eith
 A note on what exists.
 The flow table, the stamper, the host command path, the retransmit ring and, in the tick-to-trade block, the tables, the risk controls, the host fire, the order stream and the event log are RTL with cocotb tests.
 The feed decode is RTL too (\cref{sec:mkt-feedrtl}).
-The feed trigger reads the MAC's early window alongside the decode.
-Simulation exercises the whole path through \module{top\_t2t}. The board bitstreams still
-leave out the trading block.
+Simulation exercises the whole path through \module{top\_t2t}.
+The \module{top\_t2t\_pcie} bitstream includes the trading block and its trigger, which decodes
+the MAC's early window for the CAM and event log. Synthesis removes the separate
+\module{feed\_rx} decoder because only the testbench uses its outputs.
 The reference for the trigger is a Python model (\file{sw/hal/mock\_t2t.py}) whose constants
 follow a latency harness that models the decision stages register by register
 (\file{tb/top/test\_latency\_harness.py}).

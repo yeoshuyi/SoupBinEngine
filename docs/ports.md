@@ -1,6 +1,6 @@
 # Port roles
 
-Both directions of trading traffic share card port 0 (SFP0):
+By default both directions of trading traffic share card port 0 (SFP0):
 - **In:** the exchange's market feed, MoldUDP64 over UDP multicast.
 - **Both ways:** the order sessions, SoupBinTCP over TCP, one per partition.
 - **Port 1 (SFP1)** is spare: still a NIC port to the host, with no trading role.
@@ -8,15 +8,16 @@ Both directions of trading traffic share card port 0 (SFP0):
 ```text
  partner NIC port 0 (exchange side)            card port 0 (SFP0)
  ┌──────────────────────────────┐  10GBASE-R   ┌──────────────────────────────────────────┐
- │ feed publisher ── UDP mcast ─┼─────────────►│ match entry 0 ─► hot path (feed decode)  │
- │                              │              │        └─ mirror ─► host ring (book)      │
+ │ feed publisher ── UDP mcast ─┼─────────────►│ MAC taps ─► trigger (match entry 0)      │
+ │                              │              │        └─ mirror ─► host ring (book)     │
  │ order server ◄── TCP ────────┼──────────────│ ◄── flow stamper ◄── host / hot frames   │
  │              ─── TCP ────────┼─────────────►│ default route ─► host ring (sessions,ARP)│
  └──────────────────────────────┘              └──────────────────────────────────────────┘
 ```
 
-The diagram shows the paths in `top_t2t` simulation. The [board builds](nic.md) use the
-host rings and leave the hot ports disconnected.
+The diagram shows `top_t2t` in simulation and in the [PCIe trading image](nic.md#tick-to-trade-over-pcie).
+The trigger reads the MAC taps and checks the feed port's match table. The classifier
+mirrors the frame to the host. The two NIC-only builds leave the hot ports disconnected.
 
 ## Why one port
 

@@ -27,11 +27,11 @@ tick-to-trade engine for the SGX Titan derivatives platform:
 - **In:** Titan ITCH market data (MoldUDP64 over UDP multicast) on SFP0, 10GBASE-R.
 - **Out:** Titan OUCH orders (SoupBinTCP over TCP) on the same port, SFP0. SFP1 is spare
   ([port roles](docs/ports.md)).
-- **Planned feed trigger:** an order frame starts leaving the moment an armed Order Book ID is seen. Rule checks
+- **Feed trigger:** in speculative mode an armed Order Book ID can start an order before the rule checks finish. The checks
   run while the frame is on the wire, and a failed check poisons it with a bad FCS, so the exchange
   drops it. Sequence numbers, order tokens and arming credits only advance on frames that commit.
 - **Host:** owns TCP setup, login and table contents, and drains a fixed-format event log. It
-  talks to the card over PCIe (XDMA), or over JTAG on the bench.
+  talks to the trading block over PCIe (XDMA). The NIC-only builds support PCIe or JTAG.
 
 The design is built bottom-up from small, generic SystemVerilog modules, each with its own cocotb
 test. Hot-path tests also check latency in cycles. The Ethernet layer is our own low-latency 10GBASE-R
@@ -45,19 +45,17 @@ flowchart LR
     rxpcs --> cdc[66-bit clock<br/>crossing]
     cdc --> rxmac[RX MAC<br/>deframer · early<br/>lane view]
     rxmac --> parse[parse<br/>MoldUDP64 · ITCH]
-    parse --> trig[book ID match<br/>trigger rules]:::planned
+    parse --> trig[book ID match<br/>trigger rules]
     trig --> risk[risk gate<br/>fire]
     rxmac -. FCS verdict .-> risk
     risk --> txmac[TX MAC<br/>early start · poison]
     txmac --> txpcs[TX PCS<br/>scrambler · gearbox]
     txpcs --> gttx[GTY TX<br/>buffers bypassed]
     gttx --> sfp0o([SFP0<br/>orders])
-    classDef planned stroke-dasharray: 5 5
 ```
 
-The dashed box marks the missing connection between feed decode and order generation.
-In simulation a host write starts the order. The board runs the NIC with the host in charge
-of trading decisions.
+The [PCIe trading image](docs/nic.md#tick-to-trade-over-pcie) connects this path in
+`top_t2t_pcie`. The console's hardware mode still runs the rules on the host.
 
 ## Hardware
 
@@ -75,8 +73,8 @@ of trading decisions.
 |---|:---:|
 | [Port 0 against an Intel X520](docs/evidence/port0_duplex_jtag.log) over JTAG | ✅ ARP, ping, SoupBinTCP login, OUCH stamping and hand-back, four CRC drops and matching order books |
 | [Web console over PCIe](docs/evidence/console_hw_host_rules.log) | ✅ One hour of trading against the lab exchange with host rules |
-| [On-card trading block](rtl/l5_t2t) | 🚧 Host fire, risk checks, order emission and logging pass in simulation. Integration into a board top is pending. |
-| Feed-triggered orders | 🚧 Rules run in the host executor. The RTL trigger is incomplete. |
+| [On-card trading block](rtl/l5_t2t) | 🚧 Integrated in `top_t2t_pcie`. Board testing remains open. |
+| Feed-triggered orders | 🚧 Simulation checks speculative and confirmed orders through the receive and transmit MACs. |
 | [Cable self-loop](https://github.com/yeoshuyi/SoupBinEngine/issues/11) | 📋 Direct wire-to-wire measurement |
 | [Protocol layouts](docs/specs/VERSIONS.md) | 📋 Field checks against the exchange specifications |
 
@@ -143,6 +141,7 @@ make hw-eth-ll-latency       # measure the loop latency through the transceivers
 make nic-bit                 # the two-port NIC, host over JTAG
 make nic-pcie-bit            # the same with PCIe as the host channel
 make nic-bit FLOWS=16        # build the JTAG image with an order port
+make t2t-pcie-bit            # tick-to-trade over PCIe (FLOWS=16, FEED_PORT=0)
 ```
 
 To use the NIC as a Linux network interface, [set up the TAP devices](docs/host.md#a-port-as-a-network-interface)
@@ -189,7 +188,7 @@ rtl/
   l3_infra/      AXI4-Lite front ends, FIFOs, rings, event log, latency probes, timestamps
   l4_proto/      MoldUDP64 receive, sequence checks and Titan ITCH field taps
   l5_t2t/        banked tables, risk checks, host fire, order emission and event log
-  top/           feed and trading block integration for simulation
+  top/           feed and trading block integration with the NIC
   nic/           the two-port NIC: one cage's datapath, and both cages behind the host map
   common/        shared packages
   csr/           register blocks generated from csr/

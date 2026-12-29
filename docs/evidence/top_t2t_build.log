@@ -1,0 +1,67 @@
+# AS02MC04 tick-to-trade over PCIe, top_t2t_pcie, xcku3p-ffvb676-1-e
+# Date    2026-12-29, 09:58:50 to 10:36:29 UTC
+# Tool    Vivado 2025.1, build 6140274
+# Base    730acc8 plus the review fixes in
+#         Makefile, README.md, constraints/nic_core.xdc, constraints/t2t_fifo.xdc, docs/console.md,
+#         docs/handbook/chapters/ch01.tex, docs/handbook/chapters/ch07.tex,
+#         docs/handbook/chapters/ch08.tex, docs/handbook/chapters/ch09.tex, docs/nic.md,
+#         docs/ports.md, docs/t2tctl.md, rtl/l5_t2t/t2t_trigger.sv, scripts/build_t2t.tcl,
+#         tb/l5_t2t/test_t2t_trigger.py.
+#         The bsp symlink resolves to the pinned revision 9f0646e2d68e05eea568f4bcf6e9633699402b1f.
+#         This log and docs/handbook/main.pdf are outputs of the review checks.
+# Build   make t2t-pcie-bit, 37 min 39 s from an empty build directory through write_bitstream
+#         SYNC_STAGES=1 GT_BUFFER_BYPASS=1 FLOWS=16 FEED_PORT=0
+#         Explore placement and routing, AggressiveExplore physical optimisation before and after route.
+# Output  build/hw/t2t_pcie_sync1_byp_flows16_feed0/top_t2t_pcie.bit
+#
+# Routed timing in ns, all clocks with setup and hold paths in timing_summary.rpt.
+# PCIe CPLL monitor abbreviates gen_cpll_cal_inst[n] ... bufg_gt_txoutclkmon_inst/O.
+# TXOUTCLK[0] is the line clock. Reversed GT channel order maps rxoutclk_out[1] to port 0.
+# Clock                                  WNS      WHS
+# clk_100m                            8.237    0.041
+# pcie_refclk                         6.695    0.018
+# host_clk                            0.017    0.013
+# pipe_clk                            0.791    0.010
+# GTYE4_CHANNEL_TXOUTCLKPCS[0]        4.903    0.166
+# GTYE4_CHANNEL_TXOUTCLKPCS[1]        4.859    0.086
+# GTYE4_CHANNEL_TXOUTCLK[0]           0.014    0.012
+# rxoutclk_out[0]                     0.936    0.046
+# rxoutclk_out[1]                     0.560    0.037
+# PCIe CPLL monitor[0]                6.919    0.050
+# PCIe CPLL monitor[1]                6.830    0.066
+# PCIe CPLL monitor[2]                6.891    0.066
+# PCIe CPLL monitor[3]                6.876    0.052
+# PCIe CPLL monitor[4]                6.906    0.052
+# PCIe CPLL monitor[5]                6.911    0.051
+# PCIe CPLL monitor[6]                7.019    0.066
+# PCIe CPLL monitor[7]                6.831    0.052
+# phy_clk_i/bufg_gt_intclk/O        998.868    0.059
+#
+# Design WNS 0.014 ns, WHS 0.010 ns, TNS 0.000 ns, THS 0.000 ns.
+# No failing setup, hold or pulse-width endpoints. No unconstrained internal endpoints.
+# Tightest setup path, 19 logic levels in the line clock, from u_watchdog/timeout_q_reg[8]/C
+# to u_disarm/q_reg[1][state_ts][25]/CE under t2t_i/u_t2t/u_risk.
+#
+# Utilisation           Used   Available       %
+# LUT                  80069      162720   49.21
+# FF                   76625      325440   23.55
+# BRAM tiles           184.5         360   51.25
+# URAM                     1          48    2.08
+# DSP                      0        1368    0.00
+#
+# Sign-off
+# All 24 bus-skew constraints matched and passed. Minimum slack 2.512 ns.
+# Window 9 command and result skew 1.391 and 1.430 ns respectively, each limited to 4.000 ns.
+# cdc_before_fifo_waivers.rpt shows 661 CDC-1 endpoints from receive FIFO LUTRAM.
+# All 32 d_obid enables are CDC-1. All 32 data pins are CDC-15 and remain unwaived.
+# The Gray pointer qualifies the word, and the data paths retain a one-period max delay.
+# cdc.rpt has no unwaived critical findings. Warnings are CDC-2 (4), CDC-6 (16), CDC-15 (2202).
+# Total waived endpoints by rule are CDC-1 (1149), CDC-10 (4), CDC-11 (4), CDC-13 (128).
+# The four CDC-2 warnings cover two frame-close resets and two field enables in the TX clock.
+# mtbf.rpt reports 8.74e+26 years for synchronisers and labels the design Fully Placed.
+# 102 of 2626 rows are UNDEFINED, none of the three in window 9.
+# Separate receive pointer check (20 bits), worst settle 3.122 ns, combined MTBF 1.79e+13 years
+# against a requirement of 1000 years.
+# DRC 0 errors, 22 RAM write-first collision advisories and 1 warning about nets without routable loads.
+# Bitstream written successfully in the same run.
+PASS

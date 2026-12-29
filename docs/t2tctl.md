@@ -87,7 +87,7 @@ The controller also covers:
 ## Executors
 
 The same image runs in two places:
-- **On the block, over a `CsrBus`:** the card over PCIe or JTAG, or `MockNic(t2t=True)`.
+- **On the block, over a `CsrBus`:** `top_t2t_pcie` over PCIe or `MockNic(t2t=True)`.
 - **The host executor** (`host.py`), for a card without the trigger RTL. It runs the card model
   on the feed frames the host receives. Its orders go out through the order sessions on the
   host rather than the card's stamper. A poisoned order is simply not sent. It is slower, but

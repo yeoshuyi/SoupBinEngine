@@ -175,7 +175,8 @@ module t2t_trigger #(
         d_state <= cam_kind[STATE_BIT];
         d_type  <= msg_type;
         d_idx   <= msg_idx;
-        d_obid  <= cam_word;
+        // The FIFO word can change under us while the receive FIFO is empty.
+        if (cam_valid) d_obid <= cam_word;
         if (rst) d_valid <= 1'b0;
     end
 

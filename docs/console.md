@@ -313,7 +313,7 @@ refused ones too.
 |---|---|---|
 | `mock` | The lab exchange, in process | The NIC model; the rules run on its trigger (`model`) or on the host executor (`host`) |
 | `netns` | The exchange daemon in its network namespace, through its TAP | As in mock |
-| `hw` | The exchange daemon on the partner NIC (X520), over the fibre | The card over PCIe, with the host executor (`host`); its own trigger (`card`) waits for the trigger RTL |
+| `hw` | The exchange daemon on the partner NIC (X520), over the fibre | The card over PCIe with the host executor (`host`) |
 
 The runtime is the host heartbeat: it kicks the watchdog every `heartbeat_ms` (100 ms) and sets
 it to `watchdog_ms` (500 ms). A runtime that stalls stops the triggers.
@@ -382,8 +382,8 @@ card's rings over PCIe, and polls the daemon every 20 ms as in netns mode; the c
 wall clock and sleeps up to 1 ms in a step when no frame waits in the card's ring. There is no cable
 model, so the cable rows of the capture are absent and the daemon's `wire` rows are the record of
 the fibre. The partner's receive CRC errors come from the daemon, which reads its capture
-interface's statistics. The executor is `host` until the card's trigger exists: `card` and `model`
-are refused in this mode.
+interface's statistics. The [PCIe trading image](nic.md#tick-to-trade-over-pcie) includes the
+feed trigger. The console still requires `host` in hardware mode and refuses `card` and `model`.
 
 The daemon's exchange outlives a console, which shapes three things:
 - **The feed so far.** A console that starts after the daemon replays the feed from its first

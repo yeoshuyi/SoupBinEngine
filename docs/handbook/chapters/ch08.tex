@@ -422,7 +422,7 @@ The BSP's own example sized it differently, which is why the file notes that it 
 \label{tab:host-map}
 \begin{tabularx}{\textwidth}{@{}llX@{}}
 \toprule
-Address & Contents & Reached by DMA \\
+Address & Contents & DMA via \texttt{XdmaBus} \\
 \midrule
 \hex{00000} & Registers (1 KB block repeating to \hex{10000}) & no, holes \\
 \hex{10000} & SYSMONE4 DRP window & no \\
@@ -431,7 +431,7 @@ Address & Contents & Reached by DMA \\
 \hex{60000} & Port 0 transmit ring data & yes \\
 \hex{80000} & Port 0 transmit ring headers & no: it starts at 512 KiB \\
 \hex{A0000} to \hex{100000} & Port 1 rings & no: above 512 KiB \\
-\hex{120000} & Tick-to-trade block & no \\
+\hex{120000} & Trading block in \module{top\_t2t\_pcie} & no, above 512 KiB \\
 \hex{140000} & Port 0 retransmit ring (read only) & no: above 512 KiB \\
 \bottomrule
 \end{tabularx}
@@ -439,8 +439,10 @@ Address & Contents & Reached by DMA \\
 
 \section{The PCIe top level}\label{sec:host-top}
 
-\file{rtl/board/top\_nic\_pcie.sv} is the board top that puts the NIC behind the XDMA.
-\cref{fig:host-top} shows how a host access flows.
+\Cref{fig:host-top} shows the XDMA host path in \module{top\_nic\_pcie}.
+\module{top\_t2t\_pcie} uses the same path with \module{top\_t2t} behind the arbiter.
+Both AXI masters can reach window~9 in this image. The host driver uses BAR~0 for that
+window because the BSP library limits DMA to the first 512~KiB.
 
 \begin{figure}[tb]
 \centering

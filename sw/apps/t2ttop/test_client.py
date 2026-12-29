@@ -129,7 +129,7 @@ def test_default_url(ip: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @contextmanager
-def endpoint(redirect: str | None = None) -> Iterator[tuple[str, list[str]]]:
+def endpoint(redirect: str | None = None, body: bytes = b"{}") -> Iterator[tuple[str, list[str]]]:
     paths: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -141,7 +141,7 @@ def endpoint(redirect: str | None = None) -> Iterator[tuple[str, list[str]]]:
             else:
                 self.send_response_only(200)
             self.end_headers()
-            self.wfile.write(b"{}")
+            self.wfile.write(body)
 
     with HTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, args=(0.02,))
@@ -155,10 +155,20 @@ def endpoint(redirect: str | None = None) -> Iterator[tuple[str, list[str]]]:
 
 def test_refuses_redirect_before_contacting_destination() -> None:
     with endpoint() as (target, received), endpoint(target) as (source, requests):
-        with pytest.raises(FetchError, match="console redirected"):
+        with pytest.raises(FetchError, match="console redirected") as error:
             Client(source, TOKEN).fetch()
+        assert TOKEN not in str(error.value)
         assert requests == ["/api/snapshot"]
         assert received == []
+
+
+def test_rejects_a_response_that_is_not_json() -> None:
+    with (
+        endpoint(body=b"not json") as (source, _),
+        pytest.raises(FetchError, match="console response") as error,
+    ):
+        Client(source, TOKEN).fetch()
+    assert TOKEN not in str(error.value)
 
 
 def test_ignores_proxy_environment(monkeypatch: pytest.MonkeyPatch) -> None:

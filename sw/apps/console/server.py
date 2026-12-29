@@ -269,7 +269,7 @@ class Console:
         runs, and the page shows the old one stopped with the reason."""
         check_config(config)
         old.stop()
-        if old.controller.t2t.killed:
+        if not old.closed and old.controller.t2t.killed:  # a retry already passed this check
             old.start(self.speed)
             raise ConsoleError("clear KILL before a restart")
         old.close()
@@ -557,7 +557,7 @@ def prepare(
         "--allow-any", action="store_true",
         help="allow listening on 0.0.0.0; give --allow-host for the name the page is opened by",
     )  # fmt: skip
-    parser.add_argument("--executor", choices=["model", "host"], default="model")
+    parser.add_argument("--executor", choices=[e.value for e in ExecutorKind], default="model")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument(
         "--budget-period", type=float, default=60.0, metavar="S",
@@ -590,8 +590,6 @@ def prepare(
             raise ConsoleError("--hw trades the daemon: give --exchange unix:PATH, not --mock")
         if args.speed != 1.0:
             raise ConsoleError("--hw runs on the wall clock: --speed is for mock mode")
-        if args.executor != "host":
-            raise ConsoleError("--hw needs --executor host: the card's trigger has no RTL yet")
         mode = Mode.HW
     elif args.pci:
         raise ConsoleError("--pci is the card's address: it goes with --hw")

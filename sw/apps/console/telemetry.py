@@ -7,9 +7,9 @@ Latency comes two ways:
 - tick-to-trade as the wire sees it: the capture time of the feed packet that carried the
   triggering message, to the capture time of the order segment the card sent for it.
 
-Until the card itself runs (hw mode) both come from the card model, and in mock mode from a lab
-that steps a millisecond at a time too, so the view labels them "modelled". In netns mode the
-wire times are the cable's, as the host steps it on the wall clock.
+Hardware mode uses the daemon's wire capture and, with the card executor, the board's log.
+Mock and netns modes time the cable model. Only the host executor records the host timestamps
+that split each order's latency into three legs.
 """
 
 from __future__ import annotations
@@ -228,7 +228,7 @@ def read_pci(address: str, sysfs: Path = SYSFS) -> dict[str, object] | None:
 
 def collect(rt: Runtime) -> dict[str, object]:
     """The whole view, read in the runtime's thread."""
-    modelled = rt.config.mode.value != "hw"  # the card is the model, whatever the exchange
+    modelled = rt.venue.card is not None
     nic, t2t = rt.venue.nic, rt.controller.t2t
     link = nic.link()
     ports = [
@@ -251,8 +251,14 @@ def collect(rt: Runtime) -> dict[str, object]:
     live = rt.controller.image
     hb = rt.controller.t2t.regs.read("hb_timeout")
     names = [r.name for r in live.ruleset.rules] if live is not None else []
+    # The card's 32-bit counters can wrap between setup and this read.
+    triggers = {
+        r.name: (value - rt.trigger_baseline.get(r, 0)) & 0xFFFFFFFF
+        for r, value in t2t.counters().items()
+    }
     return {
         "mode": rt.config.mode.value,
+        "executor": rt.config.executor.value,
         "modelled": modelled,
         "card": {
             "nic": {"version": f"{nic.version:#010x}"},
@@ -305,7 +311,7 @@ def collect(rt: Runtime) -> dict[str, object]:
                 for e in rt.controller.events[-EVENTS:]
             ],
         },
-        "triggers": {r.name: v for r, v in t2t.counters().items() if v},
+        "triggers": {name: count for name, count in triggers.items() if count},
         "latency": rt.latency.view(modelled),
         "exchange": {
             "stats": rt.venue.stats(),

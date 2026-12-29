@@ -231,7 +231,7 @@ def test_netns_mode_needs_a_daemon_and_the_wall_clock(tmp_path: Path) -> None:
             prepare([*local, "--netns", *extra])
 
 
-def test_hw_mode_needs_a_daemon_the_host_executor_and_the_wall_clock() -> None:
+def test_hw_mode_needs_a_daemon_an_explicit_executor_and_the_wall_clock() -> None:
     local = ["--host", "127.0.0.1", "--port", "0"]
     for extra, why in (
         (["--executor", "host"], "--exchange"),
@@ -468,6 +468,7 @@ class FakeRuntime:
             FakeRuntime.fail_next = False
             raise ConsoleError("the exchange daemon at /x: gone")
         self.config = config
+        self._closed = False
         self.calls: list[str] = []
         self.errors: list[str] = []
         self.killed = False
@@ -481,7 +482,12 @@ class FakeRuntime:
     def stop(self) -> None:
         self.calls.append("stop")
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def close(self) -> None:
+        self._closed = True
         self.calls.append("close")
 
     def snapshot(self) -> Any:

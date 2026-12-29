@@ -13,7 +13,7 @@ python -m sw.apps.console --executor host --seed 7 --speed 2
 python -m sw.apps.console --mock --self-test      # check it all on localhost, then exit
 python -m sw.apps.console --exchange unix:/run/soupbin/exch.sock  # show a daemon's status
 python -m sw.apps.console --netns --exchange unix:/run/soupbin/exch.sock  # trade the daemon
-python -m sw.apps.console --hw --exchange unix:/run/soupbin/exch.sock --executor host  # the real card
+python -m sw.apps.console --hw --exchange unix:/run/soupbin/exch.sock --executor card  # rules on the FPGA
 ```
 
 It prints the address to open, with an access token. The token is random unless the
@@ -97,16 +97,18 @@ second while it is shown:
 - **Risk:** KILL, arm-all, the watchdog and the time since its last kick, the poison limiter,
   each flow's token bucket and outstanding orders, each rule's credits, and the latest disarm
   events from the trigger's log.
-- **Trigger outcomes:** the block's counters by reason.
+- **Trigger outcomes:** the block's counts by reason since this run started.
 - **Latency:** from the trigger's log, the ingress frame's start to the fire and to the order
   frame's last beat; and tick-to-trade on the wire, from the capture time of the feed packet
   that carried the triggering message (by its MoldUDP64 sequence number) to that of the order
   segment the card sent (by its TCP sequence number). Each shows min, median, p99 and max.
-  With the host executor the trigger is the card model running on the host, so the log's
-  figures are its predicted cycles, not measurements.
+  With `--executor card` the log comes from the FPGA. With `--executor host` the trigger
+  model predicts the cycle counts.
 - **Order latency:** each order the host executor sends, timed on the exchange's side of the
-  wire and plotted live (the latest 500 as stacked bars, and the spread of all kept ones). The
-  daemon stamps both ends with the kernel's clock: the feed packet leaving the partner NIC and
+  wire and plotted live (the latest 500 as stacked bars, and the spread of all kept ones).
+  With the card or model executor, the page hides the per-order plots and table and shows a
+  note explaining that orders bypass the host decision. For host orders, the daemon stamps
+  both ends with the kernel's clock: the feed packet leaving the partner NIC and
   the order arriving back on it, matched by the packet's MoldUDP64 sequence and the order's
   token. The host stamps the two points between with the same clock (the daemon runs on the
   same machine), which splits the total into three legs: feed to host (fibre, the card's receive
@@ -179,7 +181,7 @@ set only: while the strategy owns the rules, it sets their credits itself.
 `capture.py` decodes every frame the runtime sees, from up to three sources:
 - `cable`: both directions on the virtual cable between the card and the exchange;
 - `host`: what the card passed up to the host through its receive ring;
-- `wire` (netns mode, with the daemon's `--capture`): the exchange's own copy from its AF_PACKET
+- `wire` (netns or hw mode, with the daemon's `--capture`): the exchange's own copy from its AF_PACKET
   socket, stamped by its kernel as each frame arrived or left.
 
 Each frame becomes a row with a one-line summary, its layers and its bytes. The layers go as
@@ -239,7 +241,7 @@ GETs answer JSON. POSTs take a JSON object and answer `{"ok": true, "result": ..
 | `PUT /api/rules/globals` (or `POST`) | `{"globals": {...}}` | The live fixed set with the named globals changed; the others are kept |
 | `POST /api/rules/rearm` | `{"names"?: [...]}` | Gives rules (all, without `names`) their configured credits |
 | `POST /api/rules/topup` | `{"name", "credits"}` | Adds credits to a rule |
-| `POST /api/reset` | `{"seed", "executor": "model" \| "host"}` | A new runtime. The old one carries on if the new one cannot be built, and a restart is refused while KILL is set. Snapshot versions carry on from the old runtime's, so the stream follows across it |
+| `POST /api/reset` | `{"seed", "executor": "model" \| "host" \| "card"}` | Restarts with an executor valid for the current mode. KILL blocks a restart. Snapshot versions continue across the restart. A daemon runtime releases its sessions before the replacement starts |
 
 Errors:
 - a missing or wrong token, or a foreign Host, gives 403;
@@ -313,13 +315,14 @@ refused ones too.
 |---|---|---|
 | `mock` | The lab exchange, in process | The NIC model; the rules run on its trigger (`model`) or on the host executor (`host`) |
 | `netns` | The exchange daemon in its network namespace, through its TAP | As in mock |
-| `hw` | The exchange daemon on the partner NIC (X520), over the fibre | The card over PCIe with the host executor (`host`) |
+| `hw` | The exchange daemon on the partner NIC (X520), over the fibre | The PCIe trading block (`card`) or the host executor (`host`) |
 
 The runtime is the host heartbeat: it kicks the watchdog every `heartbeat_ms` (100 ms) and sets
 it to `watchdog_ms` (500 ms). A runtime that stalls stops the triggers.
 
-The card model's clock follows the venue's time (`venue.py`), so its watchdog and token
-buckets run in model time in mock mode and on the wall clock in netns and hw modes.
+The card executor uses the FPGA clock for the watchdog and token buckets. Simulated
+triggers use the venue's clock, which follows model time in mock mode and wall time in
+netns and hw modes.
 
 ### Netns mode
 
@@ -341,16 +344,24 @@ The bot and order controls drive the daemon's players.
 
 ### Hw mode
 
-`--hw --exchange unix:PATH --executor host` trades the same daemon with the real card. The card
-runs the PCIe image (`make nic-pcie-bit FLOWS=16`, loaded over JTAG) and is bound to `vfio-pci`;
-see "Over PCIe" in `docs/host.md`. Its port 0 is cabled by fibre to the partner NIC the daemon
-runs on, so the daemon needs no TAP, only the capture on that interface:
+`--hw --executor card` runs the rules on the FPGA. Build the
+[PCIe trading image](nic.md#tick-to-trade-over-pcie) with `make t2t-pcie-bit` (feed on port 0),
+load `top_t2t_pcie.bit` over JTAG and bind the card to `vfio-pci` as described in
+[Over PCIe](host.md#over-pcie). After login the runtime hands each partition's session to
+the card's flow table. It takes the sessions back before logging out on close or restart.
+
+For host rules and host-owned sessions use `--executor host`, which also works with the
+NIC-only image built by `make nic-pcie-bit FLOWS=16`. The `model` executor is available in
+mock and netns modes only.
+
+Connect port 0 by fibre to the partner NIC. Run the daemon with capture on that interface
+and pass its control socket to the console.
 
 ```bash
 sudo ip netns exec exch .venv/bin/python -m tools.mock_titan serve \
     --control /run/soupbin/exch.sock --capture ens16f0
 sudo --preserve-env=CONSOLE_TOKEN .venv/bin/python -m sw.apps.console --hw \
-    --exchange unix:/run/soupbin/exch.sock --pci 0000:01:00.0 --executor host
+    --exchange unix:/run/soupbin/exch.sock --pci 0000:01:00.0 --executor card
 ```
 
 The console runs as root here. A guest without a virtual IOMMU binds the card in vfio no-IOMMU
@@ -382,10 +393,16 @@ card's rings over PCIe, and polls the daemon every 20 ms as in netns mode; the c
 wall clock and sleeps up to 1 ms in a step when no frame waits in the card's ring. There is no cable
 model, so the cable rows of the capture are absent and the daemon's `wire` rows are the record of
 the fibre. The partner's receive CRC errors come from the daemon, which reads its capture
-interface's statistics. The [PCIe trading image](nic.md#tick-to-trade-over-pcie) includes the
-feed trigger. The console still requires `host` in hardware mode and refuses `card` and `model`.
+interface's statistics.
 
-The daemon's exchange outlives a console, which shapes three things:
+With `card`, telemetry reads the block's geometry, counters, KILL, arm state, credits and
+watchdog over PCIe. At startup the runtime discards pending log records and reads the counters
+as a baseline for this run's trigger counts. It tracks the time since its last kick and drains
+the log for rule outcomes, disarm events and trigger latency. The daemon's `wire` rows supply the two
+kernel timestamps for each matched commit. Without `--capture`, wire latency stays empty
+and the card's log still supplies the fire and order-out times.
+
+The daemon's exchange outlives a console, which shapes four things:
 - **The feed so far.** A console that starts after the daemon replays the feed from its first
   message (`feed`, as a retransmission server answers), so its books and the directory are
   whole before it logs in.
@@ -394,9 +411,9 @@ The daemon's exchange outlives a console, which shapes three things:
   per millisecond of the day, and its local ports by two every 100 ms (through 10000 steps).
 - **Earlier runs' fills and frames.** The venue starts its cursors where the daemon is when it
   attaches, so an earlier console's fills are not taken for this run's.
-- **Closing.** A console logs its sessions out when it closes or restarts, and lets go of the
-  TAP, so the next one can log in and take it. A restart stops the old runtime first. If the
-  new one cannot start, the page shows the old one stopped, with the reason.
+- **Closing.** A console logs its sessions out and releases the TAP or PCIe device on close
+  or restart. A restart stops the old runtime first. If the new one cannot start, the page
+  shows the old one stopped, with the reason.
 
 The daemon's ladders come in 5 levels a side, so the book match flag compares that deep. They
 are up to 20 ms old, so a busy book can show a mismatch for a moment; with the bots quiet, the

@@ -1,8 +1,8 @@
 # Host order book
 
 The host keeps the full book so strategy logic can choose which Order Book IDs to arm and
-which limits to set. The diagram shows the intended FPGA path. The hardware console still
-matches IDs and checks message fields in the host executor.
+which limits to set. The diagram shows the path with `--hw --executor card`. With
+`--executor host`, the host matches IDs and checks message fields on the feed copy.
 
 ```text
 exchange feed ──► card ──► hot path: Order Book ID match + limits ──► order out (SFP0)

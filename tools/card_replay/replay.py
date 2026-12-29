@@ -129,7 +129,7 @@ class Report:
             ),
             *(f"replay boundary {line}" for line in self.boundaries),
             "replay counters=32/32 LOG_DROP=0",
-            "replay PASS",
+            "replay agrees",
         ]
 
 

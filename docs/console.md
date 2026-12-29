@@ -445,8 +445,8 @@ The soak then rearms under KILL, disarms every entry, checks both unkill confirm
 and stops the bots. On the board it compares poisoned frames with the change in
 `ens16f0` receive CRC errors using `ethtool`. Add `--link-pull` for a prompted port 0
 disarm check after recording. The default run needs no cable pull. Replay runs offline
-after shutdown. Check the exit status and the final executor verdict, since the replay
-report has its own verdict.
+after shutdown. Check the exit status and the final line, which alone says PASS or FAIL; the replay
+report ends in `replay agrees` or `replay FAIL`.
 
 ### Hardware telemetry and sessions
 

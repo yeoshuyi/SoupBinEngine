@@ -335,7 +335,7 @@ def test_cli(
     monkeypatch.setattr("sys.argv", ["card_replay", str(tmp_path)])
     recorded(tmp_path)
     assert main() == 0
-    assert capsys.readouterr().out.endswith("replay PASS\n")
+    assert capsys.readouterr().out.endswith("replay agrees\n")
     change_records(tmp_path)
     assert main() == 1
     assert "replay FAIL" in capsys.readouterr().out

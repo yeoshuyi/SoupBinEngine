@@ -128,7 +128,7 @@ def test_phases_and_exact_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         run.final_checks(rt, 1, set(), [rt.capture.total])
         run.compare()
         assert run.failed == 0
-        assert any("replay PASS" in line for line in run.lines)
+        assert any("replay agrees" in line for line in run.lines)
         assert any("not applicable" in line for line in run.lines)
         rt.controller.events.append(rt.controller.events[-1])
         run.check_disarms(rt)

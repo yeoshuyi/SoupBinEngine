@@ -171,7 +171,7 @@ replay fire card-model min/p50/p99/max=0/0/0/0
 replay order_end card-model min/p50/p99/max=0/0/0/0
 replay verdict card-model min/p50/p99/max=0/0/0/0
 replay counters=32/32 LOG_DROP=0
-replay PASS
+replay agrees
 ```
 
 The command returns 0 on success and 1 with `replay FAIL` and the first discrepancy or

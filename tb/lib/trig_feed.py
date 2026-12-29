@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,7 +21,19 @@ from sw.hal.mock_t2t import (
     poison_at,
     tap_fields,
 )
-from sw.hal.t2t import TAPS, Reason
+from sw.hal.t2t import (
+    HEADER_BYTES,
+    TAPS,
+    CamEntry,
+    LogRecord,
+    Reason,
+    Rule,
+    T2t,
+    Table,
+    header_words,
+    pack_bytes,
+    word,
+)
 from sw.pktio import udp
 from sw.pktio.profile import Profile
 from sw.proto import soupbintcp
@@ -194,13 +206,16 @@ def deciding_byte(kind: int, at: int, confirmed: bool) -> int:
     return last
 
 
-def lane4_delay(at: int, last: int) -> int:
-    """Extra cycles on a gapless lane-4 frame, relative to the model's byte position."""
+def lane4_delay(at: int, last: int, *, pauses: Callable[[int], int] | None = None) -> int:
+    """Extra cycles on lane 4, optionally counting RX gaps up to each block."""
     # Bytes 4..7 move to the next block. The first head comes from the early window.
     # Later heads register one cycle after the aligned type beat, itself two cycles behind
     # the early view (test_itch_trig_rx). Both the head and the field must be ready.
-    head = 0 if at == 64 else beat(at) + 3
-    return max(beat(last + 4), head) - beat(last)
+    field = beat(last + 4)
+    aligned = beat(at) + 1
+    # The head registers keep advancing even if the next block is delayed.
+    head = 0 if at == 64 else aligned + 2 + (pauses(aligned) if pauses else 0)
+    return max(field + (pauses(field) if pauses else 0), head) - beat(last)
 
 
 @dataclass(frozen=True)
@@ -240,6 +255,66 @@ class Case:
     gate: Reason | None = None
     order_rx: bytes = b""
     link_down: bool = False
+
+
+class DirectedImage:
+    """Program the same tables and gates for the model and the RTL runs."""
+
+    def __init__(self, t: T2t, part: Slice, order_frame: Callable[[int, int], bytes]) -> None:
+        self.t = t
+        for i, length in enumerate(ORDER_LENGTHS):
+            if length:
+                data = order_frame(i, length)
+                t.write_row(Table.HEADERS, i, header_words(data[:HEADER_BYTES], length))
+                t.write_row(Table.TEMPLATES, i, pack_bytes(data[HEADER_BYTES:], 48))
+        for i, (book, mask) in enumerate(TYPE_MASKS.items()):
+            t.write_row(Table.CAM, i, CamEntry(book, i, i).words())
+            t.write_row(Table.RULES, i, Rule(type_mask=mask, side_mask=1).words())
+            t.regs.write("flow_mode", int(part.confirmed), index=i)
+        t.swap()
+        self.arm()
+        self.gate(None)
+
+    def arm(self) -> None:
+        for i in (0, 1, 2, 4):
+            self.t.set_credit(i, 200)
+
+    def gate(self, gate: Reason | None) -> None:
+        t = self.t
+        if gate == Reason.KILL:
+            t.kill()
+        else:
+            t.unkill()
+        t.regs.write(
+            "ctrl", word("ctrl", arm_all=int(gate != Reason.DISARMED), deadline_margin=MARGIN)
+        )
+        # The previous commits are still outstanding. A zero burst has no tokens.
+        t.regs.write(
+            "limits",
+            word("limits", max_outstanding=int(gate == Reason.OUTSTANDING), disarm_ports=1),
+        )
+        t.regs.write("bucket_period", 100_000 if gate == Reason.BUCKET else 0)
+        t.regs.write("poison_period", 100_000 if gate == Reason.POISON_RATE else 0)
+        # Allow the AXI kick to land before the first expiry.
+        t.regs.write("hb_timeout", 16 if gate == Reason.WATCHDOG else 0)
+        t.kick()
+
+    def restore(self, case: Case, records: list[LogRecord]) -> None:
+        if case.gate:
+            self.gate(None)
+        if any(
+            r.reason
+            in (
+                Reason.MOLD_GAP,
+                Reason.MOLD_DUPLICATE,
+                Reason.DISARM_STATE,
+                Reason.DISARM_LINK,
+                Reason.DISARM_SESSION,
+                Reason.WATCHDOG,
+            )
+            for r in records
+        ):
+            self.arm()
 
 
 def _packed(msg: bytes, positions: list[int | None]) -> list[bytes]:

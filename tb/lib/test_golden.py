@@ -343,6 +343,13 @@ def test_an_image_the_card_cannot_run_is_refused() -> None:
         golden.run(TableImage.from_dict({**IMAGE, "feed": {"port": 1}}), [])
 
 
+def test_feed_on_the_second_port() -> None:
+    image = TableImage.from_dict({**IMAGE, "feed": {"port": 1}})
+    packet = Packet("S", 40, (message("add", {}),))
+    result = golden.run(image, [frame(packet, image.feed)], feed_port=1)
+    assert result.decisions[0].msg == (40, 0)
+
+
 def test_decisions_name_their_message_and_carry_the_frame_sent() -> None:
     image = TableImage.from_dict(IMAGE)
     other = message("add", {"order_book_id": 99})

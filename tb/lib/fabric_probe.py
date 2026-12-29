@@ -109,12 +109,24 @@ class Probe:
                 order.start_ps = int(get_sim_time("ps"))
 
     def check(
-        self, frame: Frame, order: Order, record: LogRecord, last: int, *, cut_cycles: int = 0
+        self,
+        frame: Frame,
+        order: Order,
+        record: LogRecord,
+        last: int,
+        *,
+        type_at: int = 64,
+        cut_cycles: int = 0,
     ) -> dict[str, float]:
         assert frame.sof == record.sof == order.sof
         assert order.start_ps >= 0
         index = (last + frame.lane) // 8
         deciding = frame.blocks[index]
+        if frame.lane and type_at != 64:
+            # The aligned type takes two registers after its second block.
+            # Only the in-phase golden replay drives later messages.
+            assert self.rx_ps == CLK_PS
+            deciding = max(deciding, frame.blocks[type_at // 8 + 1] + 2 * CLK_PS)
         span = order.start_ps - frame.blocks[0]
         depth = order.start_ps - deciding
         # The deciding block's actual edge includes lane 4's four-byte shift and any

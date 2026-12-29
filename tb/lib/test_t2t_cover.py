@@ -11,81 +11,10 @@ import yaml
 
 from sw.hal.mock_nic import MockNic
 from sw.hal.mock_t2t import GO_DELAY, busy_end, feed_packet, poison_at
-from sw.hal.t2t import (
-    HEADER_BYTES,
-    CamEntry,
-    LogRecord,
-    Reason,
-    Rule,
-    T2t,
-    Table,
-    header_words,
-    pack_bytes,
-    word,
-)
+from sw.hal.t2t import LogRecord, Reason, T2t
 from tb.l5_t2t.test_t2t_top import flow_table, frame
 from tb.lib import trig_feed as feed
 from tb.lib.t2t_cover import Coverage, ign_bins
-
-
-class DirectedImage:
-    """Program the same tables and gates for the model and the RTL runs."""
-
-    def __init__(self, t: T2t, part: feed.Slice) -> None:
-        self.t = t
-        for i, length in enumerate(feed.ORDER_LENGTHS):
-            if length:
-                data = frame(i, length)
-                t.write_row(Table.HEADERS, i, header_words(data[:HEADER_BYTES], length))
-                t.write_row(Table.TEMPLATES, i, pack_bytes(data[HEADER_BYTES:], 48))
-        for i, (book, mask) in enumerate(feed.TYPE_MASKS.items()):
-            t.write_row(Table.CAM, i, CamEntry(book, i, i).words())
-            t.write_row(Table.RULES, i, Rule(type_mask=mask, side_mask=1).words())
-            t.regs.write("flow_mode", int(part.confirmed), index=i)
-        t.swap()
-        self.arm()
-        self.gate(None)
-
-    def arm(self) -> None:
-        for i in (0, 1, 2, 4):
-            self.t.set_credit(i, 200)
-
-    def gate(self, gate: Reason | None) -> None:
-        t = self.t
-        if gate == Reason.KILL:
-            t.kill()
-        else:
-            t.unkill()
-        t.regs.write(
-            "ctrl", word("ctrl", arm_all=int(gate != Reason.DISARMED), deadline_margin=feed.MARGIN)
-        )
-        # The previous commits are still outstanding. A zero burst has no tokens.
-        t.regs.write(
-            "limits",
-            word("limits", max_outstanding=int(gate == Reason.OUTSTANDING), disarm_ports=1),
-        )
-        t.regs.write("bucket_period", 100_000 if gate == Reason.BUCKET else 0)
-        t.regs.write("poison_period", 100_000 if gate == Reason.POISON_RATE else 0)
-        # Allow the AXI kick to land before the first expiry.
-        t.regs.write("hb_timeout", 16 if gate == Reason.WATCHDOG else 0)
-        t.kick()
-
-    def restore(self, case: feed.Case, records: list[LogRecord]) -> None:
-        if case.gate:
-            self.gate(None)
-        if any(
-            r.reason
-            in (
-                Reason.MOLD_GAP,
-                Reason.MOLD_DUPLICATE,
-                Reason.DISARM_STATE,
-                Reason.DISARM_LINK,
-                Reason.DISARM_SESSION,
-                Reason.WATCHDOG,
-            )
-            for r in records
-        ):
-            self.arm()
 
 
 class Run:
@@ -100,7 +29,7 @@ class Run:
         self.records: list[LogRecord] = []
         self.block.observer = lambda r, sent: self.records.append(r)
         self.t = T2t(self.card)
-        self.image = DirectedImage(self.t, part)
+        self.image = feed.DirectedImage(self.t, part, frame)
 
     def drive(self, case: feed.Case) -> None:
         self.records.clear()

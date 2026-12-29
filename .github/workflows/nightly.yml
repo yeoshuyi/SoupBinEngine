@@ -1,8 +1,10 @@
-# The long replays, nightly, on a self-hosted runner that holds the licensed market data captures:
+# The hosted job runs synthetic feed and trigger tests only.
+# The separate long-replay job uses a self-hosted runner that holds the licensed market data
+# captures:
 # the feed decode over a million synthetic messages per port (CI runs 100,000), and every capture
 # under the runner's TESTDATA_DIR through the decode. The captures never leave the runner.
 #
-# The job runs only when the repository variable NIGHTLY_RUNNER is "true", so that without the
+# Long-replay runs only when the repository variable NIGHTLY_RUNNER is "true", so that without the
 # runner nothing queues. The runner carries the labels self-hosted, linux and testdata, has
 # Verilator and uv on PATH, and sets TESTDATA_DIR in its environment (the runner's .env file).
 # There is no pull_request trigger, so code from a fork never runs on the runner.
@@ -17,6 +19,61 @@ concurrency:
   group: nightly
   cancel-in-progress: false
 jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    container: verilator/verilator:v5.050
+    timeout-minutes: 300
+    env:
+      # cocotb embeds the interpreter, so the venv must use the distro Python and its libpython.
+      UV_PYTHON_PREFERENCE: only-system
+      GOLDEN_FULL_WAITS: "1"
+      T2T_EXTRA_OFFSET: "1"
+      T2T_RANDOM_PACKETS: "5000"
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git make python3 libpython3-dev ca-certificates curl tcl >/dev/null
+      - uses: actions/checkout@v5
+        with:
+          submodules: true
+      - uses: astral-sh/setup-uv@v6
+      - name: Python environment
+        id: env
+        run: uv sync --locked
+      # Each test step runs even when an earlier one failed, so one failure doesn't hide the rest.
+      - name: Full golden scenarios in both modes, lane 0
+        if: ${{ !cancelled() && steps.env.outcome == 'success' }}
+        run: uv run pytest -q -n 2 tb/top/test_top_t2t_golden.py
+      - name: Full golden scenarios in both modes, lane 4
+        if: ${{ !cancelled() && steps.env.outcome == 'success' }}
+        run: uv run pytest -q -n 2 tb/top/test_top_t2t_golden.py
+        env:
+          GOLDEN_LANE: "4"
+      - name: Full golden scenarios in both modes, feed port 1
+        if: ${{ !cancelled() && steps.env.outcome == 'success' }}
+        run: uv run pytest -q -n 2 tb/top/test_top_t2t_golden.py
+        env:
+          GOLDEN_FEED_PORT: "1"
+      - name: Four receive clock settings on both feed ports
+        if: ${{ !cancelled() && steps.env.outcome == 'success' }}
+        run: uv run pytest -q -n 2 tb/top/test_top_t2t_trigger.py
+      - name: Directed coverage and random packets in each lane and mode
+        if: ${{ !cancelled() && steps.env.outcome == 'success' }}
+        run: |
+          T2T_RANDOM_SEED=$(date -u +%Y%m%d)
+          export T2T_RANDOM_SEED
+          echo "T2T_RANDOM_SEED=$T2T_RANDOM_SEED"
+          uv run pytest -q -n 2 tb/l5_t2t/test_t2t_top_trigger.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trigger-coverage-and-latency
+          path: |
+            build/sim/*/coverage-*.yaml
+            build/sim/*/latency.json
+          if-no-files-found: error
+
   long-replay:
     if: vars.NIGHTLY_RUNNER == 'true'
     runs-on: [self-hosted, linux, testdata]

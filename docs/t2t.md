@@ -199,7 +199,7 @@ For each message of a feed frame on the feed port, the block does the following:
    (`COMMITTED`). A committed order advances the flow (SEQ, IP
    ID, Order Token) and takes one credit. Otherwise the order is poisoned with a bad FCS:
    - `POISON_RULE`: speculative mode, and a rule failed;
-   - `POISON_FCS`: the ingress FCS was bad;
+   - `POISON_FCS`: the ingress FCS was bad or its verdict came too late to clear poison;
    - `BAD_TEMPLATE`: the frame does not belong to its flow, so the stamper poisons it.
 
    A committed order also takes a token from its flow's bucket and counts as outstanding until
@@ -231,7 +231,6 @@ early view of the frame, and differs from the model in these cases:
 | `flow_mode` write during a frame | mode when the model is given the frame | mode at the match |
 | MoldUDP64 or `O` disarm | at `sof` | at the packet header or the `O` compare |
 | stopped trigger | logged at decision | logged when price and quantity arrive |
-| pre-empted host frame | whole unstamped slot marked bad | transmitted prefix followed by a MAC error block, with no FCS |
 
 On a lane-4 frame, bytes in lanes 4 to 7 of each frame-relative beat arrive one block later.
 This applies even to the first message. A speculative `P` needs the last ID byte at offset 93,
@@ -435,9 +434,14 @@ Time is in card cycles (8 bytes a cycle), counted from the ingress frame's first
   These are the figures of a quiet line. The card is later by one cycle for each transmit gearbox
   pause, and later behind a host frame. Both are measured on the real MAC
   (`tb/top/test_top_t2t.py`).
-- **Margin.** A receive gearbox pause between the fire and the frame's end delays the verdict by
-  a cycle, and the model counts none. A transmit pause delays the emitter's last beat, which only
-  helps. A margin of 1 or more covers the receive pause in a frame short enough to pass the gate.
+- **Margin.** The margin must cover every receive gearbox pause in the ingress frame, about
+  one for each 256 bytes. The fire cycle carries the pauses before it and the frame's end carries
+  the rest, but the length-based prediction counts none. A transmit pause delays the emitter's
+  last beat, which only helps. The default margin of 2 always covers the first message in a
+  packet, which passes the gate only in frames up to about 216 bytes. A later message in a packed
+  frame over about 512 bytes can see 3 or more pauses; with a small slack the card then sends the
+  order poisoned and logs `POISON_FCS`, although the ingress FCS was good. The emitter never
+  commits an order ahead of a good verdict.
 
 In RTL the `DEADLINE` gate is `deadline_check` (`rtl/l5_t2t`), one for each flow in
 `t2t_trigger`. It takes the ingress frame's IPv4 Total Length, the fire cycle (which carries
@@ -569,7 +573,7 @@ A list of events in the order they happen:
 
 | Event | What happens |
 |---|---|
-| `FeedFrame(data, bad, at)` | a frame on the feed port; `bad` fails its FCS |
+| `FeedFrame(data, bad, at, verdict_delay)` | a frame on the feed port; `bad` fails its FCS |
 | `Wait(cycles)` | the line is idle |
 | `Fire(entry)`, `Kick()`, `Kill(on)`, `Done(flow, orders)`, `Arm(entry, credits)` | the host's writes |
 | `HostSend(flow, cut)` | a host heartbeat frame on the flow; `cut` marks it pre-empted |
@@ -601,27 +605,83 @@ fire has no `deadline_slack`, and there is no `busy_slack` before the first orde
 `events` among them, the `counters` as with a host that never reads the ring, the `credits` left,
 and the `host_frames` as sent.
 
-Times are the model's, which are the card's on a quiet line. Order bytes compare directly, but
-whether a trigger near a boundary is `BUSY` or `DEADLINE` depends on the line too: gearbox
-pauses, host frames and the start lane can move the card by a few cycles (see "A host fire"
-above). Treat a decision whose `busy_slack` or `deadline_slack` is within a few cycles
-of its boundary as timing-sensitive, and accept either side of that gate. A different outcome
-there changes what follows (the flow's SEQ and token, credits, later `BUSY`), so keep a stream
-that must match exactly clear of the boundaries.
+For an unplaced stream these are quiet-line times. A gearbox pause, a different start lane
+or a host frame can change the outcome near a gate boundary. That changes later credits,
+SEQ and tokens too. Use the actual frame placement for an exact comparison.
 
-### Replaying on RTL
+### Golden replay on RTL
 
-- The model does not place a pre-emption's cut: the stream says which host frame is cut. In
-  `preempted_host_frame` the test must put that host frame on the line so that it is still going
-  out when the following trigger fires. The board test compares the whole slot at the ring
-  reader and checks the prefix and error block on the wire. Neither side advances the flow.
-  The cut adds four cycles to the trigger's start on this gearbox phase. The probe checks
-  that depth and applies the quiet-line budget to the span before the four-cycle delay.
-- A host write takes effect at once in the model. On the card it crosses a clock domain, so between
-  back-to-back feed frames the test must see each write land before it sends the next frame.
-- A scenario runs in the mode its rules give. A full-path test covers both by setting `mode` on
-  every rule, and compares with `golden.run` of that image: the scenario's `expect` holds only for
-  the mode it was written for.
+`tb/top/test_top_t2t_golden.py` runs all 39 T0 scenarios through the MACs of `top_t2t`,
+once with every rule speculative and once with every rule confirmed. The YAML `expect`
+checks stay in `tb/lib/test_golden.py`, with the scenario's original mode and timing.
+The board test compares with `golden.run` in two passes.
+
+1. **Place the stream on the card.** The driver puts each feed start four blocks into a
+   32-block RX gearbox period (33 words). It records the first data block's cycle as
+   `FeedFrame.at` and checks the block times against the descrambler. It also dates host
+   events in card cycles. A timestamp must fall in the window below before the model can
+   use it.
+2. **Replay the placed stream.** The model gets those frame times, host starts and waits
+   up to the observed strobes and link changes. A session end carries the frame's start
+   stamp and the stream resumes at `flow_end`. The test checks decisions and both slacks,
+   records including those dropped by a full ring, disarms, counters, credits and host
+   frames. Each order must match byte for byte before FCS. Scapy checks each flow's
+   committed segments in wire order. Every poison must fail FCS. The
+   [fabric probe](latency_budget.md#the-feed-trigger-in-rtl) checks each feed order's
+   depth and requires a good ingress verdict before the last beat of each commit.
+
+| Event on the card | Required timing in card cycles |
+|---|---|
+| Register write strobe | 6 or 7 after the later AXI-Lite address and data handshake |
+| Host frame start | 12 or 13 after the `tx_head` handshake |
+| Session end | Last stripped RX beat 13 after the frame stamp, then `flow_end` 3 later |
+| Block lock | Fall 20 after the start of the line break, rise 69 after restoration |
+
+The bench pins the reset and `host_clk` phases, including a different first host edge for
+`synth_packed`, to keep the chosen starts clear of TX gearbox pauses that golden does
+not model. The initial host delay depends on the cage because setup finishes at
+a different phase. The bench checks that the two host fire strobes land 25 or 26 cycles
+apart, on the last busy cycle or the first free cycle respectively.
+The feed and its link break follow the selected cage. Session frames and TX stay on port 0.
+
+The test-only `extra_delay` hook adds one cycle for each RX gearbox pause before the
+decision. On lane 4 it first applies `lane4_delay` from `tb/lib/trig_feed.py`, taking the
+later of the shifted deciding byte and the registered message head. Pauses count up to
+the block each path needs. The two head registers keep advancing during a later gap.
+The gate and log still use the IPv4 length to predict the verdict.
+Separately, `FeedFrame.verdict_delay` adjusts the model's time
+to clear poison for the RX pauses to the terminate block and the final beat alignment.
+It defaults to zero. The bench checks this timing against the probe's actual FCS verdict.
+
+For example, in the full `synth_packed` run on lane 4, confirmed message 303 fires at
+cycle 138. The predicted verdict at 157 plus the two-cycle margin just meets the last
+emitter beat at 159 on a quiet line. Four RX pauses put the first usable verdict at
+161. The order must go out with a bad FCS and log `POISON_FCS`, even though the feed
+frame was good. The comparison stays exact at zero slack.
+
+### Trigger coverage and closure
+
+`tb/lib/t2t_cover.py` samples observed records, order starts, feed bytes and host strobes.
+Each combination of mode and start lane has its own directed L5 test in
+`tb/l5_t2t/test_t2t_top_trigger.py`. Each must hit all 317 cells below. Shared bins count
+once in the total of 1,185 distinct cells. No bins are excluded.
+
+| Cross | Cells per slice | What is sampled |
+|---|---:|---|
+| X1 | 270 | A, E, C, D, P × first or later type offset modulo 8 × commit, FCS poison, rule failure, deadline, busy or no credit |
+| X2 | 10 | First or later × deadline slack ≤ −2, −1, 0, +1 or ≥ +2 |
+| X3 | 4 | Busy slack ≤ −1, 0, +1 or ≥ +2 |
+| X4 | 18 | Eight risk gates for both trigger and host, plus host commit and busy |
+| X5 | 9 | Gap, duplicate, heartbeat, both state lengths, link loss and three session ends |
+| X6 | 3 | Untapped type, unarmed book or masked type, with no order or record |
+| X7 | 3 | Host fire at trigger decision, at registered `go` or during an order |
+
+Only decisions reaching a gate count towards its slack bins. X3 exercises the
+`pending` and `ended` terms of `t2t_inflight.busy`. The L5 port stub masks the
+`line_left` term, which `tb/l5_t2t/test_t2t_inflight.py` checks independently.
+Each directed test dumps `coverage-<mode>-lane<lane>.yaml` in its simulation build
+directory and calls `Coverage.closed` on its own slice. Random L5 and board runs write
+separate counts. A hit in another run cannot fill a hole in the directed test.
 
 ### Adding a scenario
 
@@ -642,10 +702,16 @@ Write the expectation from what the scenario is built to show, with the reasonin
 as `rule_split`), not from a run's output. Every scenario's orders are also checked: checksums,
 SEQ, IP ID, token and fields.
 
-## Not in the model
+## TX pre-emption
 
-The model sends a hot frame at once, so none ever meets a host frame on the line. A test makes the
-cut instead: `MockNic.cut_host` picks the port 0 host frames that are cut, while `preempt_en` is
-set. A cut frame goes out with a bad FCS, counts in `preemptions` and `tx_fcs_errors`, and neither
-advances its flow nor enters the retransmit ring. The model does not place the cut: the frame
-reaches the wire whole, so `tx_bytes` counts all of it.
+With `preempt_en` set, a hot order can cut a host frame on port 0. In the model a hot
+frame goes out immediately, so `MockNic.cut_host` selects the host frame to cut. The model
+keeps the whole unstamped slot marked bad, counts all its bytes in `tx_bytes` and increments
+`preemptions` and `tx_fcs_errors`. The MAC sends only the prefix followed by an error block
+without an FCS. In both cases the cut leaves the flow unchanged and adds no retransmit entry.
+
+In `preempted_host_frame` the bench stages the heartbeat in the TX ring and times the
+`tx_head` write so the trigger catches it on the line. It checks the full slot at the ring
+reader and the first one or two beats followed by the error on the wire. The probe checks
+the four cycles from cut request to hot start and subtracts that delay when checking the
+quiet-line budget.

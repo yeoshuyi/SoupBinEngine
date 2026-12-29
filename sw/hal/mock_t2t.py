@@ -252,6 +252,8 @@ class MockT2t:
         self.flows = flows
         self.feed_port = feed_port
         self.extra_delay = extra_delay
+        # A placed frame can see RX gaps after the length-based deadline prediction.
+        self.verdict_delay = 0
         self._owned = owned
         self._send = send
         self._now = now
@@ -655,7 +657,10 @@ class MockT2t:
                 return outcome(gate)
         template = unpack_bytes(bank[Table.TEMPLATES][cam.slot])
         frame = unpack_bytes(header[:12]) + template[: length - HEADER_BYTES]
-        poisoned, tcp_seq = self._send(cam.flow, frame, not order.passes or order.bad_fcs)
+        # The gate and log use the predicted verdict. The emitter stays poisoned
+        # if the actual verdict has not reached its register by the last beat.
+        late = order.feed and order.verdict + self.verdict_delay > poison_at(fire, length)
+        poisoned, tcp_seq = self._send(cam.flow, frame, not order.passes or order.bad_fcs or late)
         self._count(Reason.FIRED)
         sent = self.sends
         self.sends += 1
@@ -678,7 +683,7 @@ class MockT2t:
                 self.poison_limited = True
             if not order.passes:
                 outcome(Reason.POISON_RULE, tcp_seq, sent)
-            elif order.bad_fcs:
+            elif order.bad_fcs or late:
                 outcome(Reason.POISON_FCS, tcp_seq, sent)
             else:
                 outcome(Reason.BAD_TEMPLATE, tcp_seq, sent)

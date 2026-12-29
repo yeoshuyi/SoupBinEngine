@@ -1062,7 +1062,9 @@ measures 15--17 fabric cycles, 6.9--8.6 from the trigger and 18.9--21 on the wir
 With both clocks in phase and the board's \sig{SYNC\_STAGES=1}, the first speculative
 Add Order on port~0, lane~0, takes \textbf{18~cycles (\qty{111.708}{ns})} on the wire
 and \textbf{15~cycles (\qty{93.090}{ns})} in fabric.
-\Cref{tab:t2t-fabric} gives the full RTL results for both ports and start lanes 0 and 4.\par
+\Cref{tab:t2t-fabric} gives the full RTL results for both ports and start lanes 0 and 4.
+The probe in \file{tb/lib/fabric\_probe.py} checks the depth of every feed order,
+including poisons.\par
 \end{samepage}
 
 \begin{table}[tbp]
@@ -1100,7 +1102,7 @@ The registered poison can first use the verdict 7 cycles after the beat with the
 The poison decision is made on the emitter's last beat, 2 or 3 cycles before the order's last beat on the line.
 The gate \texttt{DEADLINE} suppresses a trigger if the verdict would come later than that beat minus \reg{deadline\_margin} cycles (reset value 2).
 For a 171-byte order in speculative mode and a message first in its packet, ingress frames up to 232 bytes including FCS pass with no margin, and up to 216 bytes with the default margin.
-The gate counts no receive gearbox pause, which can delay the verdict by a cycle, so a margin of at least 1 is wanted near the limit.
+The gate counts no receive gearbox pause, and each one delays the verdict by a cycle. The margin must cover every pause in the ingress frame, about one for each 256 bytes. The default of 2 always covers the first message in a packet. A later message in a packed frame over about 512 bytes can see 3 or more pauses; with a small slack the card then sends the order poisoned and logs \texttt{POISON\_FCS}, although the ingress FCS was good.
 Each cycle saved on the trigger path moves the order's end earlier and shrinks the limit by 8 bytes.
 The harness asserts that frames of up to 237 bytes get their verdict before the last beat is handed to the MAC on its modelled pipeline, 229 bytes once the poison's register is counted, so a change that adds a register fails CI (\file{docs/latency\_budget.md}).
 
@@ -1110,7 +1112,12 @@ The order may start while the MAC is still sending a host frame.
 The MAC cuts the host frame short and the order goes out whole.
 \sig{m\_aborted} tells the stamper, which keeps the flow's SEQ where it was, so the cut frame leaves no hole.
 The exchange never sees the cut frame as a whole frame, so the host sends it again (\cref{sec:t2t-recovery}).
-The model sends a hot frame at once and never meets a host frame on the line; a test makes the cut with \texttt{MockNic.cut\_host} instead (\file{docs/t2t.md}).
+The model sends a hot frame at once. The test picks the host frame with
+\texttt{MockNic.cut\_host}, which keeps the whole unstamped slot and marks it bad.
+The MAC sends a prefix and an error block without an FCS. Neither path advances the flow
+or saves a retransmit entry. The golden replay checks the whole slot at the ring reader
+and the first one or two beats and error on the wire. It checks the four cycles from
+the cut request to the hot start separately from the quiet-line latency budget.
 
 \subsection{A host fire}\label{sec:t2t-fire}
 
@@ -1162,6 +1169,63 @@ including the lane-4 adjustment to fire and order end.
 Scapy checks the IPv4 and TCP checksums on each commit, and the test follows SEQ, IP ID
 and the Order Token across the poisons. Every commit requires a good verdict for that
 feed frame before the emitter's last beat. Each poison must appear on the wire with a bad FCS.
+
+\subsection{Golden replay on RTL}\label{sec:t2t-golden}
+
+\file{tb/top/test\_top\_t2t\_golden.py} runs all 39 synthetic and hand-built scenarios
+through \module{top\_t2t} with every rule speculative, then with every rule confirmed.
+The YAML expectations apply to the model with the original rules and times.
+The board comparison takes two passes.
+
+\begin{enumerate}
+\item The driver places each feed start four blocks into a 32-block RX gearbox period
+(33 words) and dates the first data block and the host events in card cycles.
+It checks the block times at the descrambler. A write strobe must come 6 or 7 cycles
+after the later AXI-Lite handshake, a host start 12 or 13 after the \reg{tx\_head}
+handshake. The last stripped beat of a session end comes 13 cycles after its frame
+stamp and \sig{flow\_end} follows 3 cycles later. Lock must fall 20 cycles after the
+break begins and rise 69 after the line returns.
+\item \texttt{golden.run} replays this placed stream, resuming at \sig{flow\_end}
+after a session end. The test compares decisions, both slacks, disarms, credits,
+counters, host frames and every record, including those a full log ring drops.
+It compares order bytes, checks commits per flow with Scapy and requires a bad FCS
+on each poison. The probe checks that a good ingress verdict precedes each commit's
+last emitter beat.
+\end{enumerate}
+
+The driver pins reset and \sig{host\_clk} phases to keep starts clear of TX gearbox
+pauses, which the model omits. The packed feed counts from the next host edge.
+The two host fires use an initial delay chosen for each feed port so the strobes
+fall exactly 25 or 26 cycles apart, on the last busy cycle or the first free cycle.
+The feed and its link break move together. Session frames and TX stay on port~0.
+On lane 4 the test-only \texttt{extra\_delay} hook takes the later of the shifted
+deciding byte and the registered message head. Each path counts RX pauses up to its own input block.
+The two head registers keep advancing during a later gap. The gate and log use the verdict predicted from IPv4 length. The placed frame's
+\texttt{verdict\_delay} accounts separately for RX pauses up to the terminate block
+and the final beat alignment when deciding whether the emitter can clear poison.
+
+In the full packed feed on lane 4, confirmed message 303 fires at cycle 138.
+The predicted verdict at 157 plus the two-cycle margin just meets the nominal last
+emitter beat at 159. Four RX pauses put the first usable verdict at 161, so the order
+must carry a bad FCS and log \texttt{POISON\_FCS} despite a good feed frame.
+The comparison remains exact even at zero slack.
+
+\subsection{Closing trigger coverage}
+
+\file{tb/lib/t2t\_cover.py} samples card records, order starts, feed bytes and host
+strobes. Each directed L5 run covers one slice, a send mode and a start lane.
+Of its 317 cells, 270 cross five tapped types with nine positions (first or any later
+type offset modulo eight) and six outcomes (commit, FCS poison, rule failure,
+deadline, busy or no credit). The other cells cover deadline and busy slack, the
+gates by request source, disarms and feed events, silent inputs and host fires at
+decision, at registered \sig{go} or in flight.
+
+Only decisions that reach a gate count towards its slack bins. The busy bins exercise
+\sig{pending} and \sig{ended} in \module{t2t\_inflight}. The port stub masks
+\sig{line\_left}, which \file{test\_t2t\_inflight.py} checks separately.
+Shared bins bring the four slices to 1\,185 distinct cells with no exclusions.
+Each directed test writes its own YAML counts and calls \texttt{Coverage.closed}.
+A missing cell fails that slice even if the random test or the board replay hits it.
 
 \section{Risk controls}\label{sec:t2t-risk}
 

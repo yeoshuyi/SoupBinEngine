@@ -1,6 +1,6 @@
 """From the feed port's raw receive words to port 0's raw transmit words on top_t2t.
 
-Both recovered clocks run together, in phase with clk or about 320 ppm fast or slow.
+Both recovered clocks run together. Nightly also runs with clk about 0.5 % slow.
 Each frame starts four blocks into a group of 64 blocks (66 words), clear of RX gearbox
 pauses. The TX gearbox runs freely. The probe pins the in-phase depths from the deciding
 block at five cycles for speculative fire and six for confirmed fire. Only the time to
@@ -34,6 +34,10 @@ from tb.runner import build_dir_for, run
 from tb.top.test_latency_harness import LIMITS, RESULTS_ENV, decode_tx
 from tb.top.test_top_flow import Model, check_flow
 
+RX_PERIODS = [CLK_PS, CLK_PS - 2, CLK_PS + 2]
+if os.environ.get("T2T_EXTRA_OFFSET") == "1":
+    RX_PERIODS.append(CLK_PS - 31)  # TX clock about 0.5 % slow relative to RX
+
 BLOCKS = 64
 WORDS = BLOCKS * 66 // 64
 START_BLOCK = 4
@@ -62,9 +66,7 @@ def encode(blocks: list[Block], scramble: Scrambler) -> list[int]:
 
 
 @cocotb.test()
-@cocotb.parametrize(
-    lane=[0, 4], mode=["speculative", "confirmed"], rx_ps=[CLK_PS, CLK_PS - 2, CLK_PS + 2]
-)
+@cocotb.parametrize(lane=[0, 4], mode=["speculative", "confirmed"], rx_ps=RX_PERIODS)
 async def feed_to_order(dut: Any, lane: int, mode: str, rx_ps: int) -> None:
     port = int(dut.FEED_PORT.value)
     image, frames = scenario(mode)
@@ -197,6 +199,7 @@ def test_top_t2t_trigger(feed_port: int, monkeypatch: pytest.MonkeyPatch) -> Non
     run("top_t2t", __file__, params)
     rows = [json.loads(line) for line in samples.read_text().splitlines()]
     samples.unlink()
+    assert {r["rx_ps"] for r in rows} == set(RX_PERIODS)
     summary = {}
     for mode in ("speculative", "confirmed"):
         spans = [r["fabric"] for r in rows if r["mode"] == mode]

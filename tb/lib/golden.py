@@ -171,6 +171,7 @@ class FeedFrame:
     data: bytes  # without the FCS
     bad: bool = False  # the FCS fails
     at: int | None = None  # card cycle it starts at; None: as soon as the line is free
+    verdict_delay: int = 0  # extra cycles until the placed frame can clear poison
 
 
 @dataclass(frozen=True)
@@ -306,9 +307,12 @@ class Result:
 
 
 class _Run:
-    def __init__(self, image: TableImage) -> None:
+    def __init__(self, image: TableImage, feed_port: int = 0) -> None:
         self.image = image
         self.card = MockNic(flows=len(image.profile().session_ports), t2t=True)
+        assert self.card.t2t is not None
+        self.block = self.card.t2t
+        self.block.feed_port = feed_port
         self.t2t = apply(image, self.card)
         self.nic = Nic(self.card)
         self.hot: list[SentFrame] = []
@@ -318,8 +322,6 @@ class _Run:
         self.log: list[tuple[LogRecord, int | None, int, int]] = []
         self.ends: list[int] = []  # each hot frame's last BUSY cycle, by send number
         self.first_seq: dict[int, int] = {}  # by a feed frame's start cycle: its packet's sequence
-        assert self.card.t2t is not None
-        self.block = self.card.t2t
         self.block.observer = self._observe
 
     def _observe(self, record: LogRecord, sent: int | None) -> None:
@@ -360,6 +362,7 @@ class _Run:
         packet = feed_packet(frame.data)
         if packet is not None:
             self.first_seq[self.card.cycles] = packet.sequence
+        self.block.verdict_delay = frame.verdict_delay
         self.card.arrive(self.image.feed.port, frame.data, bad=frame.bad)
 
     def _host_send(self, event: HostSend) -> None:
@@ -428,14 +431,15 @@ def run(
     image: TableImage,
     stream: Iterable[Event],
     *,
+    feed_port: int = 0,
     extra_delay: Callable[[int, int], int] | None = None,
 ) -> Result:
     """What the card does with `stream` once `image` is programmed.
 
-    A bench can pass the receive path's extra cycles from the message type
+    A bench can select the built feed port and pass the extra cycles from the type
     and deciding byte offsets to MockT2t's timing hook.
     """
-    session = _Run(image)
+    session = _Run(image, feed_port)
     session.block.extra_delay = extra_delay
     for event in stream:
         session.step(event)

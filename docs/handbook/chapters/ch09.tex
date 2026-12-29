@@ -78,6 +78,7 @@ Package & Contents \\
 \file{sw/book} & The host order book: \module{OrderBook}, \module{Sequencer}, \module{MarketBook}. \\
 \file{sw/apps/t2tsession} & \module{OrderSession}: one partition's SoupBinTCP/OUCH session. \\
 \file{sw/apps/t2tctl} & Rule sets, validation, compilation into table rows, the \module{Controller}, and the host executor. \\
+\file{sw/apps/t2tlog} & Capture the tick-to-trade log and export CSV and Parquet. \\
 \file{sw/strategy} & The \module{Strategy} protocol, the \module{BboLifter} example and the \module{Runner}. \\
 \file{sw/apps/console} & The runtime, the web server, the capture decoder, the telemetry and the page. \\
 \file{tools/mock\_titan} & The exchange simulator: engine, publisher, order server, bots, network stack, kernel daemon, control channel and wire capture. \\
@@ -1217,6 +1218,52 @@ A seller offers at 999, the card model fires on the Add Order and lifts it, and 
 The order session files the card's order from the Accepted and sees the execution, and the credit drops.
 With a budget of two, a third seller rests on the book.
 The test also checks that the tokens the exchange saw are exactly the card's, that the host's books equal the exchange's level by level, that host orders on the card take their own tokens even when the trigger fires in between, that only the trigger's orders move the card's counter, and that a rejected trigger order is filed as the trigger's and both sides of a self-trade are filed.
+
+\section{Capturing the tick-to-trade log}\label{sec:sw-t2tlog}
+
+Use one reader per card. The controller and \file{t2tlog} advance the same \texttt{log\_tail}.
+On a card with the tick-to-trade block, \texttt{drain} polls the registers over BAR~0 (\verb|--pci| and the PCI address) or JTAG (\verb|--jtag| and the cable serial).
+The default \verb|--mock| opens an empty card model.
+
+\begin{lstlisting}[caption={Capture one minute of records, count the outcomes and export the rows.}]
+.venv/bin/python -m sw.apps.t2tlog drain run.bin --pci 0000:01:00.0 --duration 60
+.venv/bin/python -m sw.apps.t2tlog show run.bin
+.venv/bin/python -m sw.apps.t2tlog convert run.bin --csv run.csv --parquet run.parquet
+\end{lstlisting}
+
+The wait between polls is \verb|--interval| seconds (default 0.01).
+The first of \verb|--duration| seconds, \verb|--count| records or Ctrl-C ends the capture.
+The reader finishes the current poll on Ctrl-C, flushes each batch and leaves records beyond the count limit in the ring.
+It reports how many records it wrote and the cumulative \texttt{LOG\_DROP} counter at the start and end.
+A full ring drops new records while trading continues.
+
+The 16-byte file header holds \texttt{T2TLOG} followed by two zero bytes, version 1 (u16), record size 64 (u16) and ring capacity in records (u32).
+Each record holds the card's 16 u32 words in order. All integers are little-endian.
+A second capture appends if the header and capacity match and the last record is complete.
+The converter writes one row per record to either or both formats. Cycles stay in integers, and Parquet stores \texttt{sequence}, \texttt{sof} and \texttt{quantity} as unsigned 64-bit integers.
+
+\begin{table}[htbp]
+\centering\small
+\caption{The log record specification and the columns exported by \file{t2tlog}.}
+\begin{tabularx}{\textwidth}{@{}p{0.32\textwidth}X@{}}
+\toprule
+Specification & Card fields and export \\
+\midrule
+Record type and reason bits & One \texttt{reason} name per outcome. No separate type or bit mask. \\
+Local timestamp & No separate timestamp. \\
+Ingress SOF & \texttt{sof}, the card cycle at ingress, at a host fire or at a disarm event. \\
+Egress SOF & Absent. \texttt{fire} is an offset from \texttt{sof} even on a stopped order. \\
+MoldUDP64 sequence & \texttt{sequence} of the message. \\
+ITCH type and Order Book ID & \texttt{msg\_type} (character, empty without a message) and \texttt{order\_book\_id}. \\
+ITCH seconds-low and ns & Absent. \\
+Side and price & Side is absent. \texttt{price} is signed 32-bit. \\
+Quantity and overflow flag & Full \texttt{quantity}, with no separate overflow flag. \\
+Flow ID and TCP SEQ & \texttt{flow} and \texttt{tcp\_seq}. A link disarm gives the port in \texttt{flow}. \\
+Order Token counter & Absent. \\
+Additional card fields & \texttt{entry} (CAM index), \texttt{confirmed} (send mode), \texttt{credit} (credits left), \texttt{order\_end} (last order beat) and \texttt{verdict} (ingress FCS verdict). Both times count cycles from \texttt{sof}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
 \section{The console}\label{sec:sw-console}
 

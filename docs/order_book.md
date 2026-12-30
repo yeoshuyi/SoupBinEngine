@@ -92,8 +92,9 @@ strategy updates. At ten points through the replay and at the end, the checker c
 order by side and ID, its price and quantity, the full depth, instruments, exchange time and
 sequencing state. A sequence gap or stale reference invalidates the run.
 
-Use the [synthetic captures](feed.md#replaying-pcap-files) for a local check. The second command
-deliberately overfills the ring and should exit with status 1.
+Use the [synthetic captures](feed.md#replaying-pcap-files) for a local check. The first command
+should end in `MOCK PASS`. The second deliberately overfills the ring and should end in `FAIL`
+with exit status 1.
 
 ```bash
 python -m tests.hw.live_book --mock --pcap build/feed/short.pcap
@@ -116,12 +117,45 @@ use `--pps top` and omit `--next-drops`. On a full run with drops the driver ret
 half rate. Each invocation first measures the sender with mirroring off. Use `--sender-only`
 to stop there. The line-rate estimate includes 24 bytes per frame for preamble, FCS and gap.
 
+A successful sweep ends in `SWEEP DONE` and a sender measurement alone ends in `SENDER DONE`.
+Only a board run with an explicit `--pps` and at least 1,000,000 delivered messages can end in
+`PASS: the live book from the card`. This threshold counts sequenced messages after removing
+duplicates. Use short captures for sweeps, mock checks and sender timing.
+
 The reader owns the NIC and keeps CARD02 on flow 1. A second process consumes batches of 32
-frames from a bounded queue to keep long comparisons off the reader while it drains the
-64-slot ring. The log reports raw X520 and card counts, which must agree. In the mirrored run,
-subtract the observed non-feed traffic (including TCP heartbeats and ACKs) from both to obtain
-the pcap frame count. The driver also checks drops, oversize and FCS errors, heartbeats in both
-directions, server silence, card ownership and the exchange's session list.
+frames from a bounded queue of 1,024 batches to keep long comparisons off the reader while it
+drains the 64-slot ring. The reader waits for login replay to go quiet and pauses garbage collection
+during replay. If the book process dies, the log reports its exit code and any Python traceback.
+
+The X520 and card counts must agree and cover at least the pcap frame count. In the mirrored
+run, the host must receive exactly the feed frames in the pcap. Other traffic such as heartbeats
+and ACKs can arrive between a counter read and a ring drain, so the log reports it separately.
+The driver also checks drops, oversize and FCS errors, heartbeats in both directions, server
+silence, card ownership and the exchange's session list.
+
+### On the board
+
+`docs/evidence/stage4_host_book.log` is a run on the trading image over PCIe. The X520 replayed
+the clean capture of 1,000,044 messages in 55,803 frames at 8,000 frames/s (about 144,000
+messages/s, 54 Mb/s), with CARD02 idle on flow 1. The card received every frame the X520 sent,
+the ring dropped none, every feed frame equalled the capture's, and the host book equalled
+the capture's book at all ten checkpoints and at the end.
+
+| What | Measured |
+|---|---|
+| Sender, tcpreplay at top speed, mirror off | about 410,000 frames/s (2.8 Gb/s); the card received every frame |
+| Line rate at this frame size | about 1,440,000 frames/s |
+| Ring drain alone, frames discarded | 48,000 frames/s with no drops; 64,000 drops |
+| Book process, sequencing and checking | 5.5 s of CPU for the capture, about 10,000 frames/s |
+| Short sweep (5,638 frames) | no drops up to 16,000 frames/s; drops at 24,000 |
+
+The book process sets the rate of the full check. Each full-book comparison holds it for up to
+a few hundred milliseconds, so the reader keeps a backlog of 1,024 batches (about 32,000
+frames) between them. Above about 10,000 frames/s a long feed would outgrow any backlog, so
+8,000 is the rate the log states. Two things held the reader back before: a garbage-collector
+pass stalled it for up to 4 ms, longer than the 64-slot ring lasts at 16,000 frames/s, and
+unpacking each DMA run into words and packing every frame back cost more than the transfer.
+The reader now pauses the collector during a replay and slices frames from the DMA bytes.
 
 ## Sequencing and trust
 

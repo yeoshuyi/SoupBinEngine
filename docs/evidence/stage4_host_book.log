@@ -1,0 +1,8 @@
+build/feed/clean.pcap messages=1000044 frames=55803 line=1441737.2 frames/s
+preflight {'rx_frames': 2384676, 'rx_drops': 87962, 'rx_oversize': 0, 'rx_fcs_errors': 0, 'tx_packets': 8456977}
+rate=top frames=55803 rx_drops=0 reader_cpu=99.9% tx_packets=55803 rx_frames=55803 rx_oversize=0 rx_fcs_errors=0 other=0 sender=410760.2 frames/s 2770.20 Mb/s
+sender top=410760.2 frames/s
+rate=8000 frames=55803 rx_drops=0 reader_cpu=101.0% tx_packets=55810 rx_frames=55810 rx_oversize=0 rx_fcs_errors=0 other=7 sender=8000.1 frames/s 53.95 Mb/s
+CARD02 flow=1 sent=7 received=7 silent=False open_and_listed=True feed=55803 messages=1000044 checkpoints=10 book_cpu=5.468s sha256=6904f1140d53a3d402377c756cbeddbd2e5266f32dc4dd8648d3c867609a9913 errors=[]
+R_max=8000 next_step_drops=1336 sender_top=410760.2 line=1441737.2
+PASS: the live book from the card

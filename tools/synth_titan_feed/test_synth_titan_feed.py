@@ -143,3 +143,14 @@ def test_messages_start_at_every_alignment(clean: Feed) -> None:
     sizes = [len(p.encode()) for p in clean.packets]
     assert max(sizes) <= MAX_PAYLOAD
     assert sum(s > MAX_PAYLOAD - 60 for s in sizes) >= 3, "some packets are filled to the maximum"
+
+
+def test_count(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "feed.pcap"
+    feed = build(IMPAIRED)
+    frames = list(records(feed, IMPAIRED))
+    pcap.write(path, frames)
+    assert cli.main(["--count", str(path)]) == 0
+    messages = sum(len(packet.messages) for _, packet in feed.sent)
+    mean = sum(len(r.frame) for r in frames) / len(frames)
+    assert f"{messages} messages, {len(frames)} frames, {mean:.2f} bytes" in capsys.readouterr().out

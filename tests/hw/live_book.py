@@ -8,6 +8,7 @@ and --pps verifies the full capture. Rates are frames per second or 'top'.
 from __future__ import annotations
 
 import argparse
+import gc
 import multiprocessing
 import os
 import queue
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from collections.abc import Callable
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
@@ -39,6 +41,7 @@ from tools.mock_titan.control import ControlClient
 from tools.mock_titan.exchange import Exchange
 from tools.mock_titan.lab import Lab
 
+MIN_MESSAGES = 1_000_000
 FLOW = 1
 USER = ACCOUNTS[FLOW].username
 CONTROL = "/run/soupbin/exch.sock"
@@ -55,8 +58,21 @@ class Result:
 
 
 def build_books(
-    ref: PcapBook, incoming: Queue[list[RxFrame] | None], results: Queue[Result]
+    ref: PcapBook, incoming: Queue[list[RxFrame] | None], results: Queue[Result | str]
 ) -> None:
+    try:
+        _consume(ref, incoming, results)
+    except Exception:
+        results.put(traceback.format_exc())
+        raise
+
+
+def _consume(
+    ref: PcapBook, incoming: Queue[list[RxFrame] | None], results: Queue[Result | str]
+) -> None:
+    # A collector pass on a large book holds the worker for milliseconds and backs the queue
+    # up into the reader. The book makes few reference cycles, so collect between runs only.
+    gc.disable()
     check = FeedCheck(ref)
     start = time.process_time()
     while (batch := incoming.get()) is not None:
@@ -75,34 +91,81 @@ def build_books(
                 )
             )
             check = FeedCheck(ref)
+            gc.collect()
             start = time.process_time()
 
 
+# Batches of up to 32 frames: about 32k frames, 30 MB. Each full-book comparison holds the
+# worker while the feed keeps arriving, and the worker has little spare rate to catch up
+# before the next one, so the backlog must absorb several in a row.
+BACKLOG = 1024
+
+
 class BookWorker:
-    """Bound the backlog to 64 batches. An empty batch ends a run, None ends the worker."""
+    """Bound the backlog to BACKLOG batches. An empty batch ends a run, None ends the worker."""
 
     def __init__(self, ref: PcapBook) -> None:
         # Start once before opening devices. Only the reference and queues cross processes.
         ctx = multiprocessing.get_context("spawn")
         self.ref = ref
         self.pending: list[RxFrame] = []
-        self.incoming: Queue[list[RxFrame] | None] = ctx.Queue(maxsize=64)
-        self.results: Queue[Result] = ctx.Queue()
+        self.incoming: Queue[list[RxFrame] | None] = ctx.Queue(maxsize=BACKLOG)
+        self.results: Queue[Result | str] = ctx.Queue()
         self.process = ctx.Process(target=build_books, args=(ref, self.incoming, self.results))
         self.process.start()
 
+    def _worker_error(self, failure: str | None = None) -> RuntimeError:
+        if failure is not None:
+            # The traceback can arrive just before the child finishes exiting.
+            self.process.join(timeout=1)
+        else:
+            try:
+                result = self.results.get_nowait()
+                if isinstance(result, str):
+                    failure = result
+            except queue.Empty:
+                pass  # killed without a Python traceback
+        alive = self.process.is_alive()
+        message = f"book process is_alive()={alive} exitcode={self.process.exitcode}"
+        return RuntimeError(f"{message}\n{failure}" if failure else message)
+
+    def _check_worker(self) -> None:
+        if not self.process.is_alive() or self.process.exitcode is not None:
+            raise self._worker_error()
+
+    def _put(self, batch: list[RxFrame]) -> None:
+        try:
+            self.incoming.put(batch, timeout=5)
+        except queue.Full as exc:
+            self._check_worker()
+            raise TimeoutError("book input queue stayed full") from exc
+
     def push(self, frame: RxFrame) -> None:
+        self._check_worker()
         self.pending.append(frame)
         if len(self.pending) == 32:
-            self.incoming.put(self.pending, timeout=5)
+            self._put(self.pending)
             self.pending = []
 
     def finish(self) -> Result:
+        self._check_worker()
         if self.pending:
-            self.incoming.put(self.pending, timeout=5)
+            self._put(self.pending)
             self.pending = []
-        self.incoming.put([], timeout=5)
-        return self.results.get(timeout=10)
+        self._put([])
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                result = self.results.get(timeout=0.1)
+            except queue.Empty as exc:
+                self._check_worker()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("book result timed out") from exc
+            else:
+                if isinstance(result, str):
+                    raise self._worker_error(result)
+                self._check_worker()
+                return result
 
     def close(self) -> None:
         if self.process.is_alive():
@@ -156,6 +219,26 @@ class Reader:
     def open(self) -> None:
         self.session.login(timeout=10)
         self.session.hand_off(self.nic.flows(), FLOW)
+        if self.lab is None:
+            self.settle()
+
+    def settle(self, quiet: float = 0.5, limit: float = 60.0) -> None:
+        """Wait out the login's replay of the session's earlier messages.
+
+        A new session object logs in from sequence 1, so the exchange resends everything the
+        user was sent before, hundreds of frames. Handling them on the reader while the feed
+        arrives would stall the drain, so no measured step starts until the session is quiet.
+        """
+        clock = self.session.now
+        end = clock() + limit
+        seen, since = self.other, clock()
+        while clock() < end:
+            self.poll()
+            if self.other != seen:
+                seen, since = self.other, clock()
+            elif clock() - since >= quiet:
+                return
+        raise RuntimeError(f"the session was still receiving after {limit:.0f} s")
 
     def close(self) -> None:
         self.worker = None
@@ -266,7 +349,13 @@ def replay(
                 overflow = False
         poll()
     else:
-        output = send(path, rate, count, poll)
+        # A collector pass stalls the reader for up to 4 ms, longer than the 64-slot ring
+        # lasts above about 16,000 frames/s. The drain allocates no cycles, so pause it.
+        gc.disable()
+        try:
+            output = send(path, rate, count, poll)
+        finally:
+            gc.enable()
         # The sender can exit while its last frames are still in the transmit queue.
         until = time.monotonic() + 0.05
         while time.monotonic() < until:
@@ -287,10 +376,25 @@ def replay(
     return delta, fps
 
 
-def accounted(delta: dict[str, int], frames: int, other: int) -> bool:
-    return delta["tx_packets"] == delta["rx_frames"] == frames + other and not any(
-        delta[key] for key in ("rx_fcs_errors", "rx_drops", "rx_oversize")
-    )
+def accounting_errors(delta: dict[str, int], frames: int, feed: int | None) -> list[str]:
+    """Why the counters don't account for the replay, or nothing.
+
+    Other port-0 traffic (the daemon's own feed, session heartbeats and ACKs) shares the wire
+    and the ring, and can land between a counter snapshot and the drain around it. So the exact
+    checks are on what both ends of the fibre counted and on the feed frames the host saw.
+    """
+    errors = []
+    if delta["tx_packets"] != delta["rx_frames"]:
+        errors.append(f"X520 sent {delta['tx_packets']} frames, card received {delta['rx_frames']}")
+    if delta["rx_frames"] < frames:
+        errors.append(f"card received {delta['rx_frames']} frames, fewer than the {frames} sent")
+    if feed is not None and feed != frames:
+        errors.append(f"host saw {feed} feed frames of {frames}")
+    errors += [f"{key} rose by {delta[key]}" for key in ACCOUNTED if delta[key]]
+    return errors
+
+
+ACCOUNTED = ("rx_fcs_errors", "rx_drops", "rx_oversize")
 
 
 def run(args: argparse.Namespace, log: Callable[[str], None]) -> bool:
@@ -299,6 +403,8 @@ def run(args: argparse.Namespace, log: Callable[[str], None]) -> bool:
         raise ValueError("replay needs a capture of only the selected feed")
     line = 10e9 / (8 * (ref.octets / len(ref.frames) + 24))
     log(f"{args.pcap} messages={ref.messages} frames={len(ref.frames)} line={line:.1f} frames/s")
+    if not (args.mock or args.sweep or args.sender_only) and ref.messages < MIN_MESSAGES:
+        raise ValueError(f"--pps needs at least {MIN_MESSAGES:,} delivered messages")
     with ExitStack() as stack:
         worker = stack.enter_context(closing(BookWorker(ref)))
         lab = None
@@ -318,7 +424,8 @@ def run(args: argparse.Namespace, log: Callable[[str], None]) -> bool:
                 control = stack.enter_context(closing(ControlClient(CONTROL)))
         reader = Reader(nic, lab, control)
         delta, top = replay(args.pcap, ref, "top", reader, False, log)
-        if not accounted(delta, len(ref.frames), 0):
+        if errors := accounting_errors(delta, len(ref.frames), None):
+            log(f"sender run not accounted: {errors}")
             return False
         log(f"sender top={top:.1f} frames/s")
         if args.sender_only:
@@ -335,7 +442,6 @@ def run(args: argparse.Namespace, log: Callable[[str], None]) -> bool:
             sent, heard = s.heartbeats_sent, s.received
             reader.worker = worker
             delta, _ = replay(args.pcap, ref, rate, reader, args.force_overflow, log)
-            other = reader.other
             check = worker.finish()
             reader.worker = None
             alive = reader.heartbeats(sent, heard)
@@ -348,9 +454,15 @@ def run(args: argparse.Namespace, log: Callable[[str], None]) -> bool:
             drops.append(delta["rx_drops"])
             rows.append(f"{rate:>8} {check.count:8} {drops[-1]:9} {reader.cpu:10.1%}")
             if not alive or delta["rx_oversize"] or delta["rx_fcs_errors"]:
+                log(
+                    f"rate {rate}: session alive={alive}, rx_oversize={delta['rx_oversize']}, "
+                    f"rx_fcs_errors={delta['rx_fcs_errors']}"
+                )
                 return False
             if not drops[-1]:
-                if check.errors or not accounted(delta, len(ref.frames), other):
+                errors = check.errors + accounting_errors(delta, len(ref.frames), check.count)
+                if errors:
+                    log(f"rate {rate}: {errors}")
                     return False
                 best = i
             elif not args.sweep and not args.mock and i == 0:
@@ -384,9 +496,13 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sender-only", action="store_true")
     mode.add_argument("--sweep", help="ascending comma-separated rates, e.g. 1000,2000,4000,top")
-    mode.add_argument("--pps", default="top")
+    mode.add_argument("--pps")
     parser.add_argument("--next-drops", type=int, help="drops at the next higher sweep rate")
     args = parser.parse_args(argv)
+    if args.pps is None and args.sweep is None and not (args.mock or args.sender_only):
+        parser.error("choose --pps, --sweep or --sender-only for a board run")
+    if args.pps is None:
+        args.pps = "top"
     if args.force_overflow and (not args.mock or args.sender_only):
         parser.error("--force-overflow needs a mirrored --mock run")
     rates = args.sweep.split(",") if args.sweep is not None else [args.pps]
@@ -410,7 +526,16 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             log(f"{type(exc).__name__}: {exc}")
             ok = False
-        log("PASS" if ok else "FAIL")
+        if not ok:
+            log("FAIL")
+        elif args.sender_only:
+            log("SENDER DONE")
+        elif args.sweep:
+            log("SWEEP DONE")
+        elif args.mock:
+            log("MOCK PASS")
+        else:
+            log("PASS: the live book from the card")
         return int(not ok)
 
 

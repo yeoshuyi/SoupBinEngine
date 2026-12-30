@@ -1,5 +1,6 @@
 """Shared PCIe board setup. The caller owns the bus for the duration of the run."""
 
+import os
 import subprocess
 
 from sw.hal.csr import CsrBus
@@ -8,7 +9,7 @@ from sw.hal.xdma import XdmaBus
 from sw.pktio.board import FEED_PORT, counters, prepare
 
 BDF = "0000:00:11.0"
-EXCH = ["ip", "netns", "exec", "exch"]
+EXCH = ([] if os.geteuid() == 0 else ["sudo", "-n"]) + ["ip", "netns", "exec", "exch"]
 IFACE = "ens16f0"
 
 

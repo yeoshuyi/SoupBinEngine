@@ -1,5 +1,6 @@
 """Exercise the shared board setup without a device or namespace."""
 
+import os
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -31,7 +32,9 @@ def test_prepare(mirror: bool) -> None:
     nic.set_match(1, 2, feed_entry("239.1.2.3", 42))
     with patch("tests.hw.board.subprocess.check_output", return_value="591\n") as read:
         result = preflight(card, mirror=mirror)
+    prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
     assert read.call_args.args[0] == [
+        *prefix,
         "ip",
         "netns",
         "exec",

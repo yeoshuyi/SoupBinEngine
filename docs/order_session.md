@@ -138,11 +138,16 @@ and `--pps` half the measured sustainable feed rate in frames per second. For ex
 the paths and measured maximum in shell variables, run the short check first.
 
 ```
-python -m tests.hw.flow_handoff --feed "$FEED" --pps "$((MAX_PPS / 2))" --cycles 10 \
+python -m tests.hw.flow_handoff --feed "$FEED" --pps "$((MAX_PPS / 2))" --short --cycles 10 \
     --pcap wire.pcap --log handoff.log
 ```
 
-Use 200 cycles for the longer run. Each cycle gives CARD01 to flow 0, sends a host order
+For the full run, replace `--short --cycles 10` with `--cycles 200`. The default is 200 cycles
+for a full run and 10 with `--short`.
+Fewer cycles require `--short`, which labels any success `SHORT PASS`. Only a successful run
+of at least 200 cycles without `--short` ends in `PASS`. A failed run ends in `FAIL`.
+
+Each cycle gives CARD01 to flow 0, sends a host order
 through the stamp, fires one template from the host and waits for two stamped heartbeats.
 The template has no feed triggers and receives one credit for the fire. After take-back the
 host places another order, cancels all three and sends a heartbeat. CARD02 stays on flow 1.
@@ -153,9 +158,11 @@ The driver drains the daemon's capture throughout the run. Allow space for the f
 in the output pcap. It checks that both logins are still open, each token was accepted once,
 and the daemon counted no new duplicate tokens, malformed orders or throttle breaches.
 The receive ring must lose no frames and the peer's out-of-order queue, out-of-order drops,
-established resets and aborts on data must show no increase. After logout the
+established resets and aborts on data must show no increase. After the final cycle, the driver
+stops generating heartbeats, takes back CARD02 and waits for both streams to be acknowledged.
+It records their final SEQs before stopping capture. After logout the
 [SEQ audit](flow.md#tests-1) checks both outbound streams and the SEQ and IP ID at every
-change of owner. The log ends in `PASS` or `FAIL`.
+change of owner.
 
 The opt-in test uses a private TAP and daemon, MockNic and a short feed at 100 frames/s.
 It has the same namespace prerequisites as the recovery tests above and needs tcpreplay.
@@ -163,3 +170,11 @@ It has the same namespace prerequisites as the recovery tests above and needs tc
 ```
 SOUPBIN_NETNS=1 nice -n 10 .venv/bin/python -m pytest -q -s tools/seq_audit/test_handoff_netns.py
 ```
+
+On the board, `docs/evidence/stage3_flow_handoff.log` records 200 cycles on the trading image
+over PCIe against the kernel TCP stack on `ens16f0`. The X520 replayed 2,418,468 feed frames
+into port 0 at 4,000 frames/s throughout. The card and the host each sent 200 orders on CARD01,
+plus 200 host fires of a card template, and all 600 tokens were accepted once. The audit of the
+daemon's capture found no gap, resend or changed byte on either session, and SEQ and IP ID ran
+on across all 400 changes of owner. The ring dropped no frame, the peer's out-of-order, reset
+and abort counters stayed at zero, and both sessions were still logged in at the end.

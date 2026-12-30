@@ -113,10 +113,7 @@ best-level queries and rebuilding updates with the top-change flag. On the milli
 capture, a single full-book comparison took up to 146 ms. At 4,000 frames/s the ring holds
 only 16 ms of arrivals, which is why the live driver runs the book in a separate process.
 
-On the board, a DMA read through the BSP driver reaches about 170 MB/s at 16 KiB and more, and a
-BAR read takes about 3 us. With the collector paused, `Nic.receive` drains 48,000 frames/s of
-the 843-byte feed frames without a drop. The [board run](order_book.md#on-the-board) gives the
-rest.
+The [board runs](order_book.md#on-the-board) give the rates over PCIe.
 
 ## On the simulator
 

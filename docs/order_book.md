@@ -112,7 +112,9 @@ python -m tests.hw.live_book --pcap build/feed/clean.pcap --pps "$rate" \
     --next-drops "$drops" --log build/feed/live.log
 ```
 
-Use the highest lossless rate and the next step's drop count from the sweep. If `top` passes,
+Use a rate the sweep found lossless and that the book process also sustains over a long feed
+([on the board](#on-the-board) that is below the sweep's top), and the next step's drop count
+from the sweep. If `top` passes,
 use `--pps top` and omit `--next-drops`. On a full run with drops the driver retries once at
 half rate. Each invocation first measures the sender with mirroring off. Use `--sender-only`
 to stop there. The line-rate estimate includes 24 bytes per frame for preamble, FCS and gap.
@@ -135,27 +137,28 @@ silence, card ownership and the exchange's session list.
 
 ### On the board
 
-`docs/evidence/stage4_host_book.log` is a run on the trading image over PCIe. The X520 replayed
-the clean capture of 1,000,044 messages in 55,803 frames at 8,000 frames/s (about 144,000
-messages/s, 54 Mb/s), with CARD02 idle on flow 1. The card received every frame the X520 sent,
-the ring dropped none, every feed frame equalled the capture's, and the host book equalled
-the capture's book at all ten checkpoints and at the end.
+Both logs are runs on the trading image over PCIe with CARD02 idle on flow 1.
 
-| What | Measured |
-|---|---|
-| Sender, tcpreplay at top speed, mirror off | about 410,000 frames/s (2.8 Gb/s); the card received every frame |
-| Line rate at this frame size | about 1,440,000 frames/s |
-| Ring drain alone, frames discarded | 48,000 frames/s with no drops; 64,000 drops |
-| Book process, sequencing and checking | 5.5 s of CPU for the capture, about 10,000 frames/s |
-| Short sweep (5,638 frames) | no drops up to 16,000 frames/s; drops at 24,000 |
+`docs/evidence/stage4_host_book_sweep.log` is the sweep on the short capture (5,638 frames).
+The X520 sent it at top speed with mirroring off at about 491,000 frames/s (3.3 Gb/s), and the
+card received every frame. Mirrored to the host, no frame dropped up to 16,000 frames/s;
+24,000 dropped 103, 32,000 dropped 964 and top speed dropped 5,184.
 
-The book process sets the rate of the full check. Each full-book comparison holds it for up to
-a few hundred milliseconds, so the reader keeps a backlog of 1,024 batches (about 32,000
-frames) between them. Above about 10,000 frames/s a long feed would outgrow any backlog, so
-8,000 is the rate the log states. Two things held the reader back before: a garbage-collector
-pass stalled it for up to 4 ms, longer than the 64-slot ring lasts at 16,000 frames/s, and
-unpacking each DMA run into words and packing every frame back cost more than the transfer.
-The reader now pauses the collector during a replay and slices frames from the DMA bytes.
+`docs/evidence/stage4_host_book.log` is the full check. The X520 replayed the clean capture of
+1,000,044 messages in 55,803 frames at 8,000 frames/s, about 143,000 messages/s and 54 Mb/s.
+The line rate at this frame size is about 1,440,000 frames/s. The card received every frame
+the X520 sent, the ring dropped none, every feed frame equalled the capture's, and the host
+book equalled the capture's book at all ten checkpoints and at the end.
+
+The book process sets the rate of the full check, not the drain: it used 5.2 s of CPU for the
+capture, about 10,800 frames/s. Each full-book comparison holds it while the feed keeps
+arriving, so the reader keeps a backlog of 1,024 batches (about 32,000 frames) between them.
+A short sweep fits in that backlog, but a long feed above the book's own rate would outgrow
+it, so the full check runs at 8,000 frames/s rather than the sweep's 16,000. Two things held
+the reader back before: a garbage-collector pass stalled it for milliseconds, longer than the
+64-slot ring lasts at these rates, and unpacking each DMA run into words and packing every
+frame back cost more than the transfer. The reader now pauses the collector during a replay
+and slices frames from the DMA bytes.
 
 ## Sequencing and trust
 

@@ -682,6 +682,44 @@ Holes in the stream are still checked by \texttt{poll()} after the take-back.
 
 If step 2 or 3 finds the connection lost (a reset card, or host frames that cannot be told apart), \texttt{take\_back} raises \texttt{TcpError} and the client is \texttt{State.LOST}: it sends nothing more on the connection, not even an ACK.
 
+\subsection{Repeated hand-offs on the board}\label{sec:t2t-handoff-board}
+
+\file{tests/\allowbreak{}hw/\allowbreak{}flow\_\allowbreak{}handoff.py} moves CARD01 between host and card over and over while CARD02 stays on the card and a multicast feed is replayed into port~0.
+One cycle does this.
+
+\begin{enumerate}[nosep]
+\item Give CARD01 to flow 0.
+\item Send a host order through the stamp, fire one template from the host and wait for two stamped heartbeats.
+The template has no feed triggers and gets one credit for the fire.
+\item Take the flow back, place another order from the host, cancel all three and send a heartbeat.
+\end{enumerate}
+
+Each change of owner is logged with its Unix time and the next SEQ.
+\file{tools/\allowbreak{}seq\_\allowbreak{}audit} then reads the exchange daemon's capture of the run.
+It reports gaps, resends and resends with changed bytes on each stream, and checks that the first card segment after each change of owner starts at the logged SEQ with an IP ID one past the previous segment's (\file{docs/\allowbreak{}flow.md}).
+The peer is the kernel's TCP stack, so the driver also reads its counters and requires no increase in the out-of-order queue, out-of-order drops, established resets or aborts on data.
+
+\Cref{tab:t2t-handoff-board} is the 200-cycle run on the trading image over PCIe (\file{docs/\allowbreak{}evidence/\allowbreak{}stage3\_\allowbreak{}flow\_\allowbreak{}handoff.log}), with the feed at \num{4000} frames/s throughout.
+
+\begin{table}[ht]
+\centering
+\caption{200 hand-offs under feed replay.}\label{tab:t2t-handoff-board}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Quantity & Result \\
+\midrule
+Feed frames received by the host & \num{2418468} \\
+Orders on CARD01 & 200 host, 200 card-stamped, 200 host fires of a card template; all 600 tokens accepted once \\
+Changes of owner & 400, with SEQ and IP ID running on across all of them \\
+Data segments audited & \num{1801} on CARD01, 605 on CARD02 \\
+Gaps, resends, changed bytes & none on either session \\
+Receive ring drops & 0 \\
+Peer out-of-order, reset and abort counters & all stayed at zero \\
+Sessions at the end & both still logged in \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
 \subsection{Recovering from loss}\label{sec:t2t-recovery}
 
 The card keeps the frames, and the host decides what to send again.

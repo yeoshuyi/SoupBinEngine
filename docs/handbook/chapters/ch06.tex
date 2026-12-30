@@ -600,6 +600,19 @@ The procedure from \file{docs/\allowbreak{}nic.md} is:
 The host owns \reg{rx\_\allowbreak{}tail} and must only advance it.
 The software for this is \texttt{Nic.receive} in \file{sw/\allowbreak{}hal/\allowbreak{}nic.py}.
 
+\paragraph{Batching.}
+\texttt{Nic.receive} does not repeat that procedure frame by frame.
+It samples the producer index once, reads the headers of the waiting frames in one read, copies the data and writes the new tail once.
+On a DMA-capable window (port~0 over PCIe), one DMA run covers each contiguous span of slots, with a second run at the wrap, and each frame is sliced directly from the DMA bytes.
+On JTAG and BAR-only windows the driver reads only the ready words (\file{docs/\allowbreak{}host.md}).
+
+The reason is the time the ring buys: at \num{4000} frames/s its 64 slots hold only \qty{16}{ms} of arrivals.
+\file{tests/\allowbreak{}hw/\allowbreak{}bench\_\allowbreak{}live\_\allowbreak{}book.py} times the drain and the book in one process on the model, without PCIe.
+On a capture of \num{5638} frames, the median of three local runs with Python 3.12 rose from \num{2584} to \num{10726} frames/s, and the drain alone fell from \qty{0.183}{s} to \qty{0.035}{s}.
+On the board, two things still held the reader back.
+A garbage-collector pass stalled it for milliseconds, longer than the ring lasts at these rates, so the reader now pauses the collector during a replay.
+Unpacking each DMA run into words and packing every frame back cost more than the transfer, which is why the frames are now sliced from the bytes (\cref{sec:sw-livebook}).
+
 \paragraph{A worked read.}
 A ping request is a 98-byte frame (14 Ethernet, 20 IP, 8 ICMP, 56 data).
 It needs $\lceil 98/8\rceil = 13$ words, and the last word holds $98-96=2$ bytes.

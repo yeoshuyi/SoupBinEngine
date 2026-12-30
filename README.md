@@ -73,8 +73,10 @@ The [PCIe trading image](docs/nic.md#tick-to-trade-over-pcie) connects this path
 |---|:---:|
 | [Port 0 against an Intel X520](docs/evidence/port0_duplex_jtag.log) over JTAG | ✅ ARP, ping, SoupBinTCP login, OUCH stamping and hand-back, four CRC drops and matching order books |
 | [Web console over PCIe](docs/evidence/console_hw_host_rules.log) | ✅ One hour of trading against the lab exchange with host rules |
-| [On-card trading block](rtl/l5_t2t) | 🚧 Integrated in `top_t2t_pcie`. Board testing remains open. |
-| Feed-triggered orders | 🚧 Simulation checks speculative and confirmed orders through the receive and transmit MACs. |
+| [On-card trading block](docs/evidence/console_hw_card_rules.log) | ✅ One hour of the console with the rules on the card: 611 orders, all accepted and filled, and a replay on the model matched all 52,586 of the card's decisions |
+| [Live book over PCIe](docs/evidence/stage4_host_book.log) | ✅ 1,000,044 messages at 8,000 frames/s, every frame and the book equal to the capture, no ring drops |
+| [TCP hand-off under load](docs/evidence/stage3_flow_handoff.log) | ✅ 200 hand-offs to the card and back against the kernel TCP stack, no SEQ gap or reset |
+| [Feed decode on the board](rtl/l4_proto/feed_rx.sv) | 📋 Simulation matches the Python decoder; the trading image leaves the decoder out |
 | [Cable self-loop](https://github.com/yeoshuyi/SoupBinEngine/issues/11) | 📋 Direct wire-to-wire measurement |
 | [Protocol layouts](docs/specs/VERSIONS.md) | 📋 Field checks against the exchange specifications |
 

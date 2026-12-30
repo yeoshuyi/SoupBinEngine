@@ -205,6 +205,32 @@ the file holds it. It sleeps for long waits and spins for waits under a millisec
 oversleeps by tens of microseconds, and it reports how many frames went out late. `--iface` and
 `--netns` pick another port (`--netns ''` for the current namespace).
 
+For the [live book check](order_book.md#checking-a-replay), use the default multicast group
+and UDP port 31002 so that traffic on the daemon's port 31001 stays separate. The short and
+clean feeds contain duplicates and neighbour swaps that the sequencer can recover. The
+impaired feed also loses packets and includes heartbeats, so it cannot supply a trusted book.
+
+```bash
+mkdir -p build/feed
+python -m tools.synth_titan_feed --out build/feed/short.pcap --events 100000 \
+    --port 31002 --duplicates 50 --reorders 50
+python -m tools.synth_titan_feed --out build/feed/clean.pcap --events 1000000 \
+    --port 31002 --duplicates 50 --reorders 50
+python -m tools.synth_titan_feed --out build/feed/impaired.pcap --events 1002000 \
+    --port 31002 --duplicates 50 --reorders 50 --gaps 50 --heartbeats 50
+python -m tools.synth_titan_feed --count build/feed/clean.pcap
+```
+
+`--count` counts the ITCH messages actually in the file, including duplicates. A heartbeat
+or end-of-session packet adds a frame and zero messages. The clean run delivers 1,000,044
+messages after sequencing. With the default seed the captures have these sizes.
+
+| Capture | Messages on wire | Frames | Mean bytes per frame without FCS |
+|---|---:|---:|---:|
+| Short | 100,979 | 5,638 | 840.78 |
+| Clean | 1,000,890 | 55,803 | 843.01 |
+| Impaired | 1,002,065 | 55,833 | 843.51 |
+
 The testbenches read pcap files through `tools/pcap_replay/source.py`. `AxisSource` drives an
 AXI-Stream receive port from the frames: back to back, a cycle or more apart, or at the file's own
 spacing converted to clock cycles. `pcap_to_beats` writes the beats file that `sim_wrap_feed`

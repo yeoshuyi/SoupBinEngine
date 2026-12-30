@@ -1,0 +1,31 @@
+build/feed/short.pcap messages=100021 frames=5638 line=1445448.9 frames/s
+preflight {'rx_frames': 5054652, 'rx_drops': 89382, 'rx_oversize': 0, 'rx_fcs_errors': 0, 'tx_packets': 11126953}
+rate=top frames=5638 rx_drops=0 reader_cpu=99.9% tx_packets=5639 rx_frames=5639 rx_oversize=0 rx_fcs_errors=0 other=1 sender=491029.4 frames/s 3302.79 Mb/s
+sender top=491029.4 frames/s
+rate=2000 frames=5638 rx_drops=0 reader_cpu=100.2% tx_packets=5643 rx_frames=5643 rx_oversize=0 rx_fcs_errors=0 other=5 sender=2000.3 frames/s 13.45 Mb/s
+CARD02 flow=1 sent=3 received=3 silent=False open_and_listed=True feed=5638 messages=100021 checkpoints=10 book_cpu=0.500s sha256=fe1b47325fe85a1a41a61584332b4bfc37923dc2289d6733a9967810a051bc84 errors=[]
+rate=4000 frames=5638 rx_drops=0 reader_cpu=100.4% tx_packets=5640 rx_frames=5640 rx_oversize=0 rx_fcs_errors=0 other=2 sender=4000.7 frames/s 26.91 Mb/s
+CARD02 flow=1 sent=2 received=2 silent=False open_and_listed=True feed=5638 messages=100021 checkpoints=10 book_cpu=0.598s sha256=fe1b47325fe85a1a41a61584332b4bfc37923dc2289d6733a9967810a051bc84 errors=[]
+rate=8000 frames=5638 rx_drops=0 reader_cpu=100.9% tx_packets=5639 rx_frames=5639 rx_oversize=0 rx_fcs_errors=0 other=1 sender=8001.2 frames/s 53.82 Mb/s
+CARD02 flow=1 sent=1 received=1 silent=False open_and_listed=True feed=5638 messages=100021 checkpoints=10 book_cpu=0.571s sha256=fe1b47325fe85a1a41a61584332b4bfc37923dc2289d6733a9967810a051bc84 errors=[]
+rate=12000 frames=5638 rx_drops=0 reader_cpu=100.8% tx_packets=5638 rx_frames=5638 rx_oversize=0 rx_fcs_errors=0 other=0 sender=12002.0 frames/s 80.73 Mb/s
+CARD02 flow=1 sent=1 received=1 silent=False open_and_listed=True feed=5638 messages=100021 checkpoints=10 book_cpu=0.547s sha256=fe1b47325fe85a1a41a61584332b4bfc37923dc2289d6733a9967810a051bc84 errors=[]
+rate=16000 frames=5638 rx_drops=0 reader_cpu=101.0% tx_packets=5638 rx_frames=5638 rx_oversize=0 rx_fcs_errors=0 other=0 sender=16002.7 frames/s 107.64 Mb/s
+CARD02 flow=1 sent=1 received=1 silent=False open_and_listed=True feed=5638 messages=100021 checkpoints=10 book_cpu=0.527s sha256=fe1b47325fe85a1a41a61584332b4bfc37923dc2289d6733a9967810a051bc84 errors=[]
+rate=24000 frames=5638 rx_drops=103 reader_cpu=101.8% tx_packets=5638 rx_frames=5638 rx_oversize=0 rx_fcs_errors=0 other=0 sender=24004.0 frames/s 161.46 Mb/s
+CARD02 flow=1 sent=1 received=1 silent=False open_and_listed=True feed=5535 messages=4279 checkpoints=0 book_cpu=0.066s sha256=092f0166d94a0df6942f364390c80b4abcf0530ee12a896d951796eaa796b6bd errors=['frames 5535/5638, mismatch 235', 'messages 4279/100021', 'checkpoints', 'final book']
+rate=32000 frames=5638 rx_drops=964 reader_cpu=102.1% tx_packets=5638 rx_frames=5638 rx_oversize=0 rx_fcs_errors=0 other=0 sender=32005.0 frames/s 215.27 Mb/s
+CARD02 flow=1 sent=1 received=1 silent=False open_and_listed=True feed=4674 messages=2968 checkpoints=0 book_cpu=0.073s sha256=28a8d44b56578f80e0956881b7e89769c187416e759c38e74615f5224d77bea2 errors=['frames 4674/5638, mismatch 164', 'messages 2968/100021', 'checkpoints', 'final book']
+rate=top frames=5638 rx_drops=5184 reader_cpu=100.2% tx_packets=5638 rx_frames=5638 rx_oversize=0 rx_fcs_errors=0 other=0 sender=498541.0 frames/s 3353.32 Mb/s
+CARD02 flow=1 sent=1 received=1 silent=False open_and_listed=True feed=454 messages=1204 checkpoints=0 book_cpu=0.014s sha256=935d03d66fb9601694b7debc726627e9f08222f38a0588a9e5cf4bfdeb755aaa errors=['frames 454/5638, mismatch 65', 'messages 1204/100021', 'checkpoints', 'final book']
+    rate   frames  rx_drops reader_cpu
+    2000     5638         0     100.2%
+    4000     5638         0     100.4%
+    8000     5638         0     100.9%
+   12000     5638         0     100.8%
+   16000     5638         0     101.0%
+   24000     5535       103     101.8%
+   32000     4674       964     102.1%
+     top      454      5184     100.2%
+R_max=16000 next_step_drops=103 sender_top=491029.4 line=1445448.9
+SWEEP DONE

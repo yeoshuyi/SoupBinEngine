@@ -77,6 +77,89 @@ duplicate and a reordered pair, mixed with other traffic, goes through the cable
 book built from the host ring must equal the book built straight from the pcap, both while it waits
 for the missing packet and after it gives up; the hot path must see exactly the feed.
 
+### Checking a replay
+
+`sw.pktio.feed_check.PcapBook` selects the multicast group, UDP port and first MoldUDP64
+session. It validates the UDP frames and builds a reference with `MarketBook` before replay.
+`FeedCheck` compares the entire Ethernet frame at each position and keeps a frame count and
+SHA-256 digest. It sequences the received payloads and checks that the delivered numbers run
+once each to the end-of-session sequence. Duplicate and reordered packets still have to appear
+exactly where the capture recorded them.
+
+Only byte-identical messages take the shorter path for adds, executions and deletes. It applies
+the order fields directly to the same per-instrument books, skipping best-price queries and
+strategy updates. At ten points through the replay and at the end, the checker compares every
+order by side and ID, its price and quantity, the full depth, instruments, exchange time and
+sequencing state. A sequence gap or stale reference invalidates the run.
+
+Use the [synthetic captures](feed.md#replaying-pcap-files) for a local check. The first command
+should end in `MOCK PASS`. The second deliberately overfills the ring and should end in `FAIL`
+with exit status 1.
+
+```bash
+python -m tests.hw.live_book --mock --pcap build/feed/short.pcap
+python -m tests.hw.live_book --mock --pcap build/feed/short.pcap --force-overflow
+```
+
+The mock uses deterministic bursts and a virtual exchange. The real driver needs exclusive
+access to the PCIe NIC, the exchange daemon on the X520, quiet bots and permission to enter
+`exch`. Stop the console first. Preflight verifies the image and link, sets KILL, clears all
+credits, takes back and disables flows, and installs the normal profile plus port 31002.
+
+```bash
+python -m tests.hw.live_book --pcap build/feed/short.pcap --sweep 2000,4000,8000,12000,16000,24000,32000,top
+python -m tests.hw.live_book --pcap build/feed/clean.pcap --pps "$rate" \
+    --next-drops "$drops" --log build/feed/live.log
+```
+
+Use a rate the sweep found lossless and that the book process also sustains over a long feed
+([on the board](#on-the-board) that is below the sweep's top), and the next step's drop count
+from the sweep. If `top` passes,
+use `--pps top` and omit `--next-drops`. On a full run with drops the driver retries once at
+half rate. Each invocation first measures the sender with mirroring off. Use `--sender-only`
+to stop there. The line-rate estimate includes 24 bytes per frame for preamble, FCS and gap.
+
+A successful sweep ends in `SWEEP DONE` and a sender measurement alone ends in `SENDER DONE`.
+Only a board run with an explicit `--pps` and at least 1,000,000 delivered messages can end in
+`PASS: the live book from the card`. This threshold counts sequenced messages after removing
+duplicates. Use short captures for sweeps, mock checks and sender timing.
+
+The reader owns the NIC and keeps CARD02 on flow 1. A second process consumes batches of 32
+frames from a bounded queue of 1,024 batches to keep long comparisons off the reader while it
+drains the 64-slot ring. The reader waits for login replay to go quiet and pauses garbage collection
+during replay. If the book process dies, the log reports its exit code and any Python traceback.
+
+The X520 and card counts must agree and cover at least the pcap frame count. In the mirrored
+run, the host must receive exactly the feed frames in the pcap. Other traffic such as heartbeats
+and ACKs can arrive between a counter read and a ring drain, so the log reports it separately.
+The driver also checks drops, oversize and FCS errors, heartbeats in both directions, server
+silence, card ownership and the exchange's session list.
+
+### On the board
+
+Both logs are runs on the trading image over PCIe with CARD02 idle on flow 1.
+
+`docs/evidence/stage4_host_book_sweep.log` is the sweep on the short capture (5,638 frames).
+The X520 sent it at top speed with mirroring off at about 491,000 frames/s (3.3 Gb/s), and the
+card received every frame. Mirrored to the host, no frame dropped up to 16,000 frames/s;
+24,000 dropped 103, 32,000 dropped 964 and top speed dropped 5,184.
+
+`docs/evidence/stage4_host_book.log` is the full check. The X520 replayed the clean capture of
+1,000,044 messages in 55,803 frames at 8,000 frames/s, about 143,000 messages/s and 54 Mb/s.
+The line rate at this frame size is about 1,440,000 frames/s. The card received every frame
+the X520 sent, the ring dropped none, every feed frame equalled the capture's, and the host
+book equalled the capture's book at all ten checkpoints and at the end.
+
+The book process sets the rate of the full check, not the drain: it used 5.2 s of CPU for the
+capture, about 10,800 frames/s. Each full-book comparison holds it while the feed keeps
+arriving, so the reader keeps a backlog of 1,024 batches (about 32,000 frames) between them.
+A short sweep fits in that backlog, but a long feed above the book's own rate would outgrow
+it, so the full check runs at 8,000 frames/s rather than the sweep's 16,000. Two things held
+the reader back before: a garbage-collector pass stalled it for milliseconds, longer than the
+64-slot ring lasts at these rates, and unpacking each DMA run into words and packing every
+frame back cost more than the transfer. The reader now pauses the collector during a replay
+and slices frames from the DMA bytes.
+
 ## Sequencing and trust
 
 - **Duplicates**, and the already-seen part of an overlapping packet, are dropped.

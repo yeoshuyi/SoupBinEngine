@@ -53,6 +53,17 @@ with JtagBus.open(
 restarted host therefore carries on where the last one stopped, neither repeating nor skipping
 frames. Only one `Nic` may drive a card at a time.
 
+`Nic.receive(port, limit)` samples the producer once, copies up to `limit` waiting frames in
+arrival order and publishes the new tail once. On a DMA-capable window, short header reads
+extend within header RAM to reach the DMA threshold. If the headers straddle slot zero, one
+DMA read fetches the whole 1 KiB header RAM and the driver selects the two ends.
+
+On port 0 a single DMA run covers adjacent 2 KiB slots through the last occupied word, with a
+second run at wrap. The receiver slices each frame directly from the bytes returned by
+`XdmaBus`. The recording journal passes through the bus's `bulk_reads` capability. On JTAG,
+BAR-only windows and buses without this capability, the driver reads only the ready headers
+in two runs at wrap and skips unused words between frames.
+
 `tx_mark(port)` counts the frames this driver has handed over, and `tx_done(port, mark)` says
 whether the card has taken that many from the transmit ring. `retx_head()` and `retx_frames(since)`
 read the retransmit ring of a NIC with flows (docs/flow.md).
@@ -80,6 +91,29 @@ The line side is Python:
 
 The mock does not model time. A frame is sent as soon as the host hands it over, and the
 start-of-frame stamp is a counter that advances by each frame's time on the wire.
+
+To benchmark the receive path, generate the [short feed](feed.md#replaying-pcap-files) and run
+
+```bash
+python -m tests.hw.bench_live_book --pcap build/feed/short.pcap
+python -m tests.hw.bench_live_book --pcap build/feed/short.pcap --profile
+```
+
+The benchmark supplies DMA bytes from `MockNic` RAM and times the drain and book in the same
+process, in batches of 32. It excludes pcap preparation and injection. The first pass uses one
+data read per frame and the normal strategy updates. The second uses bulk reads and the live
+checker, including its ten comparisons. Both must reproduce the reference book. Use the first
+command for rates and the second for cumulative function times. PCIe transfer time, process
+communication and the idle TCP session are outside this measurement.
+
+On the short capture (5,638 frames), the median of three local runs with Python 3.12 was
+2,584 frames/s before and 10,726 frames/s after. The drain alone took 0.183 s and 0.035 s
+respectively. Profiling the original path showed the largest costs in ITCH field decoding,
+best-level queries and rebuilding updates with the top-change flag. On the million-message
+capture, a single full-book comparison took up to 146 ms. At 4,000 frames/s the ring holds
+only 16 ms of arrivals, which is why the live driver runs the book in a separate process.
+
+The [board runs](order_book.md#on-the-board) give the rates over PCIe.
 
 ## On the simulator
 

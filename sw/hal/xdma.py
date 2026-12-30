@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import struct
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -79,6 +80,11 @@ class XdmaBus(WordBus):
             raise BusError(f"cannot open the card: {e}") from e
         return cls(card, dma_regions)
 
+    @property
+    def bulk_reads(self) -> XdmaBus:
+        """Expose DMA eligibility and direct byte reads to ring readers."""
+        return self
+
     def by_dma(self, address: int, count: int) -> bool:
         end = address + WORD_BYTES * count
         return (
@@ -101,14 +107,26 @@ class XdmaBus(WordBus):
         except OSError as e:
             raise BusError(f"BAR write {address:#x}: {e}") from e
 
+    def read_bytes(self, address: int, count: int) -> bytes:
+        """`count` words as little-endian bytes, without converting them to integers."""
+        if not self.by_dma(address, count):
+            return struct.pack(f"<{count}I", *super().read_words(address, count))
+        try:
+            data = bytes(self.card.dma_read(address, WORD_BYTES * count))
+        except OSError as e:
+            raise BusError(f"DMA read {address:#x}+{WORD_BYTES * count}: {e}") from e
+        if len(data) != WORD_BYTES * count:
+            raise BusError(f"DMA read {address:#x}: {len(data)} of {WORD_BYTES * count} bytes")
+        return data
+
     def read_words(self, address: int, count: int) -> list[int]:
         if not self.by_dma(address, count):
             return super().read_words(address, count)
         try:
             data = self.card.dma_read(address, WORD_BYTES * count)
-        except OSError as e:
+            return list(struct.unpack(f"<{count}I", data))
+        except (OSError, struct.error) as e:
             raise BusError(f"DMA read {address:#x}+{WORD_BYTES * count}: {e}") from e
-        return [int.from_bytes(data[i : i + 4], "little") for i in range(0, len(data), 4)]
 
     def write_words(self, address: int, words: Sequence[int]) -> None:
         if not self.by_dma(address, len(words)):

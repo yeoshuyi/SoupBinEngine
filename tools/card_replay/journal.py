@@ -15,7 +15,7 @@ from sw.apps.t2tlog import log
 from sw.hal.csr import WORD_BYTES, Access, Block, CsrBlock, CsrBus, WordBus
 from sw.hal.flows import Field, Flows
 from sw.hal.mock_nic import MockNic
-from sw.hal.nic import SYSMON_BASE, WINDOW_BYTES, Nic, RxFrame, ring_used
+from sw.hal.nic import SYSMON_BASE, WINDOW_BYTES, Nic, RxFrame, bulk_reads, ring_used
 from sw.hal.regmaps.nic import BLOCK as NIC
 from sw.hal.regmaps.t2t import BLOCK as T2T
 from sw.hal.t2t import ROW_WORDS, T2T_BASE, LogRecord, T2t, Table
@@ -60,6 +60,7 @@ class RecordingBus(WordBus):
 
     def __init__(self, bus: CsrBus, stream: BinaryIO) -> None:
         self.bus = bus
+        self.bulk_reads = bulk_reads(bus)
         self.stream = stream
         stream.write(MODEL_WRITES if isinstance(bus, MockNic) else WRITES)
 

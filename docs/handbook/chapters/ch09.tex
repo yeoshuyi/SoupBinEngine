@@ -267,6 +267,55 @@ The 60-second runtime test asserts the flag in every snapshot, not only the last
 In netns mode the exchange's ladders arrive from the daemon's poll every 20 ms and are five levels deep, so the console compares five levels, and a busy book can show a mismatch for a moment.
 With the bots quiet, the books match.
 
+\subsection{Checking a replayed feed from the card}\label{sec:sw-livebook}
+
+\file{tests/\allowbreak{}hw/\allowbreak{}live\_\allowbreak{}book.py} builds the book from the card's receive ring while the exchange's NIC replays a synthetic capture and CARD02 sits idle on a card-owned flow.
+The reference is the capture itself: \file{sw/\allowbreak{}pktio/\allowbreak{}feed\_\allowbreak{}check.py} builds the pcap's own book before the replay.
+It then holds the received stream to three tests.
+
+\begin{itemize}
+\item \textbf{Frame for frame.}
+The entire Ethernet frame at each position must equal the capture's, so duplicate and reordered packets must appear exactly where the capture recorded them.
+The delivered sequence numbers must run once each to the end of the session.
+\item \textbf{The book.}
+At ten points through the replay and at the end, every order (side, ID, price and quantity), the full depth, the instruments, the exchange time and the sequencing state are compared.
+\item \textbf{The counters.}
+The X520 and card counts must agree, the host must receive every feed frame, and the ring must report no drops, oversize frames or FCS errors.
+The session must still exchange heartbeats and be listed by the exchange.
+\end{itemize}
+
+A second process runs the book, fed batches of 32 frames from a bounded queue of \num{1024} batches, so that a long comparison does not stop the reader from draining the 64-slot ring.
+Before any measured step, the reader also settles: the login makes the exchange resend the session's earlier messages, so it waits until that traffic has gone quiet.
+
+\paragraph{On the board.}
+Both runs use the trading image over PCIe.
+The sweep (\file{docs/\allowbreak{}evidence/\allowbreak{}stage4\_\allowbreak{}host\_\allowbreak{}book\_\allowbreak{}sweep.log}) replays a capture of \num{5638} frames.
+With mirroring off, the X520 sent it at about \num{491000} frames/s (\qty{3.3}{Gb/s}) and the card received every frame.
+\Cref{tab:sw-livebook-sweep} gives the drops with the feed mirrored to the host.
+
+\begin{table}[ht]
+\centering
+\caption{Receive ring drops in the sweep over PCIe.}\label{tab:sw-livebook-sweep}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Rate (frames/s) & Frames dropped \\
+\midrule
+up to \num{16000} & 0 \\
+\num{24000} & 103 \\
+\num{32000} & 964 \\
+top speed & \num{5184} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The full check (\file{docs/\allowbreak{}evidence/\allowbreak{}stage4\_\allowbreak{}host\_\allowbreak{}book.log}) replayed \num{1000044} messages in \num{55803} frames at \num{8000} frames/s, about \num{143000} messages/s and \qty{54}{Mb/s}; the line rate at this frame size is about \num{1440000} frames/s.
+The card received every frame the X520 sent, the ring dropped none, every feed frame equalled the capture's, and the host book equalled the capture's book at all ten checkpoints and at the end.
+
+The full check runs at half the sweep's top because the book process, not the drain, sets its rate.
+It used \qty{5.2}{s} of CPU for the capture, about \num{10800} frames/s.
+Each full-book comparison holds it while the feed keeps arriving, and the queue (about \num{32000} frames) absorbs the backlog in between.
+A short sweep fits in that backlog, but a long feed above the book's own rate would outgrow it.
+
 \section{The exchange simulator}\label{sec:sw-exchange}
 
 \file{tools/mock\_titan} stands where SGX Titan would.

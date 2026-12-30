@@ -54,12 +54,15 @@ restarted host therefore carries on where the last one stopped, neither repeatin
 frames. Only one `Nic` may drive a card at a time.
 
 `Nic.receive(port, limit)` samples the producer once, copies up to `limit` waiting frames in
-arrival order and publishes the new tail once. It reads the headers together. If they straddle
-slot zero, it reads the whole 1 KiB header RAM and selects the two ends. On port 0 a single DMA
-run covers adjacent 2 KiB slots through the last occupied word, with a second run at wrap.
-The receiver strips each slot's padding. JTAG and BAR-only data reads skip the unused words.
+arrival order and publishes the new tail once. On a DMA-capable window, short header reads
+extend within header RAM to reach the DMA threshold. If the headers straddle slot zero, one
+DMA read fetches the whole 1 KiB header RAM and the driver selects the two ends.
 
-`XdmaBus` unpacks the little-endian words of a DMA read in one call. Short header reads on a DMA-capable window extend within header RAM to reach the DMA threshold.
+On port 0 a single DMA run covers adjacent 2 KiB slots through the last occupied word, with a
+second run at wrap. The receiver slices each frame directly from the bytes returned by
+`XdmaBus`. The recording journal passes through the bus's `bulk_reads` capability. On JTAG,
+BAR-only windows and buses without this capability, the driver reads only the ready headers
+in two runs at wrap and skips unused words between frames.
 
 `tx_mark(port)` counts the frames this driver has handed over, and `tx_done(port, mark)` says
 whether the card has taken that many from the transmit ring. `retx_head()` and `retx_frames(since)`
@@ -109,6 +112,11 @@ respectively. Profiling the original path showed the largest costs in ITCH field
 best-level queries and rebuilding updates with the top-change flag. On the million-message
 capture, a single full-book comparison took up to 146 ms. At 4,000 frames/s the ring holds
 only 16 ms of arrivals, which is why the live driver runs the book in a separate process.
+
+On the board, a DMA read through the BSP driver reaches about 170 MB/s at 16 KiB and more, and a
+BAR read takes about 3 us. With the collector paused, `Nic.receive` drains 48,000 frames/s of
+the 843-byte feed frames without a drop. The [board run](order_book.md#on-the-board) gives the
+rest.
 
 ## On the simulator
 

@@ -12,13 +12,12 @@ import struct
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Protocol
 
 from sw.hal.csr import WORD_BYTES, CsrBlock, CsrBus
 from sw.hal.flows import RETX_SLOT_BYTES, RETX_SLOTS, Flows, FlowTag, RetxFrame
-from sw.hal.jtag import JtagBus
 from sw.hal.match import Entry, Fields, Key
 from sw.hal.regmaps.nic import BLOCK
-from sw.hal.xdma import XdmaBus
 
 PORTS = 2
 SLOTS = 64
@@ -221,6 +220,20 @@ def read_match_table(regs: CsrBlock, port: int) -> list[Entry]:
         ctrl = regs.read("match_ctrl", e)
         out.append(Entry(Key(value, mask, bool(ctrl & 1)), ctrl >> 8 & 0x3, bool(ctrl >> 1 & 1)))
     return out
+
+
+class BulkReads(Protocol):
+    """Optional fast path for ring reads. Counts are in 32-bit words."""
+
+    dma_min_words: int
+
+    def by_dma(self, address: int, count: int) -> bool: ...
+
+    def read_bytes(self, address: int, count: int) -> bytes: ...
+
+
+def bulk_reads(bus: CsrBus) -> BulkReads | None:
+    return getattr(bus, "bulk_reads", None)
 
 
 class Nic:
@@ -458,20 +471,26 @@ class Nic:
         return ring_used(self.regs.read("rx_head", port), self._rx_tail[port])
 
     def _rx_headers(self, port: int, tail: int, count: int) -> list[FrameHeader]:
-        """At wrap read the whole 1 KiB header RAM once and rotate only the ready slots."""
+        """At wrap only DMA justifies fetching the whole 1 KiB header RAM."""
+        bulk = bulk_reads(self.bus)
         lanes = HEADER_BYTES // WORD_BYTES
         first = tail % SLOTS
         base = window(port, Ring.RX_HEADER)
         if first + count > SLOTS:
-            words = self.bus.read_words(base, SLOTS * lanes)
-            words = words[first * lanes :] + words[: (first + count - SLOTS) * lanes]
+            wrapped = (first + count - SLOTS) * lanes
+            if bulk is not None and bulk.by_dma(base, SLOTS * lanes):
+                words = self.bus.read_words(base, SLOTS * lanes)
+                words = words[first * lanes :] + words[:wrapped]
+            else:
+                words = self.bus.read_words(base + first * HEADER_BYTES, (SLOTS - first) * lanes)
+                words.extend(self.bus.read_words(base, wrapped))
         else:
             start, size = first, count * lanes
-            if isinstance(self.bus, XdmaBus):
+            if bulk is not None:
                 # Fetch at least one DMA run even on an almost empty ring. At the
                 # end of RAM extend the read backwards so it never touches a hole.
-                minimum = self.bus.dma_min_words
-                if size < minimum <= SLOTS * lanes and self.bus.by_dma(base, minimum):
+                minimum = bulk.dma_min_words
+                if size < minimum <= SLOTS * lanes and bulk.by_dma(base, minimum):
                     start = min(first, SLOTS - (minimum + lanes - 1) // lanes)
                     size = max(minimum, (first - start + count) * lanes)
             words = self.bus.read_words(base + start * HEADER_BYTES, size)
@@ -497,6 +516,7 @@ class Nic:
                 raise NicError(f"port {port} slot {slot}: impossible header {header}")
 
         out: list[RxFrame] = []
+        bulk = bulk_reads(self.bus)
         stride = SLOT_BYTES // WORD_BYTES
         while len(out) < count:
             slot = (tail + len(out)) % SLOTS
@@ -505,17 +525,17 @@ class Nic:
             # Only the last slot can omit its padding. Avoid paying for the gaps on
             # a BAR-only window, where every extra lane is a separate transaction.
             lanes = (len(run) - 1) * stride + lanes_for(run[-1].length)
-            if len(run) > 1 and (
-                isinstance(self.bus, JtagBus)
-                or (isinstance(self.bus, XdmaBus) and not self.bus.by_dma(start, lanes))
-            ):
+            if len(run) > 1 and (bulk is None or not bulk.by_dma(start, lanes)):
                 run = run[:1]
                 lanes = lanes_for(run[0].length)
-            words = self.bus.read_words(start, lanes)
+            # Slice DMA bytes directly to avoid unpacking and repacking a long run.
+            if bulk is not None:
+                raw = bulk.read_bytes(start, lanes)
+            else:
+                raw = words_to_bytes(self.bus.read_words(start, lanes), lanes * WORD_BYTES)
             for i, h in enumerate(run):
-                offset = i * stride
-                data = words_to_bytes(words[offset : offset + lanes_for(h.length)], h.length)
-                out.append(RxFrame(data, port, h.bad, h.ts_sof))
+                offset = i * SLOT_BYTES
+                out.append(RxFrame(raw[offset : offset + h.length], port, h.bad, h.ts_sof))
         new_tail = (tail + count) % INDEX_WRAP
         self.regs.write("rx_tail", new_tail, port)
         self._rx_tail[port] = new_tail

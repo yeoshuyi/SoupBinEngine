@@ -172,9 +172,10 @@ SOUPBIN_NETNS=1 nice -n 10 .venv/bin/python -m pytest -q -s tools/seq_audit/test
 ```
 
 On the board, `docs/evidence/stage3_flow_handoff.log` records 200 cycles on the trading image
-over PCIe against the kernel TCP stack on `ens16f0`. The X520 replayed 2,418,468 feed frames
-into port 0 at 4,000 frames/s throughout. The card and the host each sent 200 orders on CARD01,
-plus 200 host fires of a card template, and all 600 tokens were accepted once. The audit of the
+over PCIe against the kernel TCP stack on `ens16f0`. The X520 replayed the feed into port 0 at
+4,000 frames/s throughout, and the host received 2,418,468 feed frames. CARD01 carried 200 host
+orders, 200 card-stamped orders and 200 host fires of a card template, and all 600 tokens were
+accepted once. The audit of the
 daemon's capture found no gap, resend or changed byte on either session, and SEQ and IP ID ran
 on across all 400 changes of owner. The ring dropped no frame, the peer's out-of-order, reset
 and abort counters stayed at zero, and both sessions were still logged in at the end.

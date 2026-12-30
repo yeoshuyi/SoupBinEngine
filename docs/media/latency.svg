@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="470" viewBox="0 0 1100 470">
+<style>
+.s{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif} .m{font-family:ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace}
+.bar{transform-box:fill-box;transform-origin:left center;animation:grow 9s cubic-bezier(.2,.8,.2,1) infinite}
+@keyframes grow{0%{transform:scaleX(0)}14%{transform:scaleX(1)}92%{transform:scaleX(1);opacity:1}100%{transform:scaleX(1);opacity:0}}
+.lab{animation:fade 9s linear infinite}
+@keyframes fade{0%,10%{opacity:0}16%,92%{opacity:1}100%{opacity:0}}
+</style>
+<rect x="0.5" y="0.5" width="1099" height="469" rx="14" fill="#0d1117" stroke="#30363d"/>
+<text x="28" y="42" class="s" font-size="20" fill="#e6edf3" text-anchor="start" font-weight="600" >Latency</text>
+<text x="28" y="66" class="s" font-size="13" fill="#8b949e" text-anchor="start" font-weight="400" >Nanoseconds; one cycle of the 161.13 MHz datapath clock is 6.206 ns.</text>
+<line x1="380.0" y1="86" x2="380.0" y2="440" stroke="#30363d" stroke-dasharray="2 4"/>
+<text x="380.0" y="456" class="m" font-size="11" fill="#484f58" text-anchor="middle" font-weight="400" >0 ns</text>
+<line x1="510.0" y1="86" x2="510.0" y2="440" stroke="#30363d" stroke-dasharray="2 4"/>
+<text x="510.0" y="456" class="m" font-size="11" fill="#484f58" text-anchor="middle" font-weight="400" >50 ns</text>
+<line x1="640.0" y1="86" x2="640.0" y2="440" stroke="#30363d" stroke-dasharray="2 4"/>
+<text x="640.0" y="456" class="m" font-size="11" fill="#484f58" text-anchor="middle" font-weight="400" >100 ns</text>
+<line x1="770.0" y1="86" x2="770.0" y2="440" stroke="#30363d" stroke-dasharray="2 4"/>
+<text x="770.0" y="456" class="m" font-size="11" fill="#484f58" text-anchor="middle" font-weight="400" >150 ns</text>
+<line x1="900.0" y1="86" x2="900.0" y2="440" stroke="#30363d" stroke-dasharray="2 4"/>
+<text x="900.0" y="456" class="m" font-size="11" fill="#484f58" text-anchor="middle" font-weight="400" >200 ns</text>
+<line x1="1030.0" y1="86" x2="1030.0" y2="440" stroke="#30363d" stroke-dasharray="2 4"/>
+<text x="1030.0" y="456" class="m" font-size="11" fill="#484f58" text-anchor="middle" font-weight="400" >250 ns</text>
+<text x="28" y="104" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >On the Board</text>
+<text x="28" y="122" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >Transmit MAC to receive clock crossing, both transceivers in PMA loopback</text>
+<text x="366" y="149" class="s" font-size="12" fill="#8b949e" text-anchor="end" font-weight="400" >Buffers Used, Two-Flop Sync</text>
+<g class="bar" style="animation-delay:0.00s"><rect x="380" y="134" width="322.4" height="22" rx="4" fill="#8b949e" opacity="0.9"/><rect x="702.4" y="134" width="49.4" height="22" fill="#8b949e" opacity="0.4"/></g>
+<g class="lab" style="animation-delay:0.00s"><text x="761.8" y="150" class="m" font-size="12" fill="#8b949e" text-anchor="start" font-weight="400" >124–143 ns  ·  Mean 134</text></g>
+<text x="366" y="179" class="s" font-size="12" fill="#e6edf3" text-anchor="end" font-weight="400" >Buffers Bypassed, One-Flop Sync</text>
+<g class="bar" style="animation-delay:0.00s"><rect x="380" y="164" width="210.6" height="22" rx="4" fill="#3fb950" opacity="0.9"/><rect x="590.6" y="164" width="15.6" height="22" fill="#3fb950" opacity="0.4"/></g>
+<g class="lab" style="animation-delay:0.00s"><text x="616.2" y="180" class="m" font-size="12" fill="#e6edf3" text-anchor="start" font-weight="400" >81–87 ns  ·  Mean 84</text></g>
+<text x="28" y="218" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >In Simulation: Wire to Wire</text>
+<text x="28" y="236" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >In the fabric, transceivers excluded; low-latency with the one-flop sync</text>
+<text x="366" y="263" class="s" font-size="12" fill="#8b949e" text-anchor="end" font-weight="400" >BSP MAC/PCS</text>
+<g class="bar" style="animation-delay:0.25s"><rect x="380" y="248" width="548.6" height="22" rx="4" fill="#8b949e" opacity="0.9"/><rect x="928.6" y="248" width="62.4" height="22" fill="#8b949e" opacity="0.4"/></g>
+<g class="lab" style="animation-delay:0.25s"><text x="1001.0" y="264" class="m" font-size="12" fill="#8b949e" text-anchor="start" font-weight="400" >211–235 ns</text></g>
+<text x="366" y="293" class="s" font-size="12" fill="#e6edf3" text-anchor="end" font-weight="400" >Low-Latency MAC/PCS</text>
+<g class="bar" style="animation-delay:0.25s"><rect x="380" y="278" width="291.2" height="22" rx="4" fill="#58a6ff" opacity="0.9"/><rect x="671.2" y="278" width="31.2" height="22" fill="#58a6ff" opacity="0.4"/></g>
+<g class="lab" style="animation-delay:0.25s"><text x="712.4000000000001" y="294" class="m" font-size="12" fill="#e6edf3" text-anchor="start" font-weight="400" >112–124 ns</text></g>
+<text x="28" y="332" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >In Simulation: Trigger to Order</text>
+<text x="28" y="350" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >Trigger byte in to the order's start block out</text>
+<text x="366" y="377" class="s" font-size="12" fill="#8b949e" text-anchor="end" font-weight="400" >BSP MAC/PCS</text>
+<g class="bar" style="animation-delay:0.50s"><rect x="380" y="362" width="356.2" height="22" rx="4" fill="#8b949e" opacity="0.9"/><rect x="736.2" y="362" width="46.8" height="22" fill="#8b949e" opacity="0.4"/></g>
+<g class="lab" style="animation-delay:0.50s"><text x="793.0" y="378" class="m" font-size="12" fill="#8b949e" text-anchor="start" font-weight="400" >137–155 ns</text></g>
+<text x="366" y="407" class="s" font-size="12" fill="#e6edf3" text-anchor="end" font-weight="400" >Low-Latency MAC/PCS</text>
+<g class="bar" style="animation-delay:0.50s"><rect x="380" y="392" width="96.2" height="22" rx="4" fill="#58a6ff" opacity="0.9"/><rect x="476.2" y="392" width="15.6" height="22" fill="#58a6ff" opacity="0.4"/></g>
+<g class="lab" style="animation-delay:0.50s"><text x="501.8" y="408" class="m" font-size="12" fill="#e6edf3" text-anchor="start" font-weight="400" >37–43 ns</text></g>
+</svg>

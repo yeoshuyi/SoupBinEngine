@@ -68,7 +68,7 @@ with minimum-size frames at line rate (about 143 million frames per variant; ful
   7 cycles (43 ns) without, each within a cycle.
 - Adding the bypassed transceivers to the simulated fabric wire-to-wire figure (18–20 cycles)
   gives an estimated wire-to-wire latency of about 24–26 cycles (150–160 ns) with the one-flop
-  synchroniser. A direct [cable self-loop measurement](../README.md#status) is still pending.
+  synchroniser. A direct [cable self-loop measurement](https://github.com/yeoshuyi/SoupBinEngine/issues/11) is still pending.
   That test also includes the transmit driver and receive front end.
 
 The bring-up design and the board tests default to the buffers bypassed and the one-flop

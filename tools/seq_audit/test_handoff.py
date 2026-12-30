@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import sys
 from contextlib import nullcontext
 from dataclasses import asdict
@@ -17,6 +18,7 @@ from sw.hal.t2t import Reason, T2t
 from sw.hal.xdma import XdmaBus
 from sw.pktio import pcap
 from sw.pktio.feed import feed_entry
+from sw.proto import soupbintcp
 from tb.lib.test_t2t_orders import run_card_clock
 from tests.hw import flow_handoff as driver
 from tools.mock_titan.control import Tally
@@ -43,11 +45,20 @@ def test_ten_cycles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     lab = Lab(ex, t2t=True)
     run_card_clock(lab, lab.card)
     lab.nic.set_match(0, 1, feed_entry(lab.profile.feed_group, driver.FEED_PORT))
-    model = driver.Run
+
+    class Model(driver.Run):
+        def cycle(self) -> None:
+            super().cycle()
+            if len(self.marks) == 20:
+                # Leave a stamped heartbeat on the wire until the next lab clock tick.
+                self.sessions[1].client.send_order(
+                    soupbintcp.encode("client_heartbeat"), with_token=False
+                )
+
     preflight = Mock(return_value={})
     monkeypatch.setitem(sys.modules, "tests.hw.board", SimpleNamespace(preflight=preflight))
     monkeypatch.setattr(XdmaBus, "open", Mock(return_value=nullcontext(lab.card)))
-    monkeypatch.setattr(driver, "Run", lambda nic, log: model(nic, log, lab.now, lambda: lab.t))
+    monkeypatch.setattr(driver, "Run", lambda nic, log: Model(nic, log, lab.now, lambda: lab.t))
     process = MagicMock()
     process.poll.return_value = None
     popen = Mock(return_value=nullcontext(process))
@@ -61,6 +72,7 @@ def test_ten_cycles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     def inject(now: int) -> None:
         if popen.called and not process.send_signal.called and now % 10_000_000 == 0:
+            assert not gc.isenabled()
             lab.card.arrive(0, frames[now // 10_000_000 % len(frames)].frame)
 
     lab.before_step.append(inject)
@@ -94,12 +106,13 @@ def test_ten_cycles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for module in (capture, driver):
         monkeypatch.setattr(module, "ControlClient", Mock(return_value=client))
     argv = ["--feed", str(src), "--pps", "100", "--pcap", str(dst), "--log", str(log)]
-    assert driver.main(argv) == 0
+    assert driver.main([*argv, "--short"]) == 0
+    assert gc.isenabled()
     preflight.assert_called_once_with(lab.card, feed_udp_port=31002, mirror=True)
     assert "--loop=0" in popen.call_args.args[0] and "--pps=100" in popen.call_args.args[0]
     process.send_signal.assert_called_once()
     lines = log.read_text()
-    assert lines.endswith("PASS\n") and "cycles=10" in lines
+    assert lines.splitlines()[-1] == "SHORT PASS" and "cycles=10" in lines
     assert "boundaries=20 SEQ/IP ID errors=0" in lines
     assert "replay_frames=0" not in lines
     assert lines.count("gaps=0 resends=0 changed=0") == 2
@@ -140,7 +153,12 @@ def test_failure_log_and_invalid_args(tmp_path: Path, monkeypatch: pytest.Monkey
     with pytest.raises(SystemExit):
         driver.main([*argv, "--pcap", str(src)])
     with pytest.raises(SystemExit):
-        driver.main([*argv, "--cycles", "0"])
+        driver.main([*argv, "--short", "--cycles", "0"])
+    with pytest.raises(SystemExit):
+        driver.main([*argv, "--cycles", "199"])
+    monkeypatch.setattr(driver, "board", Mock())
+    assert driver.main([*argv, "--cycles", "200"]) == 0
+    assert log.read_text() == "PASS\n"
 
 
 @pytest.mark.parametrize("error", ["frames_lost", "capture_truncated", "capture_errors"])

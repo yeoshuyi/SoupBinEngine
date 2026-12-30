@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import math
 import signal
 import subprocess
@@ -50,6 +51,7 @@ FEED_PORT = 31002
 GROUP = ip_bytes(PROFILE.feed_group)
 UDP_PORT = FEED_PORT.to_bytes(2, "big")
 HEARTBEAT_BYTES = len(soupbintcp.encode("client_heartbeat"))
+MIN_CYCLES = 200
 ERRORS = ("duplicate_tokens", "malformed", "throttle_breaches")
 
 
@@ -323,22 +325,33 @@ class Run:
             with capture(args.control, args.pcap) as writer:
                 self.login()
                 self.log(f"replay {args.feed} at {args.pps:g} frames/s")
-                with replay(args.feed, args.iface, args.ns, args.pps):
-                    self.wait(lambda: self.frames > 0, "first replay frame")
-                    for _ in range(args.cycles):
-                        before = self.frames
-                        self.cycle()
-                        if writer.done():
-                            writer.result()  # stop early on loss or a disk error
-                        if self.frames == before:
-                            raise RuntimeError("no replay frames this cycle")
+                # A collector pause can outlast the entire receive ring during replay.
+                gc.disable()
+                try:
+                    with replay(args.feed, args.iface, args.ns, args.pps):
+                        self.wait(lambda: self.frames > 0, "first replay frame")
+                        for _ in range(args.cycles):
+                            before = self.frames
+                            self.cycle()
+                            if writer.done():
+                                writer.result()  # stop early on loss or a disk error
+                            if self.frames == before:
+                                raise RuntimeError("no replay frames this cycle")
+                finally:
+                    gc.enable()
+                self.check(args.cycles)
+                # No more session polls (which would generate heartbeats). Take-back
+                # drains CARD02's queued stamps. Keep capturing through both final ACKs.
+                first, idle = self.sessions
+                idle.take_back()
+                first.client.flush()
+                idle.client.flush()
+                ends = (first.client.snd_nxt, idle.client.snd_nxt)
             drops = self.nic.counters(0).rx_drops - drops
             delta = {k: v - kernel[k] for k, v in peer(args.ns).items()}
             end = control.call("status")
             self.log(f"rx_drops={drops} peer deltas={delta}")
             self.log(f"saved {writer.result()} frames to {args.pcap}")
-            self.check(args.cycles)
-            ends = (self.sessions[0].client.snd_nxt, self.flows.read(1, Field.SEQ))
             check_daemon(start, end, len(self.expected))
             self.log(
                 f"both sessions open, {len(self.expected)} tokens accepted once, "
@@ -361,7 +374,8 @@ def board(args: argparse.Namespace, log: Callable[[str], None]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cycles", type=int, default=10)
+    parser.add_argument("--cycles", type=int, help="default 200, or 10 with --short")
+    parser.add_argument("--short", action="store_true", help="allow fewer than 200 cycles")
     parser.add_argument("--feed", type=Path, required=True, help="input feed pcap on UDP 31002")
     parser.add_argument("--pps", type=float, required=True, help="half the measured frame rate")
     parser.add_argument("--pcap", type=Path, default=Path("flow_handoff.pcap"), help="wire capture")
@@ -370,8 +384,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--iface", default="ens16f0")
     parser.add_argument("--control", default="/run/soupbin/exch.sock")
     args = parser.parse_args(argv)
+    if args.cycles is None:
+        args.cycles = 10 if args.short else MIN_CYCLES
     if args.cycles < 1 or not 0 < args.pps < math.inf or not args.feed.is_file():
         parser.error("need positive cycles and pps and a readable feed")
+    if args.cycles < MIN_CYCLES and not args.short:
+        parser.error(f"need at least {MIN_CYCLES} cycles unless --short is given")
     paths = [p.resolve() for p in (args.feed, args.pcap, args.log) if p is not None]
     if len(set(paths)) != len(paths):
         parser.error("feed, capture and log must be separate files")
@@ -391,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
             log(f"{type(e).__name__}: {e}")
             log("FAIL")
             return 1
-        log("PASS")
+        log("SHORT PASS" if args.short else "PASS")
         return 0
 
 

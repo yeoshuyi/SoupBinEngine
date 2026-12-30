@@ -30,7 +30,7 @@
 <g class="bar" style="animation-delay:0.00s"><rect x="380" y="164" width="210.6" height="22" rx="4" fill="#3fb950" opacity="0.9"/><rect x="590.6" y="164" width="15.6" height="22" fill="#3fb950" opacity="0.4"/></g>
 <g class="lab" style="animation-delay:0.00s"><text x="616.2" y="180" class="m" font-size="12" fill="#e6edf3" text-anchor="start" font-weight="400" >81–87 ns  ·  mean 84</text></g>
 <text x="28" y="218" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >In simulation: wire to wire</text>
-<text x="28" y="236" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >in the fabric, transceivers excluded, one-flop sync</text>
+<text x="28" y="236" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >in the fabric, transceivers excluded; low-latency with the one-flop sync</text>
 <text x="366" y="263" class="s" font-size="12" fill="#8b949e" text-anchor="end" font-weight="400" >BSP MAC/PCS</text>
 <g class="bar" style="animation-delay:0.25s"><rect x="380" y="248" width="548.6" height="22" rx="4" fill="#8b949e" opacity="0.9"/><rect x="928.6" y="248" width="62.4" height="22" fill="#8b949e" opacity="0.4"/></g>
 <g class="lab" style="animation-delay:0.25s"><text x="1001.0" y="264" class="m" font-size="12" fill="#8b949e" text-anchor="start" font-weight="400" >211–235 ns</text></g>

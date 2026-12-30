@@ -7,7 +7,7 @@
 <text x="28" y="42" class="s" font-size="20" fill="#e6edf3" text-anchor="start" font-weight="600" >TCP hand-off</text>
 <text x="28" y="66" class="s" font-size="13" fill="#8b949e" text-anchor="start" font-weight="400" >The host opens and logs in the session, then hands the live connection to the card, which sends orders on it and hands it back.</text>
 <text x="28" y="114" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >Host</text>
-<text x="28" y="131" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >Linux TCP stack, login, heartbeats</text>
+<text x="28" y="131" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >userspace TCP client, login</text>
 <line x1="260" y1="110" x2="1060" y2="110" stroke="#30363d" stroke-width="2"/>
 <text x="28" y="194" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >Card</text>
 <text x="28" y="211" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >flow table, stamper, order port</text>

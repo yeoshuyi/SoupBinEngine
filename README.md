@@ -36,8 +36,8 @@ Tests on the hot path also check latency in cycles.
 <tr><td>
 
 **The order starts before the decision is final.** In speculative mode an Order Book ID that
-matches an armed rule starts an order while the feed frame is still arriving. The rule, risk and
-feed-checksum checks run while the order is on the wire. If one fails, the card inverts the order's
+matches an armed rule starts an order while the feed frame is still arriving. The risk gate has
+already passed it, and the rule and feed-checksum checks run while the order is on the wire. If one fails, the card inverts the order's
 FCS and the exchange drops it. Sequence numbers, order tokens and rule credits only advance on frames
 that commit. [How the trigger works](docs/t2t.md)
 
@@ -57,8 +57,8 @@ simulation, wire to wire in the fabric takes 18–20 cycles against 34–38 for 
 </td></tr>
 <tr><td>
 
-**The host hands a live TCP connection to the card.** The Linux TCP stack opens the session and
-logs in. A flow table entry then gives the connection to the card, whose stamper writes the
+**The host hands a live TCP connection to the card.** The host's userspace TCP client opens the
+session and logs in. A flow table entry then gives the connection to the card, whose stamper writes the
 sequence and acknowledgement numbers into each order. The host can take the connection back at any
 frame boundary, carry on from the state it reads, and hand it over again. On the board, the far
 end's kernel counted no out-of-order segment, reset or abort. [The flow hand-off](docs/flow.md)
@@ -94,7 +94,7 @@ or on a card model with the lab exchange in one process. [Console guide](docs/co
 
 <img src="docs/media/telemetry.png" alt="Telemetry panel: card health, order flows, risk state, throttle, rule credits, trigger outcomes, latency, participants and per-port counters" width="100%">
 
-<img src="docs/media/capture.png" alt="Capture panel: decoded ITCH, SoupBinTCP and TCP frames, with the layers of the selected frame" width="100%">
+<img src="docs/media/capture.png" alt="Capture panel: decoded ITCH frames, with the layers of the selected frame" width="100%">
 
 </details>
 
@@ -111,7 +111,8 @@ near-end PMA loopback. **In simulation** ([docs/latency_budget.md](docs/latency_
 MAC/PCS RTL runs on both sides with the decision stages modelled register by register and a one-flop
 synchroniser. The transceivers are left out. CI checks the upper bounds. Adding the measured
 transceivers to the fabric figure gives an estimated 150–160 ns wire to wire, of which about 11
-cycles is the 88 bytes up to the trigger byte arriving on the line.
+cycles is the 88 bytes up to the trigger byte arriving on the line. A direct measurement over a cable self-loop is
+[still to come](https://github.com/yeoshuyi/SoupBinEngine/issues/11).
 
 <details>
 <summary>The figures in cycles</summary>
@@ -212,7 +213,6 @@ host, use `--executor host`, which also works with `make nic-pcie-bit FLOWS=16`.
 `proto/<protocol>.yaml`, then run `make gen`. It regenerates the AXI4-Lite block, the Python map and
 the block's cocotb test ([docs/registers.md](docs/registers.md)), or the RTL offset package and the
 Python field tables ([docs/protocols.md](docs/protocols.md)).
-
 
 ## Repository layout
 

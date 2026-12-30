@@ -87,7 +87,7 @@
 <text x="28" y="140" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >Feed frame</text>
 <text x="28" y="157" class="s" font-size="12" fill="#8b949e" text-anchor="start" font-weight="400" >SFP0 receive</text>
 <text x="28" y="200" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >Checks</text>
-<text x="28" y="217" class="s" font-size="12" fill="#8b949e" text-anchor="start" font-weight="400" >rules, risk, feed FCS</text>
+<text x="28" y="217" class="s" font-size="12" fill="#8b949e" text-anchor="start" font-weight="400" >rules, feed FCS</text>
 <text x="28" y="260" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >Order frame</text>
 <text x="28" y="277" class="s" font-size="12" fill="#8b949e" text-anchor="start" font-weight="400" >SFP0 transmit</text>
 <text x="28" y="384" class="s" font-size="11" fill="#484f58" text-anchor="start" font-weight="400" >Frame lengths are illustrative. 6–7 cycles from the trigger byte to the order's start block is the simulated figure for the low-latency MAC.</text>
@@ -166,5 +166,5 @@
 <g class="n2"><path d="M511.75 228 H671.0" stroke="#d29922" stroke-width="1.5" marker-end="url(#ah)"/><text x="591.375" y="222" class="m" font-size="11" fill="#d29922" text-anchor="middle" font-weight="400" >6–7</text></g>
 <g class="n3"><line x1="903.75" y1="176" x2="903.75" y2="306" stroke="#bc8cff" stroke-dasharray="3 3"/><text x="895.75" y="300" class="m" font-size="12" fill="#bc8cff" text-anchor="end" font-weight="400" >verdict lands before the order's last word</text></g>
 <g class="ok"><text x="28" y="360" class="s" font-size="14" fill="#3fb950" text-anchor="start" font-weight="600" >✓ Every check passes: the order commits. Sequence numbers, the order token and the rule's credit advance.</text></g>
-<g class="bad"><text x="28" y="360" class="s" font-size="14" fill="#f85149" text-anchor="start" font-weight="600" >✗ A check fails: the card inverts the FCS and the exchange drops the frame. Nothing advances.</text></g>
+<g class="bad"><text x="28" y="360" class="s" font-size="14" fill="#f85149" text-anchor="start" font-weight="600" >✗ A check fails: the card inverts the FCS and the exchange drops the frame. SEQ, token and credit stay put.</text></g>
 </svg>

@@ -129,3 +129,37 @@ after the test process, so an exchange already running on the machine is not tou
 SOUPBIN_NETNS=1 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider \
     sw/apps/t2tsession/test_retransmit_netns.py
 ```
+
+### Repeated hand-offs
+
+`tests.hw.flow_handoff` needs the trading image over PCIe, exclusive use of the card and the
+exchange daemon capturing on `ens16f0`. Give `--feed` a synthetic multicast pcap on UDP 31002
+and `--pps` half the measured sustainable feed rate in frames per second. For example, with
+the paths and measured maximum in shell variables, run the short check first.
+
+```
+python -m tests.hw.flow_handoff --feed "$FEED" --pps "$((MAX_PPS / 2))" --cycles 10 \
+    --pcap wire.pcap --log handoff.log
+```
+
+Use 200 cycles for the longer run. Each cycle gives CARD01 to flow 0, sends a host order
+through the stamp, fires one template from the host and waits for two stamped heartbeats.
+The template has no feed triggers and receives one credit for the fire. After take-back the
+host places another order, cancels all three and sends a heartbeat. CARD02 stays on flow 1.
+The driver counts replay frames received on port 0 and logs each change of owner with its
+Unix time in nanoseconds and next SEQ.
+
+The driver drains the daemon's capture throughout the run. Allow space for the full replay
+in the output pcap. It checks that both logins are still open, each token was accepted once,
+and the daemon counted no new duplicate tokens, malformed orders or throttle breaches.
+The receive ring must lose no frames and the peer's out-of-order queue, out-of-order drops,
+established resets and aborts on data must show no increase. After logout the
+[SEQ audit](flow.md#tests-1) checks both outbound streams and the SEQ and IP ID at every
+change of owner. The log ends in `PASS` or `FAIL`.
+
+The opt-in test uses a private TAP and daemon, MockNic and a short feed at 100 frames/s.
+It has the same namespace prerequisites as the recovery tests above and needs tcpreplay.
+
+```
+SOUPBIN_NETNS=1 nice -n 10 .venv/bin/python -m pytest -q -s tools/seq_audit/test_handoff_netns.py
+```

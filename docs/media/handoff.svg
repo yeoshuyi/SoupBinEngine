@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="340" viewBox="0 0 1100 340">
+<style>
+.s{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif} .m{font-family:ui-monospace,SFMono-Regular,'SF Mono',Menlo,Consolas,'Liberation Mono',monospace}
+
+</style>
+<rect x="0.5" y="0.5" width="1099" height="339" rx="14" fill="#0d1117" stroke="#30363d"/>
+<text x="28" y="42" class="s" font-size="20" fill="#e6edf3" text-anchor="start" font-weight="600" >TCP hand-off</text>
+<text x="28" y="66" class="s" font-size="13" fill="#8b949e" text-anchor="start" font-weight="400" >The host opens and logs in the session, then hands the live connection to the card, which sends orders on it and hands it back.</text>
+<text x="28" y="114" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >Host</text>
+<text x="28" y="131" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >Linux TCP stack, login, heartbeats</text>
+<line x1="260" y1="110" x2="1060" y2="110" stroke="#30363d" stroke-width="2"/>
+<text x="28" y="194" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >Card</text>
+<text x="28" y="211" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >flow table, stamper, order port</text>
+<line x1="260" y1="190" x2="1060" y2="190" stroke="#30363d" stroke-width="2"/>
+<text x="28" y="274" class="s" font-size="14" fill="#e6edf3" text-anchor="start" font-weight="600" >Exchange</text>
+<text x="28" y="291" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >SoupBinTCP / OUCH session</text>
+<line x1="260" y1="270" x2="1060" y2="270" stroke="#30363d" stroke-width="2"/>
+<rect x="260" y="101" width="240" height="18" rx="9" fill="#1f6feb" opacity="0.18"/>
+<text x="380.0" y="94" class="s" font-size="11" fill="#1f6feb" text-anchor="middle" font-weight="400" >host owns the flow</text>
+<rect x="500" y="181" width="360" height="18" rx="9" fill="#1a7f37" opacity="0.18"/>
+<text x="680.0" y="220" class="s" font-size="11" fill="#1a7f37" text-anchor="middle" font-weight="400" >card owns the flow, the stamper writes SEQ and ACK</text>
+<rect x="860" y="101" width="200" height="18" rx="9" fill="#1f6feb" opacity="0.18"/>
+<text x="960.0" y="94" class="s" font-size="11" fill="#1f6feb" text-anchor="middle" font-weight="400" >host owns it again</text>
+<circle r="8" fill="#d29922"><animateMotion dur="9.0s" repeatCount="indefinite" path="M260 110 H492 C496 110 496 190 508 190 H852 C856 190 856 110 868 110 H1060"/></circle>
+<rect x="306" y="103" width="28" height="14" rx="3" fill="#58a6ff" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.0750;0.0800;0.1972;0.1977;1" dur="9.0s" repeatCount="indefinite"/><animate attributeName="y" values="103;103;103;263;103;103" keyTimes="0;0.0750;0.0800;0.1972;0.1977;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="396" y="103" width="28" height="14" rx="3" fill="#58a6ff" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.1875;0.1925;0.3097;0.3102;1" dur="9.0s" repeatCount="indefinite"/><animate attributeName="y" values="103;103;103;263;103;103" keyTimes="0;0.1875;0.1925;0.3097;0.3102;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="946" y="103" width="28" height="14" rx="3" fill="#58a6ff" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.8750;0.8800;0.9972;0.9977;1" dur="9.0s" repeatCount="indefinite"/><animate attributeName="y" values="103;103;103;263;103;103" keyTimes="0;0.8750;0.8800;0.9972;0.9977;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="1006" y="103" width="28" height="14" rx="3" fill="#58a6ff" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.9500;0.9550;0.9990;0.9995;1" dur="9.0s" repeatCount="indefinite"/><animate attributeName="y" values="103;103;103;263;103;103" keyTimes="0;0.9500;0.9550;0.9990;0.9995;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="546" y="183" width="28" height="14" rx="3" fill="#3fb950" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.3750;0.3800;0.4972;0.4977;1" dur="9.0s" repeatCount="indefinite"/><animate attributeName="y" values="183;183;183;263;183;183" keyTimes="0;0.3750;0.3800;0.4972;0.4977;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="626" y="183" width="28" height="14" rx="3" fill="#3fb950" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.4750;0.4800;0.5972;0.5977;1" dur="9.0s" repeatCount="indefinite"/><animate attributeName="y" values="183;183;183;263;183;183" keyTimes="0;0.4750;0.4800;0.5972;0.5977;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="706" y="183" width="28" height="14" rx="3" fill="#3fb950" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.5750;0.5800;0.6972;0.6977;1" dur="9.0s" repeatCount="indefinite"/><animate attributeName="y" values="183;183;183;263;183;183" keyTimes="0;0.5750;0.5800;0.6972;0.6977;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="786" y="183" width="28" height="14" rx="3" fill="#3fb950" opacity="0"><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.6750;0.6800;0.7972;0.7977;1" dur="9.0s" repeatCount="indefinite"/><animate attributeName="y" values="183;183;183;263;183;183" keyTimes="0;0.6750;0.6800;0.7972;0.7977;1" dur="9.0s" repeatCount="indefinite"/></rect>
+<rect x="700" y="34" width="12" height="10" rx="2" fill="#58a6ff"/>
+<text x="718" y="43" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >login, heartbeat from the host</text>
+<rect x="940" y="34" width="12" height="10" rx="2" fill="#3fb950"/>
+<text x="958" y="43" class="s" font-size="11" fill="#8b949e" text-anchor="start" font-weight="400" >order from the card</text>
+<text x="28" y="318" class="s" font-size="13" fill="#e6edf3" text-anchor="start" font-weight="400" >On the board: 200 hand-offs while the feed replayed, 600 orders each accepted once, no sequence gaps, resends or resets.</text>
+</svg>

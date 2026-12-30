@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import struct
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -106,9 +107,9 @@ class XdmaBus(WordBus):
             return super().read_words(address, count)
         try:
             data = self.card.dma_read(address, WORD_BYTES * count)
-        except OSError as e:
+            return list(struct.unpack(f"<{count}I", data))
+        except (OSError, struct.error) as e:
             raise BusError(f"DMA read {address:#x}+{WORD_BYTES * count}: {e}") from e
-        return [int.from_bytes(data[i : i + 4], "little") for i in range(0, len(data), 4)]
 
     def write_words(self, address: int, words: Sequence[int]) -> None:
         if not self.by_dma(address, len(words)):

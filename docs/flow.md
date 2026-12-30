@@ -335,3 +335,20 @@ holes, a card reset and the refusals.
 `sw/flow/test_card_sent.py` tests `CardSent` alone.
 
 `sw/flow/test_packet.py` checks segments and ARP against scapy, and what parsing refuses.
+
+`tools.seq_audit.audit(path, flow, marks)` reads the daemon's Ethernet pcap in capture order.
+`flow` is `(card_ip, local_port, exchange_ip, session_port)`. The result has one stream per
+direction (`forward` from the card and `reverse` from the exchange). Each lists the data
+segments, IP IDs including pure ACKs, gaps, resends and resends with changed bytes. The audit
+uses the IPv4 length and TCP data offset so padding and TCP options do not count as data.
+Outgoing frames can be captured before checksum offload.
+
+The SYN takes one SEQ. The audit tracks the next SEQ past the highest byte sent, across the
+32-bit wrap. A segment starting ahead of it leaves a gap, even if the missing data arrives
+later. For any overlap it checks each repeated byte against its first copy.
+
+For each `Boundary(time_ns, seq)` in `marks`, the first card segment at or after that Unix
+timestamp must start at the recorded SEQ. Its IP ID must follow the preceding card segment's
+by one, modulo 65536. A missing neighbour or a mismatch appears in `boundary_errors`.
+[The hand-off driver](order_session.md#repeated-hand-offs) records the marks and runs this
+check. Run the offline tests with `nice -n 10 .venv/bin/python -m pytest -q tools/seq_audit`.

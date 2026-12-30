@@ -77,6 +77,52 @@ duplicate and a reordered pair, mixed with other traffic, goes through the cable
 book built from the host ring must equal the book built straight from the pcap, both while it waits
 for the missing packet and after it gives up; the hot path must see exactly the feed.
 
+### Checking a replay
+
+`sw.pktio.feed_check.PcapBook` selects the multicast group, UDP port and first MoldUDP64
+session. It validates the UDP frames and builds a reference with `MarketBook` before replay.
+`FeedCheck` compares the entire Ethernet frame at each position and keeps a frame count and
+SHA-256 digest. It sequences the received payloads and checks that the delivered numbers run
+once each to the end-of-session sequence. Duplicate and reordered packets still have to appear
+exactly where the capture recorded them.
+
+Only byte-identical messages take the shorter path for adds, executions and deletes. It applies
+the order fields directly to the same per-instrument books, skipping best-price queries and
+strategy updates. At ten points through the replay and at the end, the checker compares every
+order by side and ID, its price and quantity, the full depth, instruments, exchange time and
+sequencing state. A sequence gap or stale reference invalidates the run.
+
+Use the [synthetic captures](feed.md#replaying-pcap-files) for a local check. The second command
+deliberately overfills the ring and should exit with status 1.
+
+```bash
+python -m tests.hw.live_book --mock --pcap build/feed/short.pcap
+python -m tests.hw.live_book --mock --pcap build/feed/short.pcap --force-overflow
+```
+
+The mock uses deterministic bursts and a virtual exchange. The real driver needs exclusive
+access to the PCIe NIC, the exchange daemon on the X520, quiet bots and permission to enter
+`exch`. Stop the console first. Preflight verifies the image and link, sets KILL, clears all
+credits, takes back and disables flows, and installs the normal profile plus port 31002.
+
+```bash
+python -m tests.hw.live_book --pcap build/feed/short.pcap --sweep 1000,2000,4000,8000,16000,32000,top
+python -m tests.hw.live_book --pcap build/feed/clean.pcap --pps "$rate" \
+    --next-drops "$drops" --log build/feed/live.log
+```
+
+Use the highest lossless rate and the next step's drop count from the sweep. If `top` passes,
+use `--pps top` and omit `--next-drops`. On a full run with drops the driver retries once at
+half rate. Each invocation first measures the sender with mirroring off. Use `--sender-only`
+to stop there. The line-rate estimate includes 24 bytes per frame for preamble, FCS and gap.
+
+The reader owns the NIC and keeps CARD02 on flow 1. A second process consumes batches of 32
+frames from a bounded queue to keep long comparisons off the reader while it drains the
+64-slot ring. The log reports raw X520 and card counts, which must agree. In the mirrored run,
+subtract the observed non-feed traffic (including TCP heartbeats and ACKs) from both to obtain
+the pcap frame count. The driver also checks drops, oversize and FCS errors, heartbeats in both
+directions, server silence, card ownership and the exchange's session list.
+
 ## Sequencing and trust
 
 - **Duplicates**, and the already-seen part of an overlapping packet, are dropped.

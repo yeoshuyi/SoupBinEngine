@@ -107,7 +107,7 @@ access to the PCIe NIC, the exchange daemon on the X520, quiet bots and permissi
 credits, takes back and disables flows, and installs the normal profile plus port 31002.
 
 ```bash
-python -m tests.hw.live_book --pcap build/feed/short.pcap --sweep 1000,2000,4000,8000,16000,32000,top
+python -m tests.hw.live_book --pcap build/feed/short.pcap --sweep 2000,4000,8000,12000,16000,24000,32000,top
 python -m tests.hw.live_book --pcap build/feed/clean.pcap --pps "$rate" \
     --next-drops "$drops" --log build/feed/live.log
 ```

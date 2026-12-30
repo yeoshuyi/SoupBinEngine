@@ -107,7 +107,7 @@ command for rates and the second for cumulative function times. PCIe transfer ti
 communication and the idle TCP session are outside this measurement.
 
 On the short capture (5,638 frames), the median of three local runs with Python 3.12 was
-2,479 frames/s before and 9,744 frames/s after. The drain alone took 0.373 s and 0.136 s
+2,584 frames/s before and 10,726 frames/s after. The drain alone took 0.183 s and 0.035 s
 respectively. Profiling the original path showed the largest costs in ITCH field decoding,
 best-level queries and rebuilding updates with the top-change flag. On the million-message
 capture, a single full-book comparison took up to 146 ms. At 4,000 frames/s the ring holds

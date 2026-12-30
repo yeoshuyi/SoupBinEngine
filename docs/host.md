@@ -53,6 +53,14 @@ with JtagBus.open(
 restarted host therefore carries on where the last one stopped, neither repeating nor skipping
 frames. Only one `Nic` may drive a card at a time.
 
+`Nic.receive(port, limit)` samples the producer once, copies up to `limit` waiting frames in
+arrival order and publishes the new tail once. It reads the headers together. If they straddle
+slot zero, it reads the whole 1 KiB header RAM and selects the two ends. On port 0 a single DMA
+run covers adjacent 2 KiB slots through the last occupied word, with a second run at wrap.
+The receiver strips each slot's padding. JTAG and BAR-only data reads skip the unused words.
+
+`XdmaBus` unpacks the little-endian words of a DMA read in one call. Short header reads on a DMA-capable window extend within header RAM to reach the DMA threshold.
+
 `tx_mark(port)` counts the frames this driver has handed over, and `tx_done(port, mark)` says
 whether the card has taken that many from the transmit ring. `retx_head()` and `retx_frames(since)`
 read the retransmit ring of a NIC with flows (docs/flow.md).
@@ -80,6 +88,27 @@ The line side is Python:
 
 The mock does not model time. A frame is sent as soon as the host hands it over, and the
 start-of-frame stamp is a counter that advances by each frame's time on the wire.
+
+To benchmark the receive path, generate the [short feed](feed.md#replaying-pcap-files) and run
+
+```bash
+python -m tests.hw.bench_live_book --pcap build/feed/short.pcap
+python -m tests.hw.bench_live_book --pcap build/feed/short.pcap --profile
+```
+
+The benchmark supplies DMA bytes from `MockNic` RAM and times the drain and book in the same
+process, in batches of 32. It excludes pcap preparation and injection. The first pass uses one
+data read per frame and the normal strategy updates. The second uses bulk reads and the live
+checker, including its ten comparisons. Both must reproduce the reference book. Use the first
+command for rates and the second for cumulative function times. PCIe transfer time, process
+communication and the idle TCP session are outside this measurement.
+
+On the short capture (5,638 frames), the median of three local runs with Python 3.12 was
+2,479 frames/s before and 9,744 frames/s after. The drain alone took 0.373 s and 0.136 s
+respectively. Profiling the original path showed the largest costs in ITCH field decoding,
+best-level queries and rebuilding updates with the top-change flag. On the million-message
+capture, a single full-book comparison took up to 146 ms. At 4,000 frames/s the ring holds
+only 16 ms of arrivals, which is why the live driver runs the book in a separate process.
 
 ## On the simulator
 
